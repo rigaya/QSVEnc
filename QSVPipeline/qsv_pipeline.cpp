@@ -1990,6 +1990,8 @@ CQSVPipeline::CQSVPipeline() :
     m_pmfxENC(),
     m_mfxVPP(),
     m_dynamicRC(),
+    m_keyFrameIds(),
+    m_keyChapterPts(),
     m_encFeatures(),
     m_trimParam(),
     m_prmSetIn(MFX_LIB_VERSION_0_0),
@@ -2085,6 +2087,7 @@ RGY_ERR CQSVPipeline::readChapterFile(tstring chapfile) {
 }
 
 RGY_ERR CQSVPipeline::InitChapters(const sInputParams *inputParam) {
+    m_keyChapterPts.clear();
 #if ENABLE_AVSW_READER
     m_Chapters.clear();
     if (inputParam->common.chapterFile.length() > 0) {
@@ -2106,12 +2109,12 @@ RGY_ERR CQSVPipeline::InitChapters(const sInputParams *inputParam) {
             }
         }
     }
-    if (m_Chapters.size() > 0) {
-        //if (inputParam->common.keyOnChapter && m_trimParam.list.size() > 0) {
-        //    PrintMes(RGY_LOG_WARN, _T("--key-on-chap not supported when using --trim.\n"));
-        //} else {
-        //    m_keyOnChapter = inputParam->common.keyOnChapter;
-        //}
+    if (inputParam->common.keyOnChapter) {
+        for (const auto& chapter : m_Chapters) {
+            // 開始時刻より前のフレームに発火しないよう、出力タイムベースへ切り上げる。
+            m_keyChapterPts.push_back(av_rescale_q_rnd(chapter->start, chapter->time_base, av_make_q(m_outputTimebase), AV_ROUND_UP));
+        }
+        std::sort(m_keyChapterPts.begin(), m_keyChapterPts.end());
     }
 #endif //#if ENABLE_AVSW_READER
     return RGY_ERR_NONE;
@@ -2455,6 +2458,26 @@ RGY_ERR CQSVPipeline::InitInput(sInputParams *inputParam, DeviceCodecCsp& HWDecC
 }
 
 RGY_ERR CQSVPipeline::CheckParam(sInputParams *inputParam) {
+    m_keyFrameIds.clear();
+    const bool useKeyFile = !inputParam->common.keyFile.empty();
+    if (useKeyFile || inputParam->common.keyOnChapter) {
+        const bool rawOutput = inputParam->codec == RGY_CODEC_RAW || inputParam->codec == RGY_CODEC_AVCODEC;
+        const bool hasTrim = trim_active(&m_trimParam);
+        if (rawOutput || hasTrim) {
+            PrintMes(RGY_LOG_ERROR, _T("%s cannot be used with %s.\n"),
+                useKeyFile ? _T("--keyfile") : _T("--key-on-chapter"),
+                rawOutput ? _T("--codec raw") : _T("--trim"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        if (useKeyFile) {
+            m_keyFrameIds = read_keyfile(inputParam->common.keyFile);
+            if (m_keyFrameIds.empty()) {
+                PrintMes(RGY_LOG_ERROR, _T("Failed to read keyframe numbers from \"%s\".\n"), inputParam->common.keyFile.c_str());
+                return RGY_ERR_INVALID_PARAM;
+            }
+        }
+    }
+
     const auto inputFrameInfo = m_pFileReader->GetInputFrameInfo();
 
     //いろいろなチェックの前提となる
@@ -5488,6 +5511,11 @@ RGY_ERR CQSVPipeline::SetPerfMonitorThreadHandles() {
 
 #if ENABLE_VAAPI
 RGY_ERR CQSVPipeline::initBackendVA(sInputParams *pParams, std::vector<std::unique_ptr<QSVDevice>>& deviceList, std::shared_ptr<QSVDeviceInfoCache>& deviceInfoCache) {
+    if (!pParams->common.keyFile.empty() || pParams->common.keyOnChapter) {
+        PrintMes(RGY_LOG_ERROR, _T("%s is not supported with --backend vaapi.\n"),
+            !pParams->common.keyFile.empty() ? _T("--keyfile") : _T("--key-on-chapter"));
+        return RGY_ERR_UNSUPPORTED;
+    }
     // QSV のリソースは VA デバイスを開く前に解放する。
     deviceList.clear();
     deviceInfoCache.reset();
@@ -6459,7 +6487,7 @@ RGY_ERR CQSVPipeline::CreatePipeline(const sInputParams* prm) {
         // その間メインスレッドが次のフレームのデコード・フィルタを投入できない(--vpp-kfmで実時間の約30%)。
         // エンコーダへ指定した深度に達したら最古の出力を同期する。深度1では出力を保留しない。
         // Init後にドライバの実適用値を確認し、必要なら保持数をさらに縮める。
-        m_pipelineTasks.push_back(std::make_unique<PipelineTaskMFXEncode>(&m_device->mfxSession(), std::max(0, (int)m_encParams.videoPrm.AsyncDepth - 1), m_pmfxENC.get(), m_mfxVer, m_encParams, m_timecode.get(), m_encTimestamp.get(), m_outputTimebase, m_dynamicRC, m_hdr10plus.get(), m_dovirpu.get(), syncVppInput, m_pQSVLog));
+        m_pipelineTasks.push_back(std::make_unique<PipelineTaskMFXEncode>(&m_device->mfxSession(), std::max(0, (int)m_encParams.videoPrm.AsyncDepth - 1), m_pmfxENC.get(), m_mfxVer, m_encParams, m_timecode.get(), m_encTimestamp.get(), m_outputTimebase, m_dynamicRC, m_keyFrameIds, m_keyChapterPts, m_hdr10plus.get(), m_dovirpu.get(), syncVppInput, m_pQSVLog));
     } else {
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskOutputRaw>(&m_device->mfxSession(), m_pFileWriter.get(), m_timecode.get(), m_outputTimebase, 1, m_mfxVer, m_pQSVLog));
     }
@@ -6625,7 +6653,7 @@ RGY_ERR CQSVPipeline::RunEncode2() {
         bool flushFailed = false;
         for (size_t flushedTaskSend = 0, flushedTaskGet = 0; flushedTaskGet < m_pipelineTasks.size(); ) { // taskを前方からひとつづつflushしていく
             err = RGY_ERR_NONE;
-            if (flushedTaskSend == flushedTaskGet) {
+            if (dataqueue.empty() && flushedTaskSend == flushedTaskGet) {
                 dataqueue.push_back(PipelineTaskData(flushedTaskSend)); //flush用
             }
             while (!dataqueue.empty() && checkContinue(err)) {
@@ -6634,6 +6662,7 @@ RGY_ERR CQSVPipeline::RunEncode2() {
                 if (d.task < m_pipelineTasks.size()) {
                     err = RGY_ERR_NONE;
                     auto& task = m_pipelineTasks[d.task];
+                    const bool draining = !d.data;
                     err = task->sendFrame(d.data);
                     if (!checkContinue(err)) {
                         if (err != RGY_ERR_MORE_DATA && err != RGY_ERR_MORE_BITSTREAM) {
@@ -6642,7 +6671,8 @@ RGY_ERR CQSVPipeline::RunEncode2() {
                             flushFailed = true;
                             break;
                         }
-                        if (d.task == flushedTaskSend) flushedTaskSend++;
+                        // 実フレームのMORE_DATAでは入力をバッファする。排出完了は空入力の応答で判定する。
+                        if (draining && d.task == flushedTaskSend) flushedTaskSend++;
                         break;
                     }
                     std::vector<std::unique_ptr<PipelineTaskOutput>> output;

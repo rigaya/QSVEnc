@@ -64,6 +64,7 @@ const char *get_encoder_version();
 #define ENABLE_AVOID_IDLE_CLOCK 1
 #define ENABLE_VPP_SMOOTH_QP_FRAME 0
 #define ENABLE_ONNXRUNTIME 0
+#define ENABLE_KEYFRAME_INSERT 1
 
 #if defined(_WIN32) || defined(_WIN64)
 
@@ -100,7 +101,6 @@ const char *get_encoder_version();
 
 #define ENABLE_AVCODEC_ITERATE 1
 #define ENABLE_DOVI_METADATA_OPTIONS 1
-#define ENABLE_KEYFRAME_INSERT 0
 
 #define ENABLE_HYPER_MODE 1
 

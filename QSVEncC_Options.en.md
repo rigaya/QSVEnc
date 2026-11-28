@@ -193,6 +193,8 @@
   - [--chapter \<string\>](#--chapter-string)
   - [--chapter-copy](#--chapter-copy)
   - [--chapter-no-trim](#--chapter-no-trim)
+  - [--key-on-chapter](#--key-on-chapter)
+  - [--keyfile \<string\>](#--keyfile-string)
   - [--sub-source \<string\>\[:{\<int\>?}\[;\<param1\>=\<value1\>...\]/\[\]...\]](#--sub-source-stringintparam1value1)
   - [--sub-copy \[\<int/string\>;\[,\<int/string\>\]...\]](#--sub-copy-intstringintstring)
   - [--sub-codec \[\[\<int/string\>?\]\<string\>\]](#--sub-codec-intstringstring)
@@ -1674,6 +1676,16 @@ Copy chapters from input file.
 
 ### --chapter-no-trim
 Do not apply --trim when reading chapters.
+
+### --key-on-chapter
+Make the first frame with a presentation timestamp at or after each chapter start a keyframe. Use chapters from `--chapter` or from the input file.
+Cannot be combined with `--backend vaapi`, `--codec raw`, or a `--trim` that changes the output range. If `--parallel` is specified, QSVEnc disables it with a warning.
+
+### --keyfile &lt;string&gt;
+Make keyframes at the zero-based input frame numbers listed in the file, one number per line. If filtering creates multiple output frames from a listed input frame, apply the request to the first output frame.
+Cannot be combined with `--backend vaapi`, `--codec raw`, or a `--trim` that changes the output range. If `--parallel` is specified, QSVEnc disables it with a warning.
+
+Both keyframe options restart the encoder at the requested frame when needed.
 
 ### --sub-source &lt;string&gt;[:{&lt;int&gt;?}[;&lt;param1&gt;=&lt;value1&gt;...]/[]...]
 Read subtitle from the specified file and mux into the output file.

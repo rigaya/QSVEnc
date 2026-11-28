@@ -3090,6 +3090,9 @@ protected:
     QSVRCParam m_baseRC;
     std::vector<QSVRCParam>& m_dynamicRC;
     int m_appliedDynamicRC;
+    std::set<int> m_pendingKeyFrames;
+    const std::vector<int64_t>& m_keyChapterPts;
+    size_t m_nextKeyChapter;
     const RGYHDR10Plus *m_hdr10plus;
     const DOVIRpu *m_doviRpu;
     encCtrlData m_encCtrlData;
@@ -3098,10 +3101,12 @@ public:
     PipelineTaskMFXEncode(
         MFXVideoSession *mfxSession, int outMaxQueueSize, MFXVideoENCODE *mfxencode, mfxVersion mfxVer, QSVVideoParam& encParams,
         RGYTimecode *timecode, RGYTimestamp *encTimestamp, rgy_rational<int> outputTimebase, std::vector<QSVRCParam>& dynamicRC,
+        const std::vector<int>& keyFrameIds, const std::vector<int64_t>& keyChapterPts,
         const RGYHDR10Plus *hdr10plus, const DOVIRpu *doviRpu, bool syncInput, std::shared_ptr<RGYLog> log)
         : PipelineTask(PipelineTaskType::MFXENCODE, outMaxQueueSize, mfxSession, mfxVer, log),
         m_encode(mfxencode), m_timecode(timecode), m_encTimestamp(encTimestamp), m_encParams(encParams), m_outputTimebase(outputTimebase), m_bitStreamOut(),
         m_baseRC(getRCParam(encParams)), m_dynamicRC(dynamicRC), m_appliedDynamicRC(-1),
+        m_pendingKeyFrames(keyFrameIds.begin(), keyFrameIds.end()), m_keyChapterPts(keyChapterPts), m_nextKeyChapter(0),
         m_hdr10plus(hdr10plus), m_doviRpu(doviRpu),
         m_encCtrlData(), m_syncInput(syncInput) {
     };
@@ -3137,7 +3142,7 @@ public:
     }
     virtual void setStopWatch() override {
         m_stopwatch = std::make_unique<PipelineTaskStopWatch>(
-            std::vector<tstring>{ _T("GetBitstream"), _T("Reset"), _T("EncodeFrameAsync"), _T("EncoderBusy") },
+            std::vector<tstring>{ _T("GetBitstream"), _T("Restart"), _T("EncodeFrameAsync"), _T("EncoderBusy") },
             std::vector<tstring>{_T("")}
         );
     }
@@ -3219,28 +3224,90 @@ public:
         return std::optional<mfxFrameAllocRequest>(allocRequest);
     };
 
-    int getDynamicRCIndex(const int inputFrameId, const double timeSec) {
+protected:
+    struct FrameBoundary {
+        int dynamicRCIndex;
+        bool keyFrame;
+        bool chapter;
+    };
+
+    template<typename T>
+    static bool contains(const T value, const T begin, const std::optional<T> end = std::nullopt) {
+        return begin <= value && (!end || value < *end);
+    }
+
+    FrameBoundary getFrameBoundary(const int inputFrameId, const mfxU64 outputPts) {
+        FrameBoundary boundary{ -1, false, false };
+        const double timeSec = m_dynamicRC.empty() ? 0.0 : outputPts * (double)m_outputTimebase.n() / m_outputTimebase.d();
         for (int i = 0; i < (int)m_dynamicRC.size(); i++) {
             const auto& prm = m_dynamicRC[i];
+            bool matched;
             if (prm.startTime >= 0.0 || prm.endTime >= 0.0) {
                 const double start = (prm.startTime < 0.0) ? 0.0 : prm.startTime;
                 const double end = (prm.endTime < 0.0) ? std::numeric_limits<double>::max() : prm.endTime;
-                if (start <= timeSec && timeSec < end) {
-                    return i;
-                }
+                matched = contains<double>(timeSec, start, end);
             } else {
                 const int end = (prm.end < 0) ? std::numeric_limits<int>::max() : prm.end;
-                if (prm.start <= inputFrameId && inputFrameId <= end) {
-                    return i;
-                }
+                matched = contains<int64_t>(inputFrameId, prm.start, (int64_t)end + 1);
+            }
+            if (matched) {
+                boundary.dynamicRCIndex = i;
+                break;
             }
         }
-        return -1;
+        boundary.keyFrame = m_pendingKeyFrames.erase(inputFrameId) != 0;
+        while (m_nextKeyChapter < m_keyChapterPts.size() && contains(static_cast<int64_t>(outputPts), m_keyChapterPts[m_nextKeyChapter])) {
+            boundary.chapter = true;
+            m_nextKeyChapter++;
+        }
+        return boundary;
     }
 
+    RGY_ERR restartEncoder(const int targetDynamicRC) {
+        RGY_ERR sts;
+        do {
+            sts = encodeFrame(nullptr);
+        } while (sts == RGY_ERR_NONE);
+        if (sts != RGY_ERR_MORE_DATA) {
+            PrintMes(RGY_LOG_ERROR, _T("Failed to drain encoder: %s.\n"), get_err_mes(sts));
+            return (sts < RGY_ERR_NONE && sts != RGY_ERR_MORE_SURFACE) ? sts : RGY_ERR_UNKNOWN;
+        }
+        if (m_stopwatch) m_stopwatch->set(0);
+        // Closeで同期点が無効になるため、出力キューに保持したまま同期する。
+        for (const auto& output : m_outQeueue) {
+            if ((sts = syncOutput(output.get())) != RGY_ERR_NONE) {
+                return sts;
+            }
+        }
+
+        // Resetが失敗する環境があるため、CloseとInitでエンコーダを作り直す。
+        sts = err_to_rgy(m_encode->Close());
+        if (sts != RGY_ERR_NONE) {
+            PrintMes(RGY_LOG_ERROR, _T("Failed to close encoder before restart: %s.\n"), get_err_mes(sts));
+            return (sts < RGY_ERR_NONE) ? sts : RGY_ERR_UNKNOWN;
+        }
+
+        const auto& targetRC = (targetDynamicRC >= 0) ? m_dynamicRC[targetDynamicRC] : m_baseRC;
+        if (targetDynamicRC != m_appliedDynamicRC) {
+            setRCParam(m_encParams.videoPrm, targetRC);
+        }
+        sts = err_to_rgy(m_encode->Init(&m_encParams.videoPrm));
+        if (sts == RGY_WRN_INCOMPATIBLE_VIDEO_PARAM || sts == RGY_WRN_PARTIAL_ACCELERATION) {
+            // 初期化は完了しているので、切替境界のフレームもそのまま投入する。
+            PrintMes(RGY_LOG_WARN, _T("Encoder restarted with warning: %s.\n"), get_err_mes(sts));
+        } else if (sts != RGY_ERR_NONE) {
+            PrintMes(RGY_LOG_ERROR, _T("Failed to restart encoder: %s.\n"), get_err_mes(sts));
+            PrintMes(RGY_LOG_ERROR, _T("  parameter was %s.\n"), targetRC.print().c_str());
+            return (sts < RGY_ERR_NONE) ? sts : RGY_ERR_UNKNOWN;
+        }
+        m_appliedDynamicRC = targetDynamicRC;
+        if (m_stopwatch) m_stopwatch->add(0, 1);
+        return RGY_ERR_NONE;
+    }
+
+public:
     virtual std::optional<mfxFrameAllocRequest> requiredSurfOut() override { return std::nullopt; };
     virtual RGY_ERR sendFrame(std::unique_ptr<PipelineTaskOutput>& frame) override {
-        if (m_stopwatch) m_stopwatch->set(0);
         if (frame && frame->type() != PipelineTaskOutputType::SURFACE) {
             PrintMes(RGY_LOG_ERROR, _T("Invalid frame type.\n"));
             return RGY_ERR_UNSUPPORTED;
@@ -3256,28 +3323,6 @@ public:
                 return (err < RGY_ERR_NONE) ? err : RGY_ERR_GPU_HANG;
             }
         }
-
-        auto bsOut = m_bitStreamOut.get([enc = m_encode, log = m_log](RGYBitstream *bs) {
-            mfxVideoParam par = { 0 };
-            mfxStatus sts = enc->GetVideoParam(&par);
-            if (sts != MFX_ERR_NONE) {
-                log->write(RGY_LOG_ERROR, RGY_LOGT_CORE, _T("Failed to get required output buffer size from encoder: %s\n"), get_err_mes(sts));
-                mfxBitstreamClear(bs->bsptr());
-                return 1;
-            }
-
-            sts = mfxBitstreamInit(bs->bsptr(), par.mfx.BufferSizeInKB * 1000 * (std::max)(1, (int)par.mfx.BRCParamMultiplier));
-            if (sts != MFX_ERR_NONE) {
-                log->write(RGY_LOG_ERROR, RGY_LOGT_CORE, _T("Failed to allocate memory for output bufffer: %s\n"), get_err_mes(sts));
-                mfxBitstreamClear(bs->bsptr());
-                return 1;
-            }
-            return 0;
-        });
-        if (!bsOut) {
-            return RGY_ERR_NULL_PTR;
-        }
-        if (m_stopwatch) m_stopwatch->add(0, 0);
 
         std::vector<std::shared_ptr<RGYFrameData>> metadatalist;
         if (m_encParams.videoPrm.mfx.CodecId == MFX_CODEC_HEVC || m_encParams.videoPrm.mfx.CodecId == MFX_CODEC_AV1) {
@@ -3319,58 +3364,30 @@ public:
             return RGY_ERR_UNSUPPORTED;
         }
         if (surfEncodeIn) {
-            //TimeStampをMFX_TIMESTAMP_UNKNOWNにしておくと、きちんと設定される
-            bsOut->setPts((uint64_t)MFX_TIMESTAMP_UNKNOWN);
-            bsOut->setDts((uint64_t)MFX_TIMESTAMP_UNKNOWN);
-            if (m_timecode) {
-                m_timecode->write(surfEncodeIn->Data.TimeStamp, m_outputTimebase);
-            }
-            const double timeSec = surfEncodeIn->Data.TimeStamp * (double)m_outputTimebase.n() / m_outputTimebase.d();
-            // ここまではm_outputTimebase
-            //最後にQSVのHW_TIMEBASEに変換する
-            surfEncodeIn->Data.TimeStamp = rational_rescale(surfEncodeIn->Data.TimeStamp, m_outputTimebase, rgy_rational<int>(1, HW_TIMEBASE));
-            surfEncodeIn->Data.DataFlag |= MFX_FRAMEDATA_ORIGINAL_TIMESTAMP;
-
             const auto inputFrameId = dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->surf().frame()->inputFrameId();
             if (inputFrameId < 0) {
                 PrintMes(RGY_LOG_ERROR, _T("Invalid inputFrameId: %d.\n"), inputFrameId);
                 return RGY_ERR_UNKNOWN;
             }
 
-            const auto targetDynamicRC = getDynamicRCIndex(inputFrameId, timeSec);
-            if (targetDynamicRC != m_appliedDynamicRC) {
-                auto sts = RGY_ERR_NONE;
-                while (sts == RGY_ERR_NONE) {
-                    auto flushFrame = std::unique_ptr<PipelineTaskOutput>();
-                    sts = sendFrame(flushFrame); // flush
-                    if (sts == RGY_ERR_MORE_DATA) {
-                        break; // flush 成功
-                    } else if (sts != RGY_ERR_NONE) {
-                        PrintMes(RGY_LOG_ERROR, _T("Failed to flush encoder for dynamic rc(%d): %s.\n"), targetDynamicRC, get_err_mes(sts));
-                        return (sts < RGY_ERR_NONE && sts != RGY_ERR_MORE_SURFACE) ? sts : RGY_ERR_UNKNOWN;
-                    }
-                }
-
-                // m_encode->Reset()では、エラーが返る場合があるので、m_encode->Close() -> m_encode->Init()の順で行う
-                sts = err_to_rgy(m_encode->Close());
+            const auto outputPts = surfEncodeIn->Data.TimeStamp;
+            const auto boundary = getFrameBoundary(inputFrameId, outputPts);
+            // 初期化直後の先頭フレームはキーフレームになるため、RCの変更時だけ再初期化する。
+            if (boundary.dynamicRCIndex != m_appliedDynamicRC || (m_inFrames > 0 && (boundary.keyFrame || boundary.chapter))) {
+                PrintMes(RGY_LOG_DEBUG, _T("Restart encoder at input frame %d, output PTS %lld (RC %d -> %d, keyfile %d, chapter %d).\n"),
+                    inputFrameId, (long long)outputPts, m_appliedDynamicRC, boundary.dynamicRCIndex,
+                    (int)boundary.keyFrame, (int)boundary.chapter);
+                const auto sts = restartEncoder(boundary.dynamicRCIndex);
                 if (sts != RGY_ERR_NONE) {
-                    PrintMes(RGY_LOG_ERROR, _T("Failed to close encoder for dynamic rc(%d): %s.\n"), targetDynamicRC, get_err_mes(sts));
-                    return (sts < RGY_ERR_NONE) ? sts : RGY_ERR_UNKNOWN;
+                    return sts;
                 }
-
-                const auto& targetRC = (targetDynamicRC >= 0) ? m_dynamicRC[targetDynamicRC] : m_baseRC;
-                setRCParam(m_encParams.videoPrm, targetRC);
-                sts = err_to_rgy(m_encode->Init(&m_encParams.videoPrm));
-                if (sts == RGY_WRN_INCOMPATIBLE_VIDEO_PARAM || sts == RGY_WRN_PARTIAL_ACCELERATION) {
-                    // 初期化は完了しているので、切替境界のフレームもそのまま投入する。
-                    PrintMes(RGY_LOG_WARN, _T("Encoder initialized for dynamic rc(%d) with warning: %s.\n"), targetDynamicRC, get_err_mes(sts));
-                } else if (sts != RGY_ERR_NONE) {
-                    PrintMes(RGY_LOG_ERROR, _T("Failed to init encoder for dynamic rc(%d): %s.\n"), targetDynamicRC, get_err_mes(sts));
-                    PrintMes(RGY_LOG_ERROR, _T("  parameter was %s.\n"), targetRC.print().c_str());
-                    return (sts < RGY_ERR_NONE) ? sts : RGY_ERR_UNKNOWN;
-                }
-                m_appliedDynamicRC = targetDynamicRC;
             }
+
+            if (m_timecode) {
+                m_timecode->write(surfEncodeIn->Data.TimeStamp, m_outputTimebase);
+            }
+            surfEncodeIn->Data.TimeStamp = rational_rescale(surfEncodeIn->Data.TimeStamp, m_outputTimebase, rgy_rational<int>(1, HW_TIMEBASE));
+            surfEncodeIn->Data.DataFlag |= MFX_FRAMEDATA_ORIGINAL_TIMESTAMP;
             m_encTimestamp->add(surfEncodeIn->Data.TimeStamp, inputFrameId, m_inFrames, 0, metadatalist);
             m_inFrames++;
             PrintMes(RGY_LOG_TRACE, _T("send encoder %6d/%6d/%10lld.\n"), m_inFrames, inputFrameId, surfEncodeIn->Data.TimeStamp);
@@ -3379,7 +3396,38 @@ public:
         if (frame) {
             dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->surf().frame()->clearDataList();
         }
-        if (m_stopwatch) m_stopwatch->add(0, 1);
+        return encodeFrame(surfEncodeIn);
+    }
+
+protected:
+    RGY_ERR encodeFrame(mfxFrameSurface1 *surfEncodeIn) {
+        if (m_stopwatch) m_stopwatch->set(0);
+        auto bsOut = m_bitStreamOut.get([enc = m_encode, log = m_log](RGYBitstream *bs) {
+            mfxVideoParam par = { 0 };
+            mfxStatus sts = enc->GetVideoParam(&par);
+            if (sts != MFX_ERR_NONE) {
+                log->write(RGY_LOG_ERROR, RGY_LOGT_CORE, _T("Failed to get required output buffer size from encoder: %s\n"), get_err_mes(sts));
+                mfxBitstreamClear(bs->bsptr());
+                return 1;
+            }
+
+            sts = mfxBitstreamInit(bs->bsptr(), par.mfx.BufferSizeInKB * 1000 * (std::max)(1, (int)par.mfx.BRCParamMultiplier));
+            if (sts != MFX_ERR_NONE) {
+                log->write(RGY_LOG_ERROR, RGY_LOGT_CORE, _T("Failed to allocate memory for output bufffer: %s\n"), get_err_mes(sts));
+                mfxBitstreamClear(bs->bsptr());
+                return 1;
+            }
+            return 0;
+        });
+        if (!bsOut) {
+            return RGY_ERR_NULL_PTR;
+        }
+        if (m_stopwatch) m_stopwatch->add(0, 0);
+        if (surfEncodeIn) {
+            // タイムスタンプはエンコーダに設定させる。
+            bsOut->setPts((uint64_t)MFX_TIMESTAMP_UNKNOWN);
+            bsOut->setDts((uint64_t)MFX_TIMESTAMP_UNKNOWN);
+        }
 
         std::unique_ptr<std::chrono::system_clock::time_point> device_busy;
         auto enc_sts = MFX_ERR_NONE;

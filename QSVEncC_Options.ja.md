@@ -193,6 +193,8 @@
   - [--chapter \<string\>](#--chapter-string)
   - [--chapter-copy](#--chapter-copy)
   - [--chapter-no-trim](#--chapter-no-trim)
+  - [--key-on-chapter](#--key-on-chapter)
+  - [--keyfile \<string\>](#--keyfile-string)
   - [--sub-source \<string\>\[:{\<int\>?}\[;\<param1\>=\<value1\>\]...\]...](#--sub-source-stringintparam1value1)
   - [--sub-copy \[\<int/string\>;\[,\<int/string\>\]...\]](#--sub-copy-intstringintstring)
   - [--sub-codec \[\[\<int/string\>?\]\<string\>\]](#--sub-codec-intstringstring)
@@ -1685,6 +1687,16 @@ nero形式、apple形式、matroska形式に対応する。--chapter-copyとは�
 
 ### --chapter-no-trim
 チャプター読み込みの際、trimを反映させず、そのまま適用する。
+
+### --key-on-chapter
+各チャプターの開始時刻以降で最初に表示されるフレームをキーフレームにする。`--chapter`で指定したチャプターか、入力ファイルのチャプターを使う。
+`--backend vaapi`、`--codec raw`、および出力範囲を変更する`--trim`とは併用できない。`--parallel`は警告を出して無効になる。
+
+### --keyfile &lt;string&gt;
+ファイルに1行ずつ記載した0始まりの入力フレーム番号と一致するフレームをキーフレームにする。フィルタで同じ入力フレームが複数の出力フレームになった場合は、最初の出力フレームに適用する。
+`--backend vaapi`、`--codec raw`、および出力範囲を変更する`--trim`とは併用できない。`--parallel`は警告を出して無効になる。
+
+どちらのオプションも、指定位置で必要に応じてエンコーダを再初期化する。
 
 ### --sub-source &lt;string&gt;[:{&lt;int&gt;?}[;&lt;param1&gt;=&lt;value1&gt;]...]...
 指定のファイルから字幕を読み込みmuxする。

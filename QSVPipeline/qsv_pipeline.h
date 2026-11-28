@@ -159,6 +159,8 @@ protected:
 #endif
     std::vector<std::unique_ptr<QSVVppMfx>> m_mfxVPP;
     std::vector<QSVRCParam> m_dynamicRC;
+    std::vector<int> m_keyFrameIds;
+    std::vector<int64_t> m_keyChapterPts;
     QSVEncFeatures m_encFeatures;
 
     sTrimParam m_trimParam;
