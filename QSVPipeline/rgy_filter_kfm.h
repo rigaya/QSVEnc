@@ -298,7 +298,7 @@ protected:
     void purgeDeint60Intermediates(int sourceBegin, int sourceEnd);
     void trimDeint60Intermediates();
     RGY_ERR submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queue);
-    RGY_ERR readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, int cycle, bool drain, RGYOpenCLQueue &queue);
+    RGY_ERR readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, int cycle, bool drain);
     RGY_ERR analyzeAvailableSource(bool drain, RGYOpenCLQueue &queue);
     void finalizeAnalyzerResults(VppKfmTiming timing);
     std::vector<RGYKFM::KFMResult> analyzerResultsSnapshot(bool mark60p) const;
@@ -347,8 +347,8 @@ protected:
     RGY_ERR resolveUcfNoiseResults(int sourceIndex, RGYOpenCLQueue &queue);
     RGY_ERR resolveAllUcfNoiseResults(RGYOpenCLQueue &queue);
     RGY_ERR clearPendingFMCounts();
-    std::unique_ptr<RGYCLBuf> acquireFMCountBuf(size_t requiredBytes, RGYOpenCLEvent *readyEvent);
-    void releaseFMCountBuf(std::unique_ptr<RGYCLBuf>&& buf, const RGYOpenCLEvent& readyEvent = RGYOpenCLEvent());
+    std::unique_ptr<RGYCLBuf> acquireFMCountBuf(size_t requiredBytes);
+    void releaseFMCountBuf(std::unique_ptr<RGYCLBuf>&& buf);
     std::unique_ptr<RGYCLBuf> acquireUcfNoiseResultBuf(size_t requiredBytes, cl_mem_flags flags = CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR);
     void releaseUcfNoiseResultBuf(std::unique_ptr<RGYCLBuf>&& buf);
     void pushUcfNoiseResultDump(int sourceIndex, const RGYKFM::NoiseResult (&results)[2], const RGYKFM::UCFNoiseMeta& meta);
@@ -482,7 +482,10 @@ protected:
         std::array<int, 6> tailSourceIndices;
         std::unique_ptr<RGYCLBuf> countBuf;
 
-        KfmPendingFMCount() : cycle(-1), countParity(0), completeWindow(false), reusePrevious(false), tailSourceIndices(), countBuf() {};
+        std::array<RGYKFM::FMCount, 18> hostCounts;
+        RGYOpenCLEvent readEvent;
+
+        KfmPendingFMCount() : cycle(-1), countParity(0), completeWindow(false), reusePrevious(false), tailSourceIndices(), countBuf(), hostCounts(), readEvent() {};
     };
 
     struct KfmPendingVfrOutput {
@@ -696,9 +699,8 @@ protected:
     std::deque<KfmMainIntermediateGroup> m_deint60IntermediateQueue;
     std::deque<KfmCachedUcfNoise> m_ucfNoiseCache;
     std::deque<KfmPendingUcfNoiseResult> m_pendingUcfNoiseResults;
-    // 読み戻し用バッファのプール。unmapは生成キューで行い、
-    // 再利用時はunmap完了イベント(second)を書き込み側の待ちに渡す
-    std::deque<std::pair<std::unique_ptr<RGYCLBuf>, RGYOpenCLEvent>> m_fmCountBufPool;
+    // 読み戻しが完了したバッファを再利用する。
+    std::deque<std::unique_ptr<RGYCLBuf>> m_fmCountBufPool;
     std::deque<std::unique_ptr<RGYCLBuf>> m_ucfNoiseResultBufPool;
     std::deque<KfmUcfNoiseDumpRecord> m_ucfNoiseResultCache;
     KfmUcfNoiseDumpRecord m_pendingUcfNoiseDump;

@@ -2008,10 +2008,24 @@ __kernel void kernel_degrain_mv_search_sgblock(
 
     const int sourceBaseX = blockGridX * kernelStep;
     const int sourceBaseY = blockGridY * kernelStep;
-    for (int i = lane; i < DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE; i += subgroupSize) {
-        const int x = i % DEGRAIN_BLK_SIZE;
-        const int y = i / DEGRAIN_BLK_SIZE;
-        sourceBlockPixels[i] = (TypePixel)degrain_pixel_load(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD
+    // フレーム内のブロックはSAD計算と同じ16画素単位でローカルメモリに転送する。
+    if (sourceBaseX + DEGRAIN_BLK_SIZE <= kernelWidth && sourceBaseY + DEGRAIN_BLK_SIZE <= kernelHeight) {
+        const int chunksPerRow = DEGRAIN_BLK_SIZE / 16;
+        const __global uchar *source = sourcePlane + sourceBaseY * pitch + sourceBaseX;
+        for (int i = lane; i < DEGRAIN_BLK_SIZE * chunksPerRow; i += subgroupSize) {
+            const int x = (i % chunksPerRow) * 16;
+            const int y = i / chunksPerRow;
+            vstore16(vload16(0, source + y * pitch + x), 0, sourceBlockPixels + i * 16);
+        }
+    } else
+#endif
+    {
+        for (int i = lane; i < DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE; i += subgroupSize) {
+            const int x = i % DEGRAIN_BLK_SIZE;
+            const int y = i / DEGRAIN_BLK_SIZE;
+            sourceBlockPixels[i] = (TypePixel)degrain_pixel_load(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+        }
     }
     const degrain_mv_internal_t initialSeed = vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)];
     if (lane == 0) {

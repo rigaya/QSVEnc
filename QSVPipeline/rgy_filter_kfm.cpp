@@ -30,6 +30,7 @@
 #include "rgy_filter_rtgmc.h"
 #include "rgy_filter_degrain.h"
 #include "rgy_filesystem.h"
+#include "rgy_opencl_perf.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -3329,31 +3330,23 @@ std::unique_ptr<RGYCLBuf> RGYFilterKfm::acquireUcfNoiseResultBuf(size_t required
     return m_cl->createBuffer(requiredBytes, flags);
 }
 
-std::unique_ptr<RGYCLBuf> RGYFilterKfm::acquireFMCountBuf(size_t requiredBytes, RGYOpenCLEvent *readyEvent) {
-    if (readyEvent) {
-        *readyEvent = RGYOpenCLEvent();
-    }
+std::unique_ptr<RGYCLBuf> RGYFilterKfm::acquireFMCountBuf(size_t requiredBytes) {
     auto it = std::find_if(m_fmCountBufPool.begin(), m_fmCountBufPool.end(),
-        [requiredBytes](const std::pair<std::unique_ptr<RGYCLBuf>, RGYOpenCLEvent>& entry) {
-            return entry.first && entry.first->size() >= requiredBytes;
-        });
+        [requiredBytes](const std::unique_ptr<RGYCLBuf>& buf) { return buf && buf->size() == requiredBytes; });
     if (it != m_fmCountBufPool.end()) {
-        auto buf = std::move(it->first);
-        if (readyEvent) {
-            *readyEvent = it->second;
-        }
+        auto buf = std::move(*it);
         m_fmCountBufPool.erase(it);
         return buf;
     }
     return m_cl->createBuffer(requiredBytes, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR);
 }
 
-void RGYFilterKfm::releaseFMCountBuf(std::unique_ptr<RGYCLBuf>&& buf, const RGYOpenCLEvent& readyEvent) {
+void RGYFilterKfm::releaseFMCountBuf(std::unique_ptr<RGYCLBuf>&& buf) {
     if (!buf) {
         return;
     }
     static constexpr size_t KFM_FMCOUNT_BUF_POOL_MAX = KFM_FMCOUNT_PAIRS * 2;
-    m_fmCountBufPool.emplace_back(std::move(buf), readyEvent);
+    m_fmCountBufPool.push_back(std::move(buf));
     while (m_fmCountBufPool.size() > KFM_FMCOUNT_BUF_POOL_MAX) {
         m_fmCountBufPool.pop_front();
     }
@@ -3378,33 +3371,13 @@ RGY_ERR RGYFilterKfm::clearPendingFMCounts() {
     }
 
     RGY_ERR sts = RGY_ERR_NONE;
-    RGYOpenCLQueue *queue = m_cl ? &m_cl->queue() : nullptr;
     for (auto& pending : m_pendingFMCounts) {
-        auto& fmCountBuf = pending.countBuf;
-        if (!fmCountBuf) {
-            continue;
+        const auto waitSts = pending.readEvent.wait();
+        if (waitSts == RGY_ERR_NONE) {
+            releaseFMCountBuf(std::move(pending.countBuf));
+        } else if (sts == RGY_ERR_NONE) {
+            sts = waitSts;
         }
-        if (fmCountBuf->isMapped()) {
-            const auto waitSts = fmCountBuf->mapEvent().wait();
-            if (waitSts != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
-                sts = waitSts;
-            }
-            const auto unmapSts = queue ? fmCountBuf->unmapBuffer(*queue) : fmCountBuf->unmapBuffer();
-            if (unmapSts != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
-                sts = unmapSts;
-            }
-        }
-    }
-
-    if (queue) {
-        const auto finishSts = queue->finish();
-        if (finishSts != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
-            sts = finishSts;
-        }
-    }
-
-    for (auto& pending : m_pendingFMCounts) {
-        releaseFMCountBuf(std::move(pending.countBuf));
     }
     m_pendingFMCounts.clear();
     return sts;
@@ -4574,8 +4547,8 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
 
     auto sts = RGY_ERR_NONE;
 
-    const size_t countBytes = sizeof(RGYKFM::FMCount) * KFM_FMCOUNT_PAIRS * 2;
     KfmPendingFMCount pending;
+    const size_t countBytes = sizeof(pending.hostCounts);
     pending.cycle = cycle;
     pending.countParity = kfmFrameParity(&src[3]->frame->frame);
     pending.completeWindow = !drain;
@@ -4593,8 +4566,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             pending.reusePrevious = src[i]->sourceIndex == previous.tailSourceIndices[i];
         }
     }
-    RGYOpenCLEvent countBufReadyEvent;
-    pending.countBuf = acquireFMCountBuf(countBytes, &countBufReadyEvent);
+    pending.countBuf = acquireFMCountBuf(countBytes);
     if (!pending.countBuf) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate KFM FMCount buffer.\n"));
         return RGY_ERR_MEMORY_ALLOC;
@@ -4602,12 +4574,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
 
     const cl_int zero = 0;
     RGYOpenCLEvent initEvent;
-    // 再利用バッファへの書き込みは同じ生成キューのunmap完了後に行う
-    std::vector<RGYOpenCLEvent> initWaitEvents;
-    if (countBufReadyEvent() != nullptr) {
-        initWaitEvents.push_back(countBufReadyEvent);
-    }
-    sts = m_cl->setBuf(&zero, sizeof(zero), countBytes, pending.countBuf.get(), queue, initWaitEvents, &initEvent);
+    sts = m_cl->setBuf(&zero, sizeof(zero), countBytes, pending.countBuf.get(), queue, {}, &initEvent);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to clear KFM FMCount buffer: %s.\n"), get_err_mes(sts));
         return sts;
@@ -4757,19 +4724,33 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             pairCountEvents.push_back(prevCountEvent);
         }
     }
-    // ROCmでは、別キューのmapがwait-listの完了を待たずにCL_COMPLETEになり、
-    // 未完成の値を読むことがあった(ALLOC_HOST_PTRバッファ)。生成と同じキューでmapする。
-    sts = pending.countBuf->queueMapBuffer(queue, CL_MAP_READ, pairCountEvents, RGY_CL_MAP_BLOCK_NONE, "kfm.fmcount.cycle");
+    // 非同期readの書き込み先をキュー内に置き、完了イベントを待つまでアドレスを固定する。
+    m_pendingFMCounts.push_back(std::move(pending));
+    auto &submitted = m_pendingFMCounts.back();
+    std::array<cl_event, KFM_FMCOUNT_PAIRS> waitList;
+    std::transform(pairCountEvents.begin(), pairCountEvents.end(), waitList.begin(), [](const RGYOpenCLEvent &event) { return event(); });
+    auto &perf = RGYOpenCLPerfCollector::instance();
+    const bool perfEnabled = perf.isEnabled();
+    const auto hostStart = perfEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    sts = err_cl_to_rgy(clEnqueueReadBuffer(queue.get(), submitted.countBuf->mem(), CL_FALSE, 0, countBytes,
+        submitted.hostCounts.data(), (cl_uint)pairCountEvents.size(), pairCountEvents.empty() ? nullptr : waitList.data(),
+        submitted.readEvent.reset_ptr()));
+    if (perfEnabled && sts == RGY_ERR_NONE) {
+        const auto hostEnd = std::chrono::steady_clock::now();
+        const auto startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(hostStart.time_since_epoch()).count();
+        const auto endNs = std::chrono::duration_cast<std::chrono::nanoseconds>(hostEnd.time_since_epoch()).count();
+        perf.recordCommand("clEnqueueReadBuffer:kfm.fmcount.cycle", countBytes, endNs - startNs, submitted.readEvent,
+            startNs, endNs, (uint64_t)(uintptr_t)queue.get());
+    }
     if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to map KFM FMCount buffer: %s.\n"), get_err_mes(sts));
+        m_pendingFMCounts.pop_back();
+        AddMessage(RGY_LOG_ERROR, _T("failed to read KFM FMCount buffer: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    queue.flush();
-    m_pendingFMCounts.push_back(std::move(pending));
-    return RGY_ERR_NONE;
+    return queue.flush();
 }
 
-RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, int cycle, bool drain, RGYOpenCLQueue &queue) {
+RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, int cycle, bool drain) {
     if (m_pendingFMCounts.empty() || m_pendingFMCounts.front().cycle != cycle) {
         return RGY_ERR_MORE_DATA;
     }
@@ -4779,38 +4760,21 @@ RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, 
 
     auto& pending = m_pendingFMCounts.front();
     counts = {};
-    RGYOpenCLQueue& mapQueue = queue;
-    RGY_ERR sts = RGY_ERR_NONE;
-    auto& fmCountBuf = pending.countBuf;
-    if (!fmCountBuf) {
-        AddMessage(RGY_LOG_ERROR, _T("KFM FMCount pending buffer is missing.\n"));
-        return RGY_ERR_NULL_PTR;
-    }
-    const auto waitSts = fmCountBuf->mapEvent().wait();
+    const auto waitSts = pending.readEvent.wait();
     if (waitSts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM FMCount map event: %s.\n"), get_err_mes(waitSts));
+        AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM FMCount read event: %s.\n"), get_err_mes(waitSts));
         return waitSts;
-    }
-    const auto *gpuCounts = reinterpret_cast<const RGYKFM::FMCount *>(fmCountBuf->mappedPtr());
-    if (!gpuCounts) {
-        const auto unmapSts = fmCountBuf->unmapBuffer(mapQueue);
-        if (unmapSts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to unmap KFM FMCount buffer after access error: %s.\n"), get_err_mes(unmapSts));
-        }
-        AddMessage(RGY_LOG_ERROR, _T("failed to access KFM FMCount buffer.\n"));
-        return RGY_ERR_NULL_PTR;
     }
     // 読み戻しは周期順なので、直前周期の解決済み整数カウントを同期追加なしで補える。
     if (pending.reusePrevious && m_previousFMCountCycle + 1 != pending.cycle) {
-        fmCountBuf->unmapBuffer(mapQueue);
         AddMessage(RGY_LOG_ERROR, _T("KFM previous FMCount cycle is missing.\n"));
         return RGY_ERR_INVALID_CALL;
     }
     for (int pair = 0; pair < KFM_FMCOUNT_PAIRS; pair++) {
         const int countFrameIndex = pending.cycle * 5 - 3 + pair + 1;
         if (countFrameIndex >= 0) {
-            counts[pair * 2 + 0] = gpuCounts[pair * 2 + 0];
-            counts[pair * 2 + 1] = gpuCounts[pair * 2 + 1];
+            counts[pair * 2 + 0] = pending.hostCounts[pair * 2 + 0];
+            counts[pair * 2 + 1] = pending.hostCounts[pair * 2 + 1];
         }
     }
     if (pending.reusePrevious) {
@@ -4824,23 +4788,9 @@ RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, 
             counts[pair * 2 + 1] = counts[firstValidPair * 2 + 1];
         }
     }
-    // 以前はunmap後にmapQueue.finish()でホスト同期していたが、unmap完了イベントを
-    // プールに持たせ、次の書き込み(submitFMCountsのsetBuf)にデバイス側で待たせる
-    RGYOpenCLEvent unmapEvent;
-    sts = fmCountBuf->unmapBuffer(mapQueue, {}, &unmapEvent);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to unmap KFM FMCount buffer: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    // 再利用時の依存が進むよう、unmapを生成キューへ投入しておく
-    sts = mapQueue.flush();
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to flush KFM FMCount readback queue: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
     m_previousFMCounts = counts;
     m_previousFMCountCycle = pending.cycle;
-    releaseFMCountBuf(std::move(fmCountBuf), unmapEvent);
+    releaseFMCountBuf(std::move(pending.countBuf));
     m_pendingFMCounts.pop_front();
     return RGY_ERR_NONE;
 }
@@ -4885,7 +4835,7 @@ RGY_ERR RGYFilterKfm::analyzeAvailableSource(bool drain, RGYOpenCLQueue &queue) 
         auto sts = RGY_ERR_NONE;
         {
             KfmProfileScope profile(m_kfmProfile, m_kfmProfile.readbackFMCounts, m_nextAnalyzeCycle);
-            sts = readbackFMCounts(counts, m_nextAnalyzeCycle, drain, queue);
+            sts = readbackFMCounts(counts, m_nextAnalyzeCycle, drain);
         }
         if (sts == RGY_ERR_MORE_DATA) {
             return RGY_ERR_NONE;
