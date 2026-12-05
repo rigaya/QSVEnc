@@ -122,6 +122,7 @@ RGY_DISABLE_WARNING_POP
 #include "rgy_filter_chromashift.h"
 #include "rgy_filter_deblock.h"
 #include "rgy_filter_deflicker.h"
+#include "rgy_filter_autolevels.h"
 #include "rgy_filter_stab.h"
 #include "rgy_filter_colorfix.h"
 #include "rgy_filter_dehalo.h"
@@ -2808,6 +2809,7 @@ std::vector<VppType> CQSVPipeline::CreateVppFilterOrder(const sInputParams *inpu
     if (inputParam->vpp.chromashift.enable) filterPipeline.push_back(VppType::CL_CHROMASHIFT);
     if (inputParam->vpp.deblock.enable)    filterPipeline.push_back(VppType::CL_DEBLOCK);
     if (inputParam->vpp.deflicker.enable)  filterPipeline.push_back(VppType::CL_DEFLICKER);
+    if (inputParam->vpp.autolevels.enable) filterPipeline.push_back(VppType::CL_AUTOLEVELS);
     if (inputParam->vpp.stab.enable)       filterPipeline.push_back(VppType::CL_STAB);
     if (inputParam->vpp.colorfix.enable)   filterPipeline.push_back(VppType::CL_COLORFIX);
     if (inputParam->vpp.dehalo.enable)     filterPipeline.push_back(VppType::CL_DEHALO);
@@ -4156,6 +4158,31 @@ RGY_ERR CQSVPipeline::AddFilterOpenCL(std::vector<std::unique_ptr<RGYFilter>>& c
         inputFrame = param->frameOut;
         m_encFps = param->baseFps;
         //登録
+        clfilters.push_back(std::move(filter));
+        return RGY_ERR_NONE;
+    }
+    if (vppType == VppType::CL_AUTOLEVELS) {
+        auto filter = std::make_unique<RGYFilterAutoLevels>(m_cl);
+        auto param = std::make_shared<RGYFilterParamAutoLevels>();
+        param->autolevels = params->vpp.autolevels;
+        param->sampleBitDepth = std::min<int>(RGY_CSP_BIT_DEPTH[inputFrame.csp], getEncoderBitdepth(params));
+        param->vui = vuiInfo;
+        const auto inputRange = param->vui.colorrange;
+        const auto requestedRange = params->common.out_vui.colorrange;
+        if ((inputRange == RGY_COLORRANGE_UNSPECIFIED || inputRange == RGY_COLORRANGE_AUTO)
+            && (requestedRange == RGY_COLORRANGE_FULL || requestedRange == RGY_COLORRANGE_LIMITED)) {
+            param->vui.colorrange = requestedRange;
+        }
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        auto sts = filter->init(param, m_pQSVLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
         clfilters.push_back(std::move(filter));
         return RGY_ERR_NONE;
     }

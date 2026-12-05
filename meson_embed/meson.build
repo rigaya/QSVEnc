@@ -106,6 +106,7 @@ resource_specs = [
   ['rgy_filter_clahe_cl', '../QSVPipeline/rgy_filter_clahe.cl', 'QSVPipeline_rgy_filter_clahe_cl'],
   ['rgy_filter_dehaze_cl', '../QSVPipeline/rgy_filter_dehaze.cl', 'QSVPipeline_rgy_filter_dehaze_cl'],
   ['rgy_filter_deflicker_cl', '../QSVPipeline/rgy_filter_deflicker.cl', 'QSVPipeline_rgy_filter_deflicker_cl'],
+  ['rgy_filter_autolevels_cl', '../QSVPipeline/rgy_filter_autolevels.cl', 'QSVPipeline_rgy_filter_autolevels_cl'],
   ['rgy_filter_stab_cl', '../QSVPipeline/rgy_filter_stab.cl', 'QSVPipeline_rgy_filter_stab_cl'],
   ['rgy_filter_colorfix_cl', '../QSVPipeline/rgy_filter_colorfix.cl', 'QSVPipeline_rgy_filter_colorfix_cl'],
   ['rgy_filter_warpsharp_cl', '../QSVPipeline/rgy_filter_warpsharp.cl', 'QSVPipeline_rgy_filter_warpsharp_cl'],

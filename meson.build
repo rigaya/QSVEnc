@@ -813,6 +813,7 @@ qsvpipeline_sources = files(
   'QSVPipeline/rgy_filter_clahe.cpp',
   'QSVPipeline/rgy_filter_dehaze.cpp',
   'QSVPipeline/rgy_filter_deflicker.cpp',
+  'QSVPipeline/rgy_filter_autolevels.cpp',
   'QSVPipeline/rgy_filter_stab.cpp',
   'QSVPipeline/rgy_filter_colorfix.cpp',
   'QSVPipeline/rgy_filter_anime4k.cpp',
