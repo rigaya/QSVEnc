@@ -2199,8 +2199,14 @@ RGY_ERR CQSVPipeline::InitOutput(sInputParams *inputParams) {
         muxerCmdline = trim(gen_cmd(inputParams, false, RGYDisableGenCmdFlags::FilePath | RGYDisableGenCmdFlags::CtrlPrms | RGYDisableGenCmdFlags::InputPrms));
     }
 
+    // エンコーダの挙動に由来する補正(RGYOutputEncoderPrm)を RGYOutput 側へ渡す。
+    // VA-API 由来の補正(HEVC の conformance window、H.264 SPS の色記述・SAR の
+    // h264_metadata BSF 後付け)は、RGYOutput::InitVideoBsf 側が ENCODER_VCEENC で
+    // ガードされているため VCEEnc 専用。QSVEnc の VA-API backend で必要になった場合は
+    // ここで m_backend == QSVBackend::VAAPI を条件に設定する。
     err = initWriters(m_pFileWriter, m_pFileWriterListAudio, m_pFileReader, m_AudioReaders,
         &inputParams->common, &inputParams->input, &inputParams->ctrl, outputVideoInfo,
+        RGYOutputEncoderPrm(),
         m_trimParam, m_outputTimebase,
 #if ENABLE_AVSW_READER
         m_Chapters,

@@ -711,15 +711,45 @@ RGY_ERR RGYEncoderVA::init(RGYDeviceVA *dev, const RGYVAEncParam& prm, std::shar
     ctx->gop_size = prm.gopLen > 0 ? prm.gopLen : avFps.num * VA_DEFAULT_GOP_SECONDS / avFps.den;
     ctx->max_b_frames = maxBFrames;
     ctx->refs = m_refs;
-    ctx->sample_aspect_ratio = avSar;
+    // mesa(radeonsi) の VA-API H.264 encoder は、packed header として渡された SPS を
+    // 内部で再解析する。VUI の色記述(colour_description)と aspect_ratio が同時に
+    // 含まれるビット列では bit reader(vl_vlc) のビット数管理が壊れ、
+    // vl_rbsp_ue() の先頭1ビット探索が抜けないまま無限ループする(CPU100%ではまり)。
+    // SPS を最小形(色記述・SAR なし)にすれば回避できるため、VCEEnc の VA-API H.264 では
+    // 色記述と SAR をエンコーダに渡さない。
+    // ffmpeg 側は sample_aspect_ratio が 0/0 のとき aspect_ratio_info を、
+    // 色記述が全て UNSPECIFIED のとき colour_description/video_signal_type を
+    // 省略する(hw_base_encode_h264.c)。
+    // どちらも RGYOutput::InitVideoBsf で h264_metadata BSF により出力側へ後付けする
+    // (色記述は元々 VCEEnc では BSF で常に上書きされている)。
+    // 出力側に後付けさせる判断は RGYOutputEncoderPrm::deferSpsVuiToBsf
+    // (VCECore::initOutput から RGYOutput::Init へ渡す) が行う。
+    // 後付け後は SPS が修正前とバイト単位で同一になることを確認済み(非退行)。
+    const bool suppressSpsVui = (ENCODER_VCEENC && prm.codec == RGY_CODEC_H264);
+    // SAR を 0/0 で渡すと ffmpeg は SPS に aspect_ratio_info を書かない。
+    // 実際の SAR は RGYOutput::InitVideoBsf の h264_metadata BSF
+    // (sample_aspect_ratio) で出力側に後付けする。
+    ctx->sample_aspect_ratio = (suppressSpsVui) ? AVRational{ 0, 0 } : avSar;
     ctx->profile = prm.profile;
     ctx->level = prm.level;
     if (prm.qpMin.has_value()) ctx->qmin = prm.qpMin.value();
     if (prm.qpMax.has_value()) ctx->qmax = prm.qpMax.value();
-    ctx->color_primaries = (AVColorPrimaries)prm.vui.colorprim;
-    ctx->color_trc = (AVColorTransferCharacteristic)prm.vui.transfer;
-    ctx->colorspace = (AVColorSpace)prm.vui.matrix;
-    ctx->color_range = (AVColorRange)prm.vui.colorrange;
+    if (suppressSpsVui) {
+        // 色記述を全て UNSPECIFIED にすると ffmpeg は SPS に
+        // colour_description(と video_signal_type)自体を書かない。
+        // 指定値・入力由来の値は RGYOutput::InitVideoBsf の h264_metadata BSF
+        // (colour_primaries / transfer_characteristics / matrix_coefficients /
+        // video_full_range_flag) で出力側に後付けするため、情報は落ちない。
+        ctx->color_primaries = AVCOL_PRI_UNSPECIFIED;
+        ctx->color_trc = AVCOL_TRC_UNSPECIFIED;
+        ctx->colorspace = AVCOL_SPC_UNSPECIFIED;
+        ctx->color_range = AVCOL_RANGE_UNSPECIFIED;
+    } else {
+        ctx->color_primaries = (AVColorPrimaries)prm.vui.colorprim;
+        ctx->color_trc = (AVColorTransferCharacteristic)prm.vui.transfer;
+        ctx->colorspace = (AVColorSpace)prm.vui.matrix;
+        ctx->color_range = (AVColorRange)prm.vui.colorrange;
+    }
     ctx->hw_frames_ctx = av_buffer_ref(m_hwframes.get());
     if (ctx->hw_frames_ctx == nullptr) return RGY_ERR_NULL_PTR;
 
