@@ -7058,11 +7058,13 @@ RGY_ERR CQSVPipeline::CheckCurrentVideoParam(TCHAR *str, mfxU32 bufSize) {
 #endif
         getGPUInfo("Intel", gpu_info, _countof(gpu_info), GetAdapterID(m_device->mfxSession().get()), (m_cl) ? m_cl->platform() : nullptr, (m_cl) ? false : true, m_device->intelDeviceInfo());
     }
-    TCHAR info[4096] = { 0 };
-    mfxU32 info_len = 0;
+    // --dynamic-rc が多いと設定ダンプが 4096 文字を超える。
+    // Linux の _stprintf_s はサイズを無視して vsprintf するため、固定バッファだとスタックを破壊する。
+    tstring info;
+    info.reserve(4096);
 
-#define PRINT_INFO(fmt, ...) { info_len += _stprintf_s(info + info_len, _countof(info) - info_len, fmt, __VA_ARGS__); }
-#define PRINT_INT_AUTO(fmt, i) { if ((i) != 0) { info_len += _stprintf_s(info + info_len, _countof(info) - info_len, fmt, i); } else { info_len += _stprintf_s(info + info_len, _countof(info) - info_len, (fmt[_tcslen(fmt)-1]=='\n') ? _T("Auto\n") : _T("Auto")); } }
+#define PRINT_INFO(...) { info += strsprintf(__VA_ARGS__); }
+#define PRINT_INT_AUTO(fmt, i) { if ((i) != 0) { info += strsprintf(fmt, i); } else { info += (fmt[_tcslen(fmt)-1]==_T('\n')) ? _T("Auto\n") : _T("Auto"); } }
     PRINT_INFO(    _T("%s\n"), get_encoder_version());
 #if ENABLE_VAAPI
     PRINT_INFO(    _T("Backend        %s\n"), m_backend == QSVBackend::VAAPI ? _T("vaapi") : _T("qsv"));
@@ -7563,9 +7565,12 @@ RGY_ERR CQSVPipeline::CheckCurrentVideoParam(TCHAR *str, mfxU32 bufSize) {
         }
     }
 
-    PrintMes(RGY_LOG_INFO, info);
+    PrintMes(RGY_LOG_INFO, _T("%s"), info.c_str());
     if (str && bufSize > 0) {
-        _tcscpy_s(str, bufSize, info);
+        // Linux の _tcscpy_s はサイズを無視する。呼び出し側バッファを超えた分は切り捨てる。
+        const size_t copyLen = std::min(info.length(), static_cast<size_t>(bufSize - 1));
+        memcpy(str, info.c_str(), copyLen * sizeof(TCHAR));
+        str[copyLen] = _T('\0');
     }
 
     return RGY_ERR_NONE;
