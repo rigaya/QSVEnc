@@ -4389,8 +4389,11 @@ LinuxではOpenVINO Runtimeの追加インストールが必要です。Ubuntu�
   | Anime4K Upscale CNN | 超解像 | anime4k_upscale_cnn_s, anime4k_upscale_cnn_s_dn, anime4k_upscale_cnn_m, anime4k_upscale_cnn_m_dn, anime4k_upscale_cnn_l, anime4k_upscale_cnn_l_dn, anime4k_upscale_cnn_ul, anime4k_upscale_cnn_ul_dn, anime4k_upscale_cnn_vl, anime4k_upscale_cnn_vl_dn |
   | Anime4K GAN | 超解像 (GAN) | anime4k_gan_s_x2, anime4k_gan_m_x2, anime4k_gan_l_x3, anime4k_gan_vl_x3, anime4k_gan_ul_x4, anime4k_gan_uul_x4 |
   | HDRTVNet++ | SDR→HDR変換 (stable: 時間的な明滅を抑える固定カラーマッピング) | hdrtvnetpp_agcm_dynamic, hdrtvnetpp_agcm_stable, hdrtvnetpp_ensemble_dynamic, hdrtvnetpp_ensemble_stable |
+  | HDRTVDM | SDR→HDR変換(等倍、出力はBT.2020/PQ) | hdrtvdm, hdrtvdm_3dm, hdrtvdm_davinci |
   | FBCNN | JPEGブロックノイズ除去 (flexはnoise=で品質係数を指定) | fbcnn_color_blind, fbcnn_gray_blind, fbcnn_color_flex, fbcnn_gray_flex |
   | NAFNet | モーションぼけ除去/ノイズ除去 (等倍) | nafnet_gopro_width32, nafnet_reds_width64, nafnet_sidd_width32, nafnet_sidd_width64 |
+  | İvme | 等倍ノイズ除去(noise=でσ、省略時15) | ivme_denoise_v1 |
+  | Restormer | 実写ノイズ除去(等倍) | restormer_real_denoising |
   | super-image | 軽量超解像 (2x/3x/4x) | pan_2x/3x/4x, pan_bam_2x/3x/4x, carn_2x/3x/4x, carn_bam_2x/3x/4x, a2n_2x/3x/4x, awsrn_bam_2x/3x/4x, msrn_2x/3x/4x, msrn_bam_2x/3x/4x |
   | WebSR | 超解像 | websr_cnn2x_s_rl, websr_cnn2x_s_an, websr_cnn2x_s_3d, websr_cnn2x_m_rl, websr_cnn2x_m_an, websr_cnn2x_m_3d, websr_cnn2x_l_rl, websr_cnn2x_l_an, websr_cnn2x_l_3d |
   | waifu2x CUNet | 超解像/ノイズ除去 | waifu2x_cunet_scale2x, waifu2x_cunet_noise0, waifu2x_cunet_noise0_scale2x, waifu2x_cunet_noise1, waifu2x_cunet_noise1_scale2x, waifu2x_cunet_noise2, waifu2x_cunet_noise2_scale2x, waifu2x_cunet_noise3, waifu2x_cunet_noise3_scale2x |
@@ -4398,9 +4401,13 @@ LinuxではOpenVINO Runtimeの追加インストールが必要です。Ubuntu�
   | waifu2x VGG7 | 超解像/ノイズ除去 | waifu2x_vgg7_art_scale2x, waifu2x_vgg7_art_noise0, waifu2x_vgg7_art_noise1, waifu2x_vgg7_art_noise2, waifu2x_vgg7_art_noise3, waifu2x_vgg7_art_y_scale2x, waifu2x_vgg7_art_y_noise1, waifu2x_vgg7_art_y_noise2, waifu2x_vgg7_art_y_noise3, waifu2x_vgg7_photo_scale2x, waifu2x_vgg7_photo_noise0, waifu2x_vgg7_photo_noise1, waifu2x_vgg7_photo_noise2, waifu2x_vgg7_photo_noise3, waifu2x_vgg7_ukbench_scale2x |
   | Real-CUGAN | 超解像/ノイズ除去 (アニメ向け) | up2x_latest_no_denoise, up2x_latest_conservative, up2x_latest_denoise1x, up2x_latest_denoise2x, up2x_latest_denoise3x, up3x_latest_no_denoise, up3x_latest_conservative, up3x_latest_denoise3x, up4x_latest_no_denoise, up4x_latest_conservative, up4x_latest_denoise3x, upcunet2x_no_denoise, upcunet2x_no_denoise_int8, upcunet2x_no_denoise_int8_v2 |
   | Real-ESRGAN | 超解像 | realesr_animevideov3, realesr_general_x4v3, realesr_general_wdn_x4v3, realesrgan_anime_6b, realesrgan_anime_6b_int8, realesrgan_anime_6b_int8_v3, realesrgan_x2plus, realesrgan_x4plus, realesrgan_x4plus_anime_6b, realesrnet_x4plus |
+  | PULSE | 実写2倍拡大 | 2x_pulse_fast |
+  | LiveActionV1 | 実写修復・2倍拡大 | 2xliveactionv1_span_490000 |
+  | VHS2HD | VHS修復・2倍拡大 | 2xvhs2hd-realplksr |
   | BSRGAN | 超解像 (実写、劣化復元) | bsrgan, bsrganx2, bsrnet |
   | RAVU | 超解像 | ravu_lite_r2, ravu_lite_r3, ravu_lite_r4, ravu_r2, ravu_r3, ravu_r4, ravu_3x_r2, ravu_3x_r3, ravu_3x_r4, ravu_zoom_2x_r2, ravu_zoom_2x_r2_ar, ravu_zoom_3x_r2, ravu_zoom_3x_r2_ar, ravu_zoom_4x_r2, ravu_zoom_4x_r2_ar, ravu_zoom_2x_r3, ravu_zoom_2x_r3_ar, ravu_zoom_3x_r3, ravu_zoom_3x_r3_ar, ravu_zoom_4x_r3, ravu_zoom_4x_r3_ar |
   | EDSR | 超解像 | edsr_baseline_x2, edsr_baseline_x3, edsr_baseline_x4 |
+  | EDVR | 時系列超解像(frames=5、固定解像度) | edvrm_x4_128x128_frames5, edvrm_x4_160x88_frames5 |
   | ESRGAN/FSSR/RealSR | 超解像 | esrgan, fssr_dped, fssr_jpeg, realsr_dped, realsr_jpeg |
   | NNEDI3 | 超解像 (2倍拡大) | nnedi3_nns16_win8x4, nnedi3_nns16_win8x6, nnedi3_nns32_win8x4, nnedi3_nns32_win8x6, nnedi3_nns64_win8x4, nnedi3_nns64_win8x6, nnedi3_nns128_win8x4, nnedi3_nns128_win8x6, nnedi3_nns256_win8x4, nnedi3_nns256_win8x6 |
   | KAIR Denoise | ノイズ除去 | dncnn3, dncnn_15, dncnn_25, dncnn_50, dncnn_color_blind, dncnn_gray_blind, drunet_color, drunet_color_int8, drunet_gray, drunet_deblocking_color, drunet_deblocking_grayscale, fdncnn_color, fdncnn_color_clip, fdncnn_gray, fdncnn_gray_clip, ffdnet_color, ffdnet_color_clip, ffdnet_gray, ffdnet_gray_clip |
@@ -4413,6 +4420,10 @@ LinuxではOpenVINO Runtimeの追加インストールが必要です。Ubuntu�
   --vpp-onnx model=anime4k_restore_cnn_l,out_res=-2x1080
   --vpp-onnx model=hdrtvnetpp_agcm_dynamic,colormatrix=bt709 --output-depth 10 --colormatrix bt2020nc --colorprim bt2020 --transfer smpte2084
   --vpp-onnx model=hdrtvnetpp_agcm_stable,colormatrix=bt709 --output-depth 10 --colormatrix bt2020nc --colorprim bt2020 --transfer smpte2084
+  --vpp-onnx model=hdrtvdm,colormatrix=bt709 --output-depth 10 --colormatrix bt2020nc --colorprim bt2020 --transfer smpte2084
+  --vpp-onnx model=ivme_denoise_v1,noise=15
+  --vpp-onnx model=restormer_real_denoising
+  --vpp-onnx model=2x_pulse_fast
   ```
 
 ### --vpp-onnx-deint [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
