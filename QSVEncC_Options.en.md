@@ -131,6 +131,7 @@
   - [--atc-sei \<string\> or \<int\> \[HEVC only\]](#--atc-sei-string-or-int-hevc-only)
   - [--dhdr10-info \<string\> \[HEVC, AV1\]](#--dhdr10-info-string-hevc-av1)
   - [--dhdr10-info copy \[HEVC, AV1\]](#--dhdr10-info-copy-hevc-av1)
+  - [--dhdr10-gen \[HEVC, AV1\]](#--dhdr10-gen-hevc-av1)
   - [--dolby-vision-profile \<string\> \[HEVC, AV1\]](#--dolby-vision-profile-string-hevc-av1)
   - [--dolby-vision-rpu \<string\> \[HEVC, AV1\]](#--dolby-vision-rpu-string-hevc-av1)
   - [--dolby-vision-rpu copy \[HEVC, AV1\]](#--dolby-vision-rpu-copy-hevc-av1)
@@ -1053,6 +1054,10 @@ Apply HDR10+ dynamic metadata from specified json file. Requires [hdr10plus_gen.
 Copy HDR10+ dynamic metadata from input file.  
 Limitations for avhw reader: this option uses timestamps to reorder frames to decoded order to presentation order.
 Therefore, input files without timestamps (such as raw ES), are not supported. Please try for avsw reader for that case.
+
+### --dhdr10-gen [HEVC, AV1]
+Generate HDR10+ Profile A metadata from every final 10-bit PQ BT.2020 4:2:0 frame and attach it in the same encode. Requires OpenCL. Adds one frame of filter delay, without a JSON file or scene analysis. Cannot be combined with `--dhdr10-info`.
+
 
 ### --dolby-vision-profile &lt;string&gt; [HEVC, AV1]
 Output file which is specified in Dolby Vision profile. Recommended to be used with [--dolby-vision-rpu](#--dolby-vision-rpu-string).

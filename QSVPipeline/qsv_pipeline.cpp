@@ -123,6 +123,7 @@ RGY_DISABLE_WARNING_POP
 #include "rgy_filter_deblock.h"
 #include "rgy_filter_deflicker.h"
 #include "rgy_filter_autolevels.h"
+#include "rgy_filter_hdr10plus_gen.h"
 #include "rgy_filter_stab.h"
 #include "rgy_filter_colorfix.h"
 #include "rgy_filter_dehalo.h"
@@ -1296,7 +1297,7 @@ RGY_ERR CQSVPipeline::InitMfxEncodeParams(sInputParams *pInParams, std::vector<s
             m_encParams.cop2.MaxFrameSize = (decltype(m_encParams.cop2.MaxFrameSize))pInParams->maxFrameSize;
         }
         if (check_lib_version(m_mfxVer, MFX_LIB_VERSION_1_8)) {
-            if (m_hdr10plus || m_hdr10plusMetadataCopy || m_dovirpu || pInParams->common.doviProfile != 0 || (m_hdrseiOut && m_hdrseiOut->gen_nal().size() > 0) || m_parallelEnc) {
+            if (m_hdr10plus || m_hdr10plusMetadataCopy || pInParams->common.hdr10plusGen || m_dovirpu || pInParams->common.doviProfile != 0 || (m_hdrseiOut && m_hdrseiOut->gen_nal().size() > 0) || m_parallelEnc) {
                 m_encParams.cop2.RepeatPPS = MFX_CODINGOPTION_ON;
             } else {
                 m_encParams.cop2.RepeatPPS = get_codingopt(pInParams->repeatHeaders);
@@ -2838,6 +2839,7 @@ std::vector<VppType> CQSVPipeline::CreateVppFilterOrder(const sInputParams *inpu
     if (inputParam->vppmfx.percPreEnc)     filterPipeline.push_back(VppType::MFX_PERC_ENC_PREFILTER);
     if (inputParam->vpp.overlay.size() > 0)  filterPipeline.push_back(VppType::CL_OVERLAY);
     if (inputParam->vppmfx.aiFrameInterpolation.enable) filterPipeline.push_back(VppType::MFX_AI_FRAMEINTERP);
+    if (inputParam->common.hdr10plusGen) filterPipeline.push_back(VppType::CL_HDR10PLUS_GEN);
 
     return filterPipeline;
 }
@@ -4161,6 +4163,26 @@ RGY_ERR CQSVPipeline::AddFilterOpenCL(std::vector<std::unique_ptr<RGYFilter>>& c
         clfilters.push_back(std::move(filter));
         return RGY_ERR_NONE;
     }
+    if (vppType == VppType::CL_HDR10PLUS_GEN) {
+        auto filter = std::make_unique<RGYFilterHdr10plusGen>(m_cl);
+        auto param = std::make_shared<RGYFilterParamHdr10plusGen>();
+        // エンコーダが出力するVUIで判定・換算する。InitFilters()でm_encVUIを決めるのと同じ手順。
+        param->vui = params->common.out_vui;
+        param->vui.apply_auto(vuiInfo, inputFrame.height);
+        param->sampleBitDepth = std::min<int>(RGY_CSP_BIT_DEPTH[inputFrame.csp], getEncoderBitdepth(params));
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        auto sts = filter->init(param, m_pQSVLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        clfilters.push_back(std::move(filter));
+        return RGY_ERR_NONE;
+    }
     if (vppType == VppType::CL_AUTOLEVELS) {
         auto filter = std::make_unique<RGYFilterAutoLevels>(m_cl);
         auto param = std::make_shared<RGYFilterParamAutoLevels>();
@@ -4732,6 +4754,10 @@ RGY_ERR CQSVPipeline::InitFilters(sInputParams *inputParam) {
 
     m_vpFilters.clear();
 
+    if (inputParam->common.hdr10plusGen && !m_cl) {
+        PrintMes(RGY_LOG_ERROR, _T("--dhdr10-gen requires OpenCL.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
     std::vector<VppType> filterPipeline = InitFiltersCreateVppList(inputParam, cspConvRequired, cropRequired, resizeRequired);
     if (filterPipeline.size() == 0) {
         PrintMes(RGY_LOG_DEBUG, _T("No filters required.\n"));
@@ -5613,7 +5639,8 @@ RGY_ERR CQSVPipeline::Init(sInputParams *pParams) {
 
     InitLog(pParams);
 
-    RGY_ERR sts = RGY_ERR_NONE;
+    RGY_ERR sts = rgy_hdr10plus_gen_check(pParams->common, pParams->codec, *m_pQSVLog);
+    if (sts != RGY_ERR_NONE) return sts;
 
 #if ENABLE_VULKAN
     if (pParams->ctrl.enableVulkan == RGYParamInitVulkan::TargetVendor) {
