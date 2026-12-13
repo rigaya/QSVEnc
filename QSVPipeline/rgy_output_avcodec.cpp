@@ -2015,6 +2015,24 @@ RGY_ERR RGYOutputAvcodec::InitAudio(AVMuxAudio *muxAudio, AVOutputStreamPrm *inp
         }
         muxAudio->streamOut->codecpar->codec_tag = codectag;
 
+#if AV_CHANNEL_LAYOUT_STRUCT_AVAIL
+        // mov/mp4形式のmuxerはトレーラー書き出し時にチャンネルレイアウト未指定のPCMを拒否する。
+        // ストリームのないファイルが残るため、モノラル/ステレオには既定レイアウトを設定し、それ以外はエラーにする。
+        if (auto& chLayout = muxAudio->streamOut->codecpar->ch_layout; channelLayoutOrderUnspec(&chLayout) && chLayout.nb_channels > 0) {
+            const int nbChannels = chLayout.nb_channels;
+            const auto codecName = avcodec_get_name(muxAudio->streamOut->codecpar->codec_id);
+            const auto muxerName = m_Mux.format.formatCtx->oformat->name;
+            if (nbChannels <= 2) {
+                av_channel_layout_default(&chLayout, nbChannels);
+            } else if (strncmp(codecName, "pcm_", 4) == 0 && (strcmp(muxerName, "mp4") == 0 || strcmp(muxerName, "mov") == 0)) {
+                AddMessage(RGY_LOG_ERROR, _T("cannot copy audio track #%d (%s, %d channels, unspecified channel layout) to %s output.\n"),
+                    trackID(muxAudio->inTrackId), char_to_tstring(codecName).c_str(), nbChannels, char_to_tstring(muxerName).c_str());
+                AddMessage(RGY_LOG_ERROR, _T("use --audio-codec to encode the track instead of copying it.\n"));
+                return RGY_ERR_UNSUPPORTED;
+            }
+        }
+#endif
+
         if (muxAudio->streamOut->codecpar->codec_id == AV_CODEC_ID_MP3) {
             if (   muxAudio->streamOut->codecpar->block_align == 1
                 || muxAudio->streamOut->codecpar->block_align == 576
