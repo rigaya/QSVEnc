@@ -78,6 +78,30 @@ static inline Type kfm_load_src(
     return src[x * pixelStep + pixelOffset + y * pitch];
 }
 
+#if bit_depth == 8
+static inline short4 kfm_absdiff_s4(const short4 a, const short4 b) {
+    return convert_short4(abs(a - b));
+}
+
+static inline short4 kfm_calc_combe_s4(
+    const short4 L0, const short4 L1, const short4 L2, const short4 L3,
+    const short4 L4, const short4 L5, const short4 L6, const short4 L7) {
+    const short4 diff8 = kfm_absdiff_s4(L0, L7);
+    const short4 diffT =
+        kfm_absdiff_s4(L0, L1) + kfm_absdiff_s4(L1, L2) + kfm_absdiff_s4(L2, L3) + kfm_absdiff_s4(L3, L4) +
+        kfm_absdiff_s4(L4, L5) + kfm_absdiff_s4(L5, L6) + kfm_absdiff_s4(L6, L7) - diff8;
+    const short4 diffE =
+        kfm_absdiff_s4(L0, L2) + kfm_absdiff_s4(L2, L4) + kfm_absdiff_s4(L4, L6) + kfm_absdiff_s4(L6, L7) - diff8;
+    const short4 diffO =
+        kfm_absdiff_s4(L0, L1) + kfm_absdiff_s4(L1, L3) + kfm_absdiff_s4(L3, L5) + kfm_absdiff_s4(L5, L7) - diff8;
+    return diffT - diffE - diffO;
+}
+
+static inline int kfm_hsum_s4(const short4 v) {
+    return (int)v.x + (int)v.y + (int)v.z + (int)v.w;
+}
+#endif
+
 static inline uchar4 kfm_analyze_block(
     const __global uchar *src0,
     const __global uchar *src1,
@@ -93,8 +117,47 @@ static inline uchar4 kfm_analyze_block(
     const __global Type *f1 = (const __global Type *)src1;
     const int xBase = bx * 4;
     const int yBase = by * 4;
-    // 8列を同時に保持するとレジスタから溢れるため、列を順に処理して整数和を保つ。
     int4 totals = 0;
+#if bit_depth == 8
+    // pixelStep==1 かつ 4-byte 整列時は 4 列ずつ uchar4 で一括ロードし、
+    // short4 の abs で Intel IGC の abs_diff(uchar4) 展開ペナルティを回避する。
+    if (pixelStep == 1 && pixelOffset == 0 && (srcPitch & 3) == 0) {
+        const int pitch4 = srcPitch >> 2;
+        const __global uchar4 *f0_4 = (const __global uchar4 *)src0;
+        const __global uchar4 *f1_4 = (const __global uchar4 *)src1;
+        #pragma unroll
+        for (int colHalf = 0; colHalf < 2; colHalf++) {
+            const int col4 = bx + colHalf;
+            const short4 a0 = convert_short4(f0_4[col4 + (yBase + 0) * pitch4]);
+            const short4 a1 = convert_short4(f0_4[col4 + (yBase + 1) * pitch4]);
+            const short4 a2 = convert_short4(f0_4[col4 + (yBase + 2) * pitch4]);
+            const short4 a3 = convert_short4(f0_4[col4 + (yBase + 3) * pitch4]);
+            const short4 a4 = convert_short4(f0_4[col4 + (yBase + 4) * pitch4]);
+            const short4 a5 = convert_short4(f0_4[col4 + (yBase + 5) * pitch4]);
+            const short4 a6 = convert_short4(f0_4[col4 + (yBase + 6) * pitch4]);
+            const short4 a7 = convert_short4(f0_4[col4 + (yBase + 7) * pitch4]);
+            const short4 b0 = convert_short4(f1_4[col4 + (yBase + 0) * pitch4]);
+            const short4 b1 = convert_short4(f1_4[col4 + (yBase + 1) * pitch4]);
+            const short4 b2 = convert_short4(f1_4[col4 + (yBase + 2) * pitch4]);
+            const short4 b3 = convert_short4(f1_4[col4 + (yBase + 3) * pitch4]);
+            const short4 b4 = convert_short4(f1_4[col4 + (yBase + 4) * pitch4]);
+            const short4 b5 = convert_short4(f1_4[col4 + (yBase + 5) * pitch4]);
+            const short4 b6 = convert_short4(f1_4[col4 + (yBase + 6) * pitch4]);
+            const short4 b7 = convert_short4(f1_4[col4 + (yBase + 7) * pitch4]);
+            const short4 same = kfm_calc_combe_s4(a0, a1, a2, a3, a4, a5, a6, a7);
+            const short4 mixed = parity
+                ? kfm_calc_combe_s4(b0, a1, b2, a3, b4, a5, b6, a7)
+                : kfm_calc_combe_s4(a0, b1, a2, b3, a4, b5, a6, b7);
+            const short4 move0 = kfm_absdiff_s4(a0, b0) + kfm_absdiff_s4(a2, b2) + kfm_absdiff_s4(a4, b4) + kfm_absdiff_s4(a6, b6);
+            const short4 move1 = kfm_absdiff_s4(a1, b1) + kfm_absdiff_s4(a3, b3) + kfm_absdiff_s4(a5, b5) + kfm_absdiff_s4(a7, b7);
+            const short4 combe0 = parity ? same : mixed;
+            const short4 combe1 = parity ? mixed : same;
+            totals += (int4)(kfm_hsum_s4(combe0), kfm_hsum_s4(move0), kfm_hsum_s4(combe1), kfm_hsum_s4(move1));
+        }
+        return convert_uchar4(clamp(totals >> shift, (int4)0, (int4)255));
+    }
+#endif
+    // 8列を同時に保持するとレジスタから溢れるため、列を順に処理して整数和を保つ。
     #pragma unroll 1
     for (int column = 0; column < 8; column++) {
         int row0[8];
@@ -115,6 +178,55 @@ static inline uchar4 kfm_analyze_block(
         totals += (int4)(combe0, move0, combe1, move1);
     }
     return convert_uchar4(clamp(totals >> shift, (int4)0, (int4)255));
+}
+
+// prevField1.y (奇数行の move1) のみを計算する軽量版。
+static inline uchar kfm_analyze_block_move1(
+    const __global uchar *src0,
+    const __global uchar *src1,
+    const int srcPitch,
+    const int pixelStep,
+    const int pixelOffset,
+    const int bx,
+    const int by) {
+    const int shift = bit_depth - 8 + 4;
+    const int xBase = bx * 4;
+    const int yBase = by * 4;
+    int total = 0;
+#if bit_depth == 8
+    if (pixelStep == 1 && pixelOffset == 0 && (srcPitch & 3) == 0) {
+        const int pitch4 = srcPitch >> 2;
+        const __global uchar4 *f0_4 = (const __global uchar4 *)src0;
+        const __global uchar4 *f1_4 = (const __global uchar4 *)src1;
+        #pragma unroll
+        for (int colHalf = 0; colHalf < 2; colHalf++) {
+            const int col4 = bx + colHalf;
+            const short4 m =
+                kfm_absdiff_s4(convert_short4(f0_4[col4 + (yBase + 1) * pitch4]), convert_short4(f1_4[col4 + (yBase + 1) * pitch4])) +
+                kfm_absdiff_s4(convert_short4(f0_4[col4 + (yBase + 3) * pitch4]), convert_short4(f1_4[col4 + (yBase + 3) * pitch4])) +
+                kfm_absdiff_s4(convert_short4(f0_4[col4 + (yBase + 5) * pitch4]), convert_short4(f1_4[col4 + (yBase + 5) * pitch4])) +
+                kfm_absdiff_s4(convert_short4(f0_4[col4 + (yBase + 7) * pitch4]), convert_short4(f1_4[col4 + (yBase + 7) * pitch4]));
+            total += kfm_hsum_s4(m);
+        }
+        return (uchar)clamp(total >> shift, 0, 255);
+    }
+#endif
+    const int pitch = srcPitch / (int)sizeof(Type);
+    const __global Type *f0 = (const __global Type *)src0;
+    const __global Type *f1 = (const __global Type *)src1;
+    #pragma unroll 1
+    for (int column = 0; column < 8; column++) {
+        total += kfm_calc_diff(
+            kfm_load_src(f0, pitch, xBase + column, yBase + 1, pixelStep, pixelOffset),
+            kfm_load_src(f1, pitch, xBase + column, yBase + 1, pixelStep, pixelOffset),
+            kfm_load_src(f0, pitch, xBase + column, yBase + 3, pixelStep, pixelOffset),
+            kfm_load_src(f1, pitch, xBase + column, yBase + 3, pixelStep, pixelOffset),
+            kfm_load_src(f0, pitch, xBase + column, yBase + 5, pixelStep, pixelOffset),
+            kfm_load_src(f1, pitch, xBase + column, yBase + 5, pixelStep, pixelOffset),
+            kfm_load_src(f0, pitch, xBase + column, yBase + 7, pixelStep, pixelOffset),
+            kfm_load_src(f1, pitch, xBase + column, yBase + 7, pixelStep, pixelOffset));
+    }
+    return (uchar)clamp(total >> shift, 0, 255);
 }
 
 __kernel void kernel_kfm_analyze(
@@ -261,6 +373,7 @@ __kernel void kernel_kfm_count_cmflags_clean(
     }
 }
 
+__attribute__((reqd_work_group_size(32, 8, 1)))
 __kernel void kernel_kfm_analyze_count_cmflags_clean(
     __global FMCount *dst,
     const int dstOffset,
@@ -281,34 +394,74 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean(
     const int threshS,
     const int threshLS,
     const int cleanThresh) {
+    (void)prevParity;
     const int x = get_global_id(0);
     const int y = get_global_id(1);
-    if (x >= width || y >= height) return;
-    dst += dstOffset;
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
 
-    const uchar4 prevBlock = kfm_analyze_block(prevSrc0, prevSrc1, prevSrcPitch, prevParity, pixelStep, pixelOffset, x, y);
-    const uchar4 curBlock = kfm_analyze_block(curSrc0, curSrc1, curSrcPitch, curParity, pixelStep, pixelOffset, x, y);
+    uint pack0 = 0u;
+    uint pack1 = 0u;
+    if (x < width && y < height) {
+        const uchar4 curBlock = kfm_analyze_block(curSrc0, curSrc1, curSrcPitch, curParity, pixelStep, pixelOffset, x, y);
+        uchar2 v0 = (uchar2)(curBlock.x, curBlock.y);
+        uchar2 v1 = (uchar2)(curBlock.z, curBlock.w);
 
-    const uchar2 prevField1 = (uchar2)(prevBlock.z, prevBlock.w);
-    const uchar2 curField0 = (uchar2)(curBlock.x, curBlock.y);
-    const uchar2 curField1 = (uchar2)(curBlock.z, curBlock.w);
+        // prevBlock は move1 (奇数4行) のみ使い、しかも v0.y <= cleanThresh かつ v0.x > 0 の場合のみ必要。
+        if (v0.y <= cleanThresh && v0.x > 0) {
+            const uchar prevMove1 = kfm_analyze_block_move1(prevSrc0, prevSrc1, prevSrcPitch, pixelStep, pixelOffset, x, y);
+            if (prevMove1 <= cleanThresh) {
+                v0.x = 0;
+            }
+        }
+        if (curBlock.y <= cleanThresh && v1.y <= cleanThresh) {
+            v1.x = 0;
+        }
 
-    uchar2 v0 = curField0;
-    if (prevField1.y <= cleanThresh && v0.y <= cleanThresh) {
-        v0.x = 0;
+        // 各カウンタ最大256 (< 1024) なので 10bit x 3 を 1 uint にパックして workgroup 内集計する。
+        pack0 = (uint)(v0.y >= threshM) | ((uint)(v0.x >= threshS) << 10) | ((uint)(v0.x >= threshLS) << 20);
+        pack1 = (uint)(v1.y >= threshM) | ((uint)(v1.x >= threshS) << 10) | ((uint)(v1.x >= threshLS) << 20);
     }
-    uchar2 v1 = curField1;
-    if (curField0.y <= cleanThresh && v1.y <= cleanThresh) {
-        v1.x = 0;
-    }
 
-    const uchar2 vals[2] = { v0, v1 };
-    for (int i = 0; i < 2; ++i) {
-        const uchar2 v = vals[i];
-        const int dstIdx = i ^ (countParity == 0);
-        if (v.y >= threshM) atomic_add((volatile __global int *)&dst[dstIdx].move, 1);
-        if (v.x >= threshS) atomic_add((volatile __global int *)&dst[dstIdx].shima, 1);
-        if (v.x >= threshLS) atomic_add((volatile __global int *)&dst[dstIdx].lshima, 1);
+    __local uint lpack0[8][32];
+    __local uint lpack1[8][32];
+    lpack0[ly][lx] = pack0;
+    lpack1[ly][lx] = pack1;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (ly == 0) {
+        uint s0 = lpack0[0][lx] + lpack0[1][lx] + lpack0[2][lx] + lpack0[3][lx]
+                + lpack0[4][lx] + lpack0[5][lx] + lpack0[6][lx] + lpack0[7][lx];
+        uint s1 = lpack1[0][lx] + lpack1[1][lx] + lpack1[2][lx] + lpack1[3][lx]
+                + lpack1[4][lx] + lpack1[5][lx] + lpack1[6][lx] + lpack1[7][lx];
+        lpack0[0][lx] = s0;
+        lpack1[0][lx] = s1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (ly == 0 && lx == 0) {
+        uint total0 = 0u;
+        uint total1 = 0u;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) {
+            total0 += lpack0[0][i];
+            total1 += lpack1[0][i];
+        }
+        dst += dstOffset;
+        const int idx0 = (countParity == 0) ? 1 : 0;
+        const int idx1 = 1 - idx0;
+        const uint m0 = total0 & 1023u;
+        const uint s0 = (total0 >> 10) & 1023u;
+        const uint ls0 = (total0 >> 20) & 1023u;
+        const uint m1 = total1 & 1023u;
+        const uint s1 = (total1 >> 10) & 1023u;
+        const uint ls1 = (total1 >> 20) & 1023u;
+        if (m0)  atomic_add((volatile __global int *)&dst[idx0].move, (int)m0);
+        if (s0)  atomic_add((volatile __global int *)&dst[idx0].shima, (int)s0);
+        if (ls0) atomic_add((volatile __global int *)&dst[idx0].lshima, (int)ls0);
+        if (m1)  atomic_add((volatile __global int *)&dst[idx1].move, (int)m1);
+        if (s1)  atomic_add((volatile __global int *)&dst[idx1].shima, (int)s1);
+        if (ls1) atomic_add((volatile __global int *)&dst[idx1].lshima, (int)ls1);
     }
 }
 

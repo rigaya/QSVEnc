@@ -131,6 +131,170 @@ static inline Type kfm_load_src_render(
     return src[x * pixelStep + pixelOffset + y * pitch];
 }
 
+#if bit_depth == 8
+static inline short4 kfm_absdiff_render_s4(const short4 a, const short4 b) {
+    return convert_short4(abs(a - b));
+}
+
+static inline short4 kfm_calc_combe_render_s4(
+    const short4 L0, const short4 L1, const short4 L2, const short4 L3,
+    const short4 L4, const short4 L5, const short4 L6, const short4 L7) {
+    const short4 diff8 = kfm_absdiff_render_s4(L0, L7);
+    const short4 diffT =
+        kfm_absdiff_render_s4(L0, L1) + kfm_absdiff_render_s4(L1, L2) + kfm_absdiff_render_s4(L2, L3) + kfm_absdiff_render_s4(L3, L4) +
+        kfm_absdiff_render_s4(L4, L5) + kfm_absdiff_render_s4(L5, L6) + kfm_absdiff_render_s4(L6, L7) - diff8;
+    const short4 diffE =
+        kfm_absdiff_render_s4(L0, L2) + kfm_absdiff_render_s4(L2, L4) + kfm_absdiff_render_s4(L4, L6) + kfm_absdiff_render_s4(L6, L7) - diff8;
+    const short4 diffO =
+        kfm_absdiff_render_s4(L0, L1) + kfm_absdiff_render_s4(L1, L3) + kfm_absdiff_render_s4(L3, L5) + kfm_absdiff_render_s4(L5, L7) - diff8;
+    return diffT - diffE - diffO;
+}
+
+static inline int kfm_hsum_render_s4(const short4 v) {
+    return (int)v.x + (int)v.y + (int)v.z + (int)v.w;
+}
+#endif
+
+// 指定フィールド (srcField=0: combe0+move0, srcField=1: combe1+move1+move0) のみ計算する軽量版。
+static inline uchar3 kfm_analyze_block_render_field(
+    const __global uchar *src0,
+    const __global uchar *src1,
+    const int srcPitch,
+    const int parity,
+    const int srcField,
+    const int pixelStep,
+    const int pixelOffset,
+    const int bx,
+    const int by) {
+    const int shift = bit_depth - 8 + 4;
+    const int xBase = bx * 4;
+    const int yBase = by * 4;
+    const bool needSame = (srcField == 0) ? (parity != 0) : (parity == 0);
+    int sumCombe = 0, sumMoveCur = 0, sumMovePrev = 0;
+#if bit_depth == 8
+    if (pixelStep == 1 && pixelOffset == 0 && (srcPitch & 3) == 0) {
+        const int pitch4 = srcPitch >> 2;
+        const __global uchar4 *f0_4 = (const __global uchar4 *)src0;
+        const __global uchar4 *f1_4 = (const __global uchar4 *)src1;
+        #pragma unroll
+        for (int colHalf = 0; colHalf < 2; colHalf++) {
+            const int col4 = bx + colHalf;
+            const short4 a0 = convert_short4(f0_4[col4 + (yBase + 0) * pitch4]);
+            const short4 a1 = convert_short4(f0_4[col4 + (yBase + 1) * pitch4]);
+            const short4 a2 = convert_short4(f0_4[col4 + (yBase + 2) * pitch4]);
+            const short4 a3 = convert_short4(f0_4[col4 + (yBase + 3) * pitch4]);
+            const short4 a4 = convert_short4(f0_4[col4 + (yBase + 4) * pitch4]);
+            const short4 a5 = convert_short4(f0_4[col4 + (yBase + 5) * pitch4]);
+            const short4 a6 = convert_short4(f0_4[col4 + (yBase + 6) * pitch4]);
+            const short4 a7 = convert_short4(f0_4[col4 + (yBase + 7) * pitch4]);
+            const short4 b0 = convert_short4(f1_4[col4 + (yBase + 0) * pitch4]);
+            const short4 b1 = convert_short4(f1_4[col4 + (yBase + 1) * pitch4]);
+            const short4 b2 = convert_short4(f1_4[col4 + (yBase + 2) * pitch4]);
+            const short4 b3 = convert_short4(f1_4[col4 + (yBase + 3) * pitch4]);
+            const short4 b4 = convert_short4(f1_4[col4 + (yBase + 4) * pitch4]);
+            const short4 b5 = convert_short4(f1_4[col4 + (yBase + 5) * pitch4]);
+            const short4 b6 = convert_short4(f1_4[col4 + (yBase + 6) * pitch4]);
+            const short4 b7 = convert_short4(f1_4[col4 + (yBase + 7) * pitch4]);
+            const short4 combe = needSame
+                ? kfm_calc_combe_render_s4(a0, a1, a2, a3, a4, a5, a6, a7)
+                : (parity
+                    ? kfm_calc_combe_render_s4(b0, a1, b2, a3, b4, a5, b6, a7)
+                    : kfm_calc_combe_render_s4(a0, b1, a2, b3, a4, b5, a6, b7));
+            const short4 move0 = kfm_absdiff_render_s4(a0, b0) + kfm_absdiff_render_s4(a2, b2) + kfm_absdiff_render_s4(a4, b4) + kfm_absdiff_render_s4(a6, b6);
+            sumCombe += kfm_hsum_render_s4(combe);
+            if (srcField == 0) {
+                sumMoveCur += kfm_hsum_render_s4(move0);
+            } else {
+                const short4 move1 = kfm_absdiff_render_s4(a1, b1) + kfm_absdiff_render_s4(a3, b3) + kfm_absdiff_render_s4(a5, b5) + kfm_absdiff_render_s4(a7, b7);
+                sumMoveCur += kfm_hsum_render_s4(move1);
+                sumMovePrev += kfm_hsum_render_s4(move0);
+            }
+        }
+        return (uchar3)(
+            (uchar)clamp(sumCombe >> shift, 0, 255),
+            (uchar)clamp(sumMoveCur >> shift, 0, 255),
+            (uchar)clamp(sumMovePrev >> shift, 0, 255));
+    }
+#endif
+    const int pitch = srcPitch / (int)sizeof(Type);
+    const __global Type *f0 = (const __global Type *)src0;
+    const __global Type *f1 = (const __global Type *)src1;
+    #pragma unroll 1
+    for (int c = 0; c < 8; c++) {
+        int row0[8], row1[8];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            row0[r] = kfm_load_src_render(f0, pitch, xBase + c, yBase + r, pixelStep, pixelOffset);
+            row1[r] = kfm_load_src_render(f1, pitch, xBase + c, yBase + r, pixelStep, pixelOffset);
+        }
+        const int combe = needSame
+            ? kfm_calc_combe_render(row0[0], row0[1], row0[2], row0[3], row0[4], row0[5], row0[6], row0[7])
+            : (parity
+                ? kfm_calc_combe_render(row1[0], row0[1], row1[2], row0[3], row1[4], row0[5], row1[6], row0[7])
+                : kfm_calc_combe_render(row0[0], row1[1], row0[2], row1[3], row0[4], row1[5], row0[6], row1[7]));
+        const int move0 = kfm_calc_diff_render(row0[0], row1[0], row0[2], row1[2], row0[4], row1[4], row0[6], row1[6]);
+        sumCombe += combe;
+        if (srcField == 0) {
+            sumMoveCur += move0;
+        } else {
+            sumMoveCur += kfm_calc_diff_render(row0[1], row1[1], row0[3], row1[3], row0[5], row1[5], row0[7], row1[7]);
+            sumMovePrev += move0;
+        }
+    }
+    return (uchar3)(
+        (uchar)clamp(sumCombe >> shift, 0, 255),
+        (uchar)clamp(sumMoveCur >> shift, 0, 255),
+        (uchar)clamp(sumMovePrev >> shift, 0, 255));
+}
+
+static inline uchar kfm_analyze_block_render_move1(
+    const __global uchar *src0,
+    const __global uchar *src1,
+    const int srcPitch,
+    const int pixelStep,
+    const int pixelOffset,
+    const int bx,
+    const int by) {
+    const int shift = bit_depth - 8 + 4;
+    const int xBase = bx * 4;
+    const int yBase = by * 4;
+    int total = 0;
+#if bit_depth == 8
+    if (pixelStep == 1 && pixelOffset == 0 && (srcPitch & 3) == 0) {
+        const int pitch4 = srcPitch >> 2;
+        const __global uchar4 *f0_4 = (const __global uchar4 *)src0;
+        const __global uchar4 *f1_4 = (const __global uchar4 *)src1;
+        #pragma unroll
+        for (int colHalf = 0; colHalf < 2; colHalf++) {
+            const int col4 = bx + colHalf;
+            const short4 m =
+                kfm_absdiff_render_s4(convert_short4(f0_4[col4 + (yBase + 1) * pitch4]), convert_short4(f1_4[col4 + (yBase + 1) * pitch4])) +
+                kfm_absdiff_render_s4(convert_short4(f0_4[col4 + (yBase + 3) * pitch4]), convert_short4(f1_4[col4 + (yBase + 3) * pitch4])) +
+                kfm_absdiff_render_s4(convert_short4(f0_4[col4 + (yBase + 5) * pitch4]), convert_short4(f1_4[col4 + (yBase + 5) * pitch4])) +
+                kfm_absdiff_render_s4(convert_short4(f0_4[col4 + (yBase + 7) * pitch4]), convert_short4(f1_4[col4 + (yBase + 7) * pitch4]));
+            total += kfm_hsum_render_s4(m);
+        }
+        return (uchar)clamp(total >> shift, 0, 255);
+    }
+#endif
+    const int pitch = srcPitch / (int)sizeof(Type);
+    const __global Type *f0 = (const __global Type *)src0;
+    const __global Type *f1 = (const __global Type *)src1;
+    #pragma unroll 1
+    for (int c = 0; c < 8; c++) {
+        total += kfm_calc_diff_render(
+            kfm_load_src_render(f0, pitch, xBase + c, yBase + 1, pixelStep, pixelOffset),
+            kfm_load_src_render(f1, pitch, xBase + c, yBase + 1, pixelStep, pixelOffset),
+            kfm_load_src_render(f0, pitch, xBase + c, yBase + 3, pixelStep, pixelOffset),
+            kfm_load_src_render(f1, pitch, xBase + c, yBase + 3, pixelStep, pixelOffset),
+            kfm_load_src_render(f0, pitch, xBase + c, yBase + 5, pixelStep, pixelOffset),
+            kfm_load_src_render(f1, pitch, xBase + c, yBase + 5, pixelStep, pixelOffset),
+            kfm_load_src_render(f0, pitch, xBase + c, yBase + 7, pixelStep, pixelOffset),
+            kfm_load_src_render(f1, pitch, xBase + c, yBase + 7, pixelStep, pixelOffset));
+    }
+    return (uchar)clamp(total >> shift, 0, 255);
+}
+
 static inline uchar4 kfm_analyze_block_render(
     const __global uchar *src0,
     const __global uchar *src1,
@@ -477,26 +641,23 @@ __kernel void kernel_kfm_clean_super_direct_max(
     const int y = get_global_id(1);
     if (x >= widthPairs || y >= height) return;
 
+    (void)prevParity;
     const int srcField = field & 1;
-    uchar2 vcur;
-    uchar2 vprev;
-    if (srcField == 0) {
-        vcur = kfm_analyze_super_pair_render(curSrc0, curSrc1, curSrcPitch, widthPairs, height, curParity,
-            pixelStep, pixelOffset, x, y * 2 + 0);
-        vprev = kfm_analyze_super_pair_render(prevSrc0, prevSrc1, prevSrcPitch, widthPairs, height, prevParity,
-            pixelStep, pixelOffset, x, y * 2 + 1);
-    } else {
-        // odd fieldではvcur(row=y*2+1)とvprev(row=y*2)が同じblockを指すため、解析は1回で済む。
-        // row依存の境界判定もy==0のときに両者とも0を返すため、結果は変わらない。
-        const uchar4 v4 = kfm_analyze_super_pair_render4(curSrc0, curSrc1, curSrcPitch, widthPairs, height, curParity,
-            pixelStep, pixelOffset, x, y * 2 + 1);
-        vcur = (uchar2)(v4.z, v4.w);
-        vprev = (uchar2)(v4.x, v4.y);
-    }
-
-    uchar2 v = vcur;
-    if (vprev.y <= cleanThresh && v.y <= cleanThresh) {
-        v.x = 0;
+    uchar2 v = (uchar2)(0, 0);
+    if (x > 0 && x < widthPairs && y > 0 && y < height) {
+        const int bx = x - 1;
+        const int by = y - 1;
+        const uchar3 cur = kfm_analyze_block_render_field(
+            curSrc0, curSrc1, curSrcPitch, curParity, srcField, pixelStep, pixelOffset, bx, by);
+        v = (uchar2)(cur.x, cur.y);
+        if (v.y <= cleanThresh && v.x > 0) {
+            const uchar prevMove = (srcField == 0)
+                ? kfm_analyze_block_render_move1(prevSrc0, prevSrc1, prevSrcPitch, pixelStep, pixelOffset, bx, by)
+                : cur.z;
+            if (prevMove <= cleanThresh) {
+                v.x = 0;
+            }
+        }
     }
 
     __global uchar *p0 = dst + y * dstPitch + (x * 2 + 0) * dstStep + dstOffset;
