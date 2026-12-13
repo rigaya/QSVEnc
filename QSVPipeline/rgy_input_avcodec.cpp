@@ -3746,9 +3746,12 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> RGYInputAvcod
                         m_trimParam.offset);
                 } else if (auto timestamp = (pkt->pts == AV_NOPTS_VALUE) ? pkt->dts : pkt->pts; timestamp != AV_NOPTS_VALUE && timestamp < m_Demux.video.streamFirstKeyPts) {
                     // OpenGOP等で、最初のキーフレームより前にBフレームがある場合がある
-                    // こうした場合にoffsetを加算しておかないとtrimがずれる
+                    // HWデコーダーはこれらのフレームを破棄するため、offsetに加算する。
+                    // SWデコーダーは出力するため、trim範囲をずらさない。
                     // PAFF等でAV_NOPTS_VALUEが一部のフレームで来る場合( RGY_PTS_HALF_INVALID )はきちんと考慮できていないが、そこはあきらめる
-                    m_trimParam.offset++;
+                    if (m_Demux.video.HWDecodeDeviceId.size() > 0) {
+                        m_trimParam.offset++;
+                    }
                 }
                 m_Demux.frames.add(pos);
             }
