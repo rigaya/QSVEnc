@@ -621,18 +621,116 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile(
     const int width,
     const int height
 ) {
-    __local RTGMC_SHIMMER_REPAIR_TILE_STORE delta[RTGMC_SHIMMER_REPAIR_TILE_DELTA_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
-    __local RTGMC_SHIMMER_REPAIR_TILE_STORE verticalPositive[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
-    __local RTGMC_SHIMMER_REPAIR_TILE_STORE verticalNegative[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
-    __local RTGMC_SHIMMER_REPAIR_TILE_STORE localPositive[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
-    __local RTGMC_SHIMMER_REPAIR_TILE_STORE localNegative[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
-
     const int lx = get_local_id(0);
     const int ly = get_local_id(1);
     const int x0 = get_group_id(0) * RTGMC_SHIMMER_REPAIR_TILE_W;
     const int y0 = get_group_id(1) * RTGMC_SHIMMER_REPAIR_TILE_H;
     const __global uchar *input = (const __global uchar *)pInput;
     const __global uchar *reference = (const __global uchar *)pReference;
+
+#if bit_depth <= 8
+    // 8bit時はpositive/negativeを1つのuint ((neg<<16)|pos) にパックし、
+    // さらにdeltaをSLMに置かず列方向5行スライディング窓で直接verticalPNを生成する。
+    // これによりSLMを28.7KB -> 10.9KBへ削減してXe-core占有率を2.5倍に高め、
+    // barrier回数(3->2)とSLMアクセス回数、3x3加算命令数も半減する。
+    __local uint verticalPN[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
+    __local uint localPN[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
+
+    // Stage 1+2: 縦5tap min/max (verticalPN): logical行 y0-3+iy、delta行 y0-5+iy..y0-1+iy
+    {
+        const int vRowsPerItem = (RTGMC_SHIMMER_REPAIR_TILE_V_H + RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y - 1) / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
+        const int vRowBegin = ly * vRowsPerItem;
+        const int vRowEnd = min(vRowBegin + vRowsPerItem, RTGMC_SHIMMER_REPAIR_TILE_V_H);
+        if (vRowBegin < vRowEnd) {
+            for (int ix = lx; ix < RTGMC_SHIMMER_REPAIR_TILE_DELTA_W; ix += RTGMC_SHIMMER_REPAIR_TILE_W) {
+                const int px = clamp(x0 - 1 + ix, 0, width - 1);
+                const int baseY = y0 - 5 + vRowBegin;
+                int d0 = rtgmc_repair_delta_centered(input, inputPitch, reference, referencePitch, px, baseY + 0, width, height);
+                int d1 = rtgmc_repair_delta_centered(input, inputPitch, reference, referencePitch, px, baseY + 1, width, height);
+                int d2 = rtgmc_repair_delta_centered(input, inputPitch, reference, referencePitch, px, baseY + 2, width, height);
+                int d3 = rtgmc_repair_delta_centered(input, inputPitch, reference, referencePitch, px, baseY + 3, width, height);
+                for (int iy = vRowBegin; iy < vRowEnd; iy++) {
+                    const int d4 = rtgmc_repair_delta_centered(input, inputPitch, reference, referencePitch, px, y0 - 1 + iy, width, height);
+                    const int positive = min(min(min(d0, d1), min(d2, d3)), d4);
+                    const int negative = max(max(max(d0, d1), max(d2, d3)), d4);
+                    verticalPN[iy][ix] = ((uint)negative << 16) | (uint)positive;
+                    d0 = d1; d1 = d2; d2 = d3; d3 = d4;
+                }
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Stage 3: 3x3平均 (localPN): pos/negともに<=255なので9画素和(<=2295)は16bit内で桁上がりせず1つのuintで同時加算できる。
+    {
+        const int x = x0 + lx;
+        const int rowsPerItem = (RTGMC_SHIMMER_REPAIR_TILE_L_H + RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y - 1) / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
+        const int rowBegin = ly * rowsPerItem;
+        const int rowEnd = min(rowBegin + rowsPerItem, RTGMC_SHIMMER_REPAIR_TILE_L_H);
+        const int interiorX = x > 0 && x < width - 1;
+        uint hPN0 = 0u, hPN1 = 0u;
+        if (rowBegin < rowEnd) {
+            hPN0 = verticalPN[rowBegin][lx] + verticalPN[rowBegin][lx + 1] + verticalPN[rowBegin][lx + 2];
+            hPN1 = verticalPN[rowBegin + 1][lx] + verticalPN[rowBegin + 1][lx + 1] + verticalPN[rowBegin + 1][lx + 2];
+        }
+        for (int iy = rowBegin; iy < rowEnd; iy++) {
+            const uint hPN2 = verticalPN[iy + 2][lx] + verticalPN[iy + 2][lx + 1] + verticalPN[iy + 2][lx + 2];
+            const int logicalY = y0 - 2 + iy;
+            const uint centerPN = verticalPN[iy + 1][lx + 1];
+            uint positive = centerPN & 0xFFFFu;
+            uint negative = centerPN >> 16;
+            if (interiorX && logicalY > 0 && logicalY < height - 1) {
+                const uint sumPN = hPN0 + hPN1 + hPN2;
+                // 0 <= (sum + 4) <= 2299 の範囲で ((n * 7282) >> 16) == n / 9 と厳密一致。
+                const uint meanPos = (((sumPN & 0xFFFFu) + 4u) * 7282u) >> 16;
+                const uint meanNeg = (((sumPN >> 16) + 4u) * 7282u) >> 16;
+                positive = min(positive, meanPos);
+                negative = max(negative, meanNeg);
+            }
+            localPN[iy][lx] = (negative << 16) | positive;
+            hPN0 = hPN1;
+            hPN1 = hPN2;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Stage 4: 縦5tap envelopeで制限して適用
+    const int x = x0 + lx;
+    if (x >= width) {
+        return;
+    }
+    for (int iy = ly; iy < RTGMC_SHIMMER_REPAIR_TILE_H; iy += RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y) {
+        const int y = y0 + iy;
+        if (y >= height) {
+            break;
+        }
+        const int inputValue = (int)(*(const __global Type *)(input + y * inputPitch + x));
+        const int refValue = (int)(*(const __global Type *)(reference + y * referencePitch + x));
+        int diff = clamp(refValue - inputValue + range_half, 0, max_val);
+        if (diff >= range_half + 1) {
+            int upperEnvelope = (int)(localPN[iy][lx] & 0xFFFFu);
+            #pragma unroll
+            for (int dy = 1; dy < 5; dy++) {
+                upperEnvelope = max(upperEnvelope, (int)(localPN[iy + dy][lx] & 0xFFFFu));
+            }
+            diff = max(upperEnvelope, range_half);
+        } else if (diff <= range_half - 1) {
+            int lowerEnvelope = (int)(localPN[iy][lx] >> 16);
+            #pragma unroll
+            for (int dy = 1; dy < 5; dy++) {
+                lowerEnvelope = min(lowerEnvelope, (int)(localPN[iy + dy][lx] >> 16));
+            }
+            diff = min(lowerEnvelope, range_half);
+        }
+        diff = clamp(diff, 0, max_val);
+        rtgmc_write_pix((__global uchar *)pDst, x, y, dstPitch, clamp(inputValue + diff - range_half, 0, max_val));
+    }
+#else
+    __local RTGMC_SHIMMER_REPAIR_TILE_STORE delta[RTGMC_SHIMMER_REPAIR_TILE_DELTA_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
+    __local RTGMC_SHIMMER_REPAIR_TILE_STORE verticalPositive[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
+    __local RTGMC_SHIMMER_REPAIR_TILE_STORE verticalNegative[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
+    __local RTGMC_SHIMMER_REPAIR_TILE_STORE localPositive[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
+    __local RTGMC_SHIMMER_REPAIR_TILE_STORE localNegative[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
 
     // delta: logical座標 (x0-1+ix, y0-5+iy)。座標のclampはrtgmc_read_pix内で行う (3段版と同じ)。
     for (int iy = ly; iy < RTGMC_SHIMMER_REPAIR_TILE_DELTA_H; iy += RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y) {
@@ -721,6 +819,7 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile(
         const int inputValue = rtgmc_read_pix(input, x, y, inputPitch, width, height);
         rtgmc_write_pix((__global uchar *)pDst, x, y, dstPitch, clamp(inputValue + diff - range_half, 0, max_val));
     }
+#endif
 }
 
 __attribute__((reqd_work_group_size(rtgmc_shimmer_repair_block_x, rtgmc_shimmer_repair_block_y, 1)))
