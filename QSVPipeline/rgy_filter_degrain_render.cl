@@ -434,15 +434,30 @@ static inline void degrain_compensate_overlap_plane_ramp_generic(
     const int planeOverlapY = max(degrain_render_scale_floor(renderOverlap, scaleY), 0);
     const int planeStepX = max(degrain_render_scale_floor(renderStep, scaleX), 1);
     const int planeStepY = max(degrain_render_scale_floor(renderStep, scaleY), 1);
-    const int primaryBlockX = min(x / planeStepX, renderBlocksX - 1);
-    const int primaryBlockY = min(y / planeStepY, renderBlocksY - 1);
+    // local=(16,16) かつ planeStep=planeOverlap=16 かつ group_id < blocks の場合は
+    // ブロック番号と usePrevBlock の両方が workgroup 内で一様になるため、
+    // mv/mixPlan のロードをスカラー化でき分岐発散も解消できる。
+    const bool uniformBlock16X = (!compactTopLeftBorder && originX == 0 && planeStepX == 16 && planeOverlapX == 16
+        && get_local_size(0) == 16 && (int)get_group_id(0) < renderBlocksX);
+    const bool uniformBlock16Y = (!compactTopLeftBorder && originY == 0 && planeStepY == 16 && planeOverlapY == 16
+        && get_local_size(1) == 16 && (int)get_group_id(1) < renderBlocksY);
+    const int primaryBlockX = uniformBlock16X
+        ? (int)get_group_id(0)
+        : min((int)((uint)x / (uint)planeStepX), renderBlocksX - 1);
+    const int primaryBlockY = uniformBlock16Y
+        ? (int)get_group_id(1)
+        : min((int)((uint)y / (uint)planeStepY), renderBlocksY - 1);
     const int primaryBaseX = degrain_block_origin(primaryBlockX, planeStepX);
     const int primaryBaseY = degrain_block_origin(primaryBlockY, planeStepY);
     const int primaryLocalX = x - primaryBaseX;
     const int primaryLocalY = y - primaryBaseY;
     const int primaryBlock = primaryBlockY * renderBlocksX + primaryBlockX;
-    const int usePrevBlockX = planeOverlapX > 0 && primaryBlockX > 0 && primaryLocalX < planeOverlapX;
-    const int usePrevBlockY = planeOverlapY > 0 && primaryBlockY > 0 && primaryLocalY < planeOverlapY;
+    const int usePrevBlockX = uniformBlock16X
+        ? (primaryBlockX > 0)
+        : (planeOverlapX > 0 && primaryBlockX > 0 && primaryLocalX < planeOverlapX);
+    const int usePrevBlockY = uniformBlock16Y
+        ? (primaryBlockY > 0)
+        : (planeOverlapY > 0 && primaryBlockY > 0 && primaryLocalY < planeOverlapY);
     const float wxPrev = usePrevBlockX ? windowRamp[primaryLocalX] : 0.0f;
     const float wyPrev = usePrevBlockY ? windowRamp[planeOverlapX + primaryLocalY] : 0.0f;
     const float wx[2] = { 1.0f - wxPrev, wxPrev };
@@ -744,15 +759,30 @@ static inline void degrain_degrain_overlap_plane_preweighted_ramp_generic(
     const int planeOverlapY = max(degrain_render_scale_floor(renderOverlap, scaleY), 0);
     const int planeStepX = max(degrain_render_scale_floor(renderStep, scaleX), 1);
     const int planeStepY = max(degrain_render_scale_floor(renderStep, scaleY), 1);
-    const int primaryBlockX = min(x / planeStepX, renderBlocksX - 1);
-    const int primaryBlockY = min(y / planeStepY, renderBlocksY - 1);
+    // local=(16,16) かつ planeStep=planeOverlap=16 かつ group_id < blocks の場合は
+    // ブロック番号と usePrevBlock の両方が workgroup 内で一様になるため、
+    // mv/mixPlan のロードをスカラー化でき分岐発散も解消できる。
+    const bool uniformBlock16X = (!compactTopLeftBorder && originX == 0 && planeStepX == 16 && planeOverlapX == 16
+        && get_local_size(0) == 16 && (int)get_group_id(0) < renderBlocksX);
+    const bool uniformBlock16Y = (!compactTopLeftBorder && originY == 0 && planeStepY == 16 && planeOverlapY == 16
+        && get_local_size(1) == 16 && (int)get_group_id(1) < renderBlocksY);
+    const int primaryBlockX = uniformBlock16X
+        ? (int)get_group_id(0)
+        : min((int)((uint)x / (uint)planeStepX), renderBlocksX - 1);
+    const int primaryBlockY = uniformBlock16Y
+        ? (int)get_group_id(1)
+        : min((int)((uint)y / (uint)planeStepY), renderBlocksY - 1);
     const int primaryBaseX = degrain_block_origin(primaryBlockX, planeStepX);
     const int primaryBaseY = degrain_block_origin(primaryBlockY, planeStepY);
     const int primaryLocalX = x - primaryBaseX;
     const int primaryLocalY = y - primaryBaseY;
     const int primaryBlock = primaryBlockY * renderBlocksX + primaryBlockX;
-    const int usePrevBlockX = planeOverlapX > 0 && primaryBlockX > 0 && primaryLocalX < planeOverlapX;
-    const int usePrevBlockY = planeOverlapY > 0 && primaryBlockY > 0 && primaryLocalY < planeOverlapY;
+    const int usePrevBlockX = uniformBlock16X
+        ? (primaryBlockX > 0)
+        : (planeOverlapX > 0 && primaryBlockX > 0 && primaryLocalX < planeOverlapX);
+    const int usePrevBlockY = uniformBlock16Y
+        ? (primaryBlockY > 0)
+        : (planeOverlapY > 0 && primaryBlockY > 0 && primaryLocalY < planeOverlapY);
     const float wxPrev = usePrevBlockX ? windowRamp[primaryLocalX] : 0.0f;
     const float wyPrev = usePrevBlockY ? windowRamp[planeOverlapX + primaryLocalY] : 0.0f;
     const float wx[2] = { 1.0f - wxPrev, wxPrev };
@@ -881,6 +911,7 @@ static inline void degrain_degrain_overlap_plane_ramp_generic(
     const int originX,
     const int originY,
     const int compactTopLeftBorder,
+    const int useMixPlan,
     __global const float *mixPlan) {
     const int globalX = (int)get_global_id(0);
     const int globalY = (int)get_global_id(1);
@@ -952,15 +983,30 @@ static inline void degrain_degrain_overlap_plane_ramp_generic(
     const int planeOverlapY = max(degrain_render_scale_floor(renderOverlap, scaleY), 0);
     const int planeStepX = max(degrain_render_scale_floor(renderStep, scaleX), 1);
     const int planeStepY = max(degrain_render_scale_floor(renderStep, scaleY), 1);
-    const int primaryBlockX = min(x / planeStepX, renderBlocksX - 1);
-    const int primaryBlockY = min(y / planeStepY, renderBlocksY - 1);
+    // local=(16,16) かつ planeStep=planeOverlap=16 かつ group_id < blocks の場合は
+    // ブロック番号と usePrevBlock の両方が workgroup 内で一様になるため、
+    // mv/mixPlan のロードをスカラー化でき分岐発散も解消できる。
+    const bool uniformBlock16X = (!compactTopLeftBorder && originX == 0 && planeStepX == 16 && planeOverlapX == 16
+        && get_local_size(0) == 16 && (int)get_group_id(0) < renderBlocksX);
+    const bool uniformBlock16Y = (!compactTopLeftBorder && originY == 0 && planeStepY == 16 && planeOverlapY == 16
+        && get_local_size(1) == 16 && (int)get_group_id(1) < renderBlocksY);
+    const int primaryBlockX = uniformBlock16X
+        ? (int)get_group_id(0)
+        : min((int)((uint)x / (uint)planeStepX), renderBlocksX - 1);
+    const int primaryBlockY = uniformBlock16Y
+        ? (int)get_group_id(1)
+        : min((int)((uint)y / (uint)planeStepY), renderBlocksY - 1);
     const int primaryBaseX = degrain_block_origin(primaryBlockX, planeStepX);
     const int primaryBaseY = degrain_block_origin(primaryBlockY, planeStepY);
     const int primaryLocalX = x - primaryBaseX;
     const int primaryLocalY = y - primaryBaseY;
     const int primaryBlock = primaryBlockY * renderBlocksX + primaryBlockX;
-    const int usePrevBlockX = planeOverlapX > 0 && primaryBlockX > 0 && primaryLocalX < planeOverlapX;
-    const int usePrevBlockY = planeOverlapY > 0 && primaryBlockY > 0 && primaryLocalY < planeOverlapY;
+    const int usePrevBlockX = uniformBlock16X
+        ? (primaryBlockX > 0)
+        : (planeOverlapX > 0 && primaryBlockX > 0 && primaryLocalX < planeOverlapX);
+    const int usePrevBlockY = uniformBlock16Y
+        ? (primaryBlockY > 0)
+        : (planeOverlapY > 0 && primaryBlockY > 0 && primaryLocalY < planeOverlapY);
     const float wxPrev = usePrevBlockX ? windowRamp[primaryLocalX] : 0.0f;
     const float wyPrev = usePrevBlockY ? windowRamp[planeOverlapX + primaryLocalY] : 0.0f;
     const float wx[2] = { 1.0f - wxPrev, wxPrev };
@@ -988,10 +1034,10 @@ static inline void degrain_degrain_overlap_plane_ramp_generic(
                 continue;
             }
             const int block = blockRow - bxIndex;
-            // mixPlanがあれば前計算した混合重みを使う (kernel_degrain_degrain_overlap_plane_ramp_plan)。
-            const int sample = mixPlan
-                ? degrain_degrain_block_sample_plan(
-                    cur, cur_pitch,
+            // useMixPlan をコンパイル時定数で渡すことで _plan 版から sad 参照経路を完全に除去する。
+            const int sample = useMixPlan
+                ? degrain_degrain_block_sample_plan_cur(
+                    fallback, cur_pitch,
                     refBackward1, refForward1,
                     refBackward2, refForward2,
                     refBackward3, refForward3,
@@ -999,7 +1045,7 @@ static inline void degrain_degrain_overlap_plane_ramp_generic(
                     refBackward5, refForward5,
                     width, height,
                     mv, block, mixPlan,
-                    planeScaleX, planeScaleY,
+                    scaleX, scaleY,
                     x, y)
                 : degrain_degrain_block_sample(
                     cur, cur_pitch,
@@ -1011,7 +1057,7 @@ static inline void degrain_degrain_overlap_plane_ramp_generic(
                     width, height,
                     mv, sad, block, thsad, disableMask,
                     temporalMixPrior,
-                    planeScaleX, planeScaleY,
+                    scaleX, scaleY,
                     x, y);
             degrain_accumulate_weighted_sample_fp32(&sampleSum, &weightSum, sample, wx[bxIndex] * wy[byIndex]);
         }
@@ -1069,10 +1115,11 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp(
         coveredWidth, coveredHeight,
         planeScaleX, planeScaleY,
         windowRamp, thsad, disableMask,
-        0, 0, 0, (__global const float *)0);
+        0, 0, 0, 0, (__global const float *)0);
 }
 
 // 混合重みを前計算 (kernel_degrain_build_mix_plan_exact) して使う版。引数は末尾のmixPlan以外同じ。
+__attribute__((reqd_work_group_size(16, 16, 1)))
 __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan(
     __global TypePixel *dst,
     const int dst_pitch,
@@ -1121,7 +1168,7 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan(
         coveredWidth, coveredHeight,
         planeScaleX, planeScaleY,
         windowRamp, thsad, 0u,
-        0, 0, 0, mixPlan);
+        0, 0, 0, 1, mixPlan);
 }
 
 __kernel void kernel_degrain_pixel_trace(
