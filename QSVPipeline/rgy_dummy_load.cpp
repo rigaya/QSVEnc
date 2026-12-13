@@ -100,6 +100,11 @@ RGY_ERR RGYDummyLoadCL::run(const float targetLoadPercent, std::shared_ptr<RGYLo
             m_log->write(RGY_LOG_DEBUG, RGY_LOGT_PERF_MONITOR, _T("RGYDummyLoadCL::run() aborted before start.\n"));
             return RGY_ERR_NONE;
         }
+        // 待機が明けた直後に終了要求が来ていたら、カーネルは読み込まない。
+        if (m_abort || WaitForSingleObject(m_event.get(), 0) != WAIT_TIMEOUT) {
+            m_log->write(RGY_LOG_DEBUG, RGY_LOGT_PERF_MONITOR, _T("RGYDummyLoadCL::run() aborted before start.\n"));
+            return RGY_ERR_NONE;
+        }
 
         m_prog.set(m_cl->buildResourceAsync(_T("RGY_DUMMY_LOAD_CL"), _T("EXE_DATA"), ""));
 

@@ -5972,9 +5972,9 @@ RGY_ERR CQSVPipeline::Init(sInputParams *pParams) {
     sts = InitVideoQualityMetric(pParams);
     if (sts < RGY_ERR_NONE) return sts;
 
-    if ((sts = InitAvoidIdleClock(pParams)) != RGY_ERR_NONE) {
-        return sts;
-    }
+    // ダミー負荷の初期待機はエンコード時間だけを見る。
+    // ここで開始するとResetMFXComponentsの確保時間が5秒に含まれ、
+    // 1枚だけの短い処理でも待機が切れてカーネル読み込みが始まる。
     if ((sts = ResetMFXComponents(pParams)) != RGY_ERR_NONE) {
         return sts;
     }
@@ -6013,6 +6013,9 @@ RGY_ERR CQSVPipeline::Init(sInputParams *pParams) {
     }
     if ((sts = SetPerfMonitorThreadHandles()) != RGY_ERR_NONE) {
         PrintMes(RGY_LOG_ERROR, _T("Failed to set thread handles to perf monitor!\n"));
+        return sts;
+    }
+    if ((sts = InitAvoidIdleClock(pParams)) != RGY_ERR_NONE) {
         return sts;
     }
     return RGY_ERR_NONE;
@@ -6057,6 +6060,9 @@ bool CQSVPipeline::PreparePreviewCleanup() {
 }
 
 void CQSVPipeline::Close() {
+    // エンコード終了直後に初期待機を解除する。
+    // フレーム解放の後まで待つと、短い処理でも待機が切れてカーネルを読み込んでしまう。
+    m_dummyLoad.reset();
     // MFXのコンポーネントをm_pipelineTasksの解放(フレームの解放)前に実施する
     for (auto& task : m_pipelineTasks) {
         if (auto openclTask = dynamic_cast<PipelineTaskOpenCL *>(task.get()); openclTask != nullptr) {
@@ -6076,8 +6082,6 @@ void CQSVPipeline::Close() {
 #if ENABLE_VAAPI
     m_encVA.reset();
 #endif
-
-    m_dummyLoad.reset();
 
     PrintMes(RGY_LOG_DEBUG, _T("Closing enc status...\n"));
     m_pStatus.reset();
