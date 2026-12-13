@@ -2620,19 +2620,48 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                     && planeDst.width == planeSrc.width
                     && planeDst.height == planeSrc.height);
             if (canCopyBufferRect) {
-                const auto host_start = rgy_cl_perf_begin(perf_enabled);
-                err = clEnqueueCopyBufferRect(queue.get(), (cl_mem)planeSrc.ptr[0], (cl_mem)planeDst.ptr[0], src_origin, dst_origin,
-                    region, planeSrc.pitch[0], 0, planeDst.pitch[0], 0, wait_count, wait_list, event_ptr);
-                const auto host_time = rgy_cl_perf_end(perf_enabled, host_start);
-                if (perf_enabled && err == CL_SUCCESS) {
-                    RGYOpenCLEvent& ev_ref = event ? *event : perf_event_local;
-                    const uint64_t qid = (uint64_t)(uintptr_t)queue.get();
-                    if (perfLabel && perfLabel[0]) {
-                        perf_collector.recordCommand(strsprintf("clEnqueueCopyBufferRect:%s", perfLabel), (uint64_t)region[0] * region[1] * region[2], host_time, ev_ref,
-                            host_start, host_start + host_time, qid);
-                    } else {
-                        perf_collector.recordCommand("clEnqueueCopyBufferRect", (uint64_t)region[0] * region[1] * region[2], host_time, ev_ref,
-                            host_start, host_start + host_time, qid);
+                bool copiedByKernel = false;
+                // Intel OpenCLのclEnqueueCopyBufferRectは実効帯域が極めて低い(Arc A380で約20GB/s)ため、
+                // 非重複GPUバッファ間の2Dコピーはuint4整列コピーカーネルを優先使用する。
+                if (!m_frameCopyKernelFailed.load(std::memory_order_relaxed)
+                    && (cl_mem)planeSrc.ptr[0] != (cl_mem)planeDst.ptr[0]
+                    && region[0] > 0 && region[1] > 0
+                    && region[0] <= (size_t)std::numeric_limits<int>::max()
+                    && region[1] <= (size_t)std::numeric_limits<int>::max()) {
+                    auto copyProgram = getCspCopyProgram(planeDst, planeSrc);
+                    if (copyProgram) {
+                        auto kernel = copyProgram->kernel("kernel_copy_buffer_rect");
+                        if (kernel.get() && kernel.get()->get()) {
+                            const cl_ulong dstOffset = (cl_ulong)dst_origin[0] + (cl_ulong)dst_origin[1] * (cl_ulong)planeDst.pitch[0];
+                            const cl_ulong srcOffset = (cl_ulong)src_origin[0] + (cl_ulong)src_origin[1] * (cl_ulong)planeSrc.pitch[0];
+                            const auto rgy_err = kernel.config(queue, RGYWorkSize(32, 4),
+                                RGYWorkSize(divCeil(region[0], (size_t)16), region[1]), wait_events, event)
+                                .setPerfLabel(perfLabel).launch(
+                                    (cl_mem)planeDst.ptr[0], dstOffset, planeDst.pitch[0],
+                                    (cl_mem)planeSrc.ptr[0], srcOffset, planeSrc.pitch[0],
+                                    (int)region[0], (int)region[1]);
+                            if (rgy_err == RGY_ERR_NONE) {
+                                copiedByKernel = true;
+                                err = CL_SUCCESS;
+                            }
+                        }
+                    }
+                }
+                if (!copiedByKernel) {
+                    const auto host_start = rgy_cl_perf_begin(perf_enabled);
+                    err = clEnqueueCopyBufferRect(queue.get(), (cl_mem)planeSrc.ptr[0], (cl_mem)planeDst.ptr[0], src_origin, dst_origin,
+                        region, planeSrc.pitch[0], 0, planeDst.pitch[0], 0, wait_count, wait_list, event_ptr);
+                    const auto host_time = rgy_cl_perf_end(perf_enabled, host_start);
+                    if (perf_enabled && err == CL_SUCCESS) {
+                        RGYOpenCLEvent& ev_ref = event ? *event : perf_event_local;
+                        const uint64_t qid = (uint64_t)(uintptr_t)queue.get();
+                        if (perfLabel && perfLabel[0]) {
+                            perf_collector.recordCommand(strsprintf("clEnqueueCopyBufferRect:%s", perfLabel), (uint64_t)region[0] * region[1] * region[2], host_time, ev_ref,
+                                host_start, host_start + host_time, qid);
+                        } else {
+                            perf_collector.recordCommand("clEnqueueCopyBufferRect", (uint64_t)region[0] * region[1] * region[2], host_time, ev_ref,
+                                host_start, host_start + host_time, qid);
+                        }
                     }
                 }
             } else {

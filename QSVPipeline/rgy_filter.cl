@@ -2782,6 +2782,7 @@ __kernel void kernel_set_plane_nv12(
 
 
 // バッファ型の全planeを一度にコピーする。paddingには触れず、16byte未満の端も範囲内だけを書く。
+// pitchが16byte整列していればuint4の整列アクセスを使い、未整列のvload16/vstore16を避ける。
 __kernel void kernel_copy_frame_all(
     __global uchar *d0, __global uchar *d1, __global uchar *d2,
     __global const uchar *s0, __global const uchar *s1, __global const uchar *s2,
@@ -2805,8 +2806,51 @@ __kernel void kernel_copy_frame_all(
     dst += (size_t)y * dstPitch + x;
     src += (size_t)y * srcPitch + x;
     if (width - x >= 16) {
-        vstore16(vload16(0, src), 0, dst);
+        if (((dstPitch | srcPitch) & 15) == 0) {
+            *(__global uint4 *)dst = *(const __global uint4 *)src;
+        } else if (((dstPitch | srcPitch) & 3) == 0) {
+            *(__global uint *)(dst + 0)  = *(const __global uint *)(src + 0);
+            *(__global uint *)(dst + 4)  = *(const __global uint *)(src + 4);
+            *(__global uint *)(dst + 8)  = *(const __global uint *)(src + 8);
+            *(__global uint *)(dst + 12) = *(const __global uint *)(src + 12);
+        } else {
+            vstore16(vload16(0, src), 0, dst);
+        }
     } else {
         for (int i = 0; i < width - x; i++) dst[i] = src[i];
+    }
+}
+
+// 2Dバッファ領域コピー。Intel NEOではclEnqueueCopyBufferRectの帯域が極めて低いため、
+// 非重複GPUバッファ間コピーを16byte整列uint4転送で実行する。
+__kernel void kernel_copy_buffer_rect(
+    __global uchar *dst,
+    const ulong dstOffset,
+    const int dstPitch,
+    __global const uchar *src,
+    const ulong srcOffset,
+    const int srcPitch,
+    const int rowBytes,
+    const int height) {
+    const int x = (int)get_global_id(0) * 16;
+    const int y = (int)get_global_id(1);
+    if (x >= rowBytes || y >= height) return;
+    const ulong dOff = dstOffset + (ulong)y * (ulong)dstPitch + (ulong)x;
+    const ulong sOff = srcOffset + (ulong)y * (ulong)srcPitch + (ulong)x;
+    __global uchar *pDst = dst + dOff;
+    __global const uchar *pSrc = src + sOff;
+    if (rowBytes - x >= 16) {
+        if (((dOff | sOff) & 15ul) == 0ul) {
+            *(__global uint4 *)pDst = *(const __global uint4 *)pSrc;
+        } else if (((dOff | sOff) & 3ul) == 0ul) {
+            *(__global uint *)(pDst + 0)  = *(const __global uint *)(pSrc + 0);
+            *(__global uint *)(pDst + 4)  = *(const __global uint *)(pSrc + 4);
+            *(__global uint *)(pDst + 8)  = *(const __global uint *)(pSrc + 8);
+            *(__global uint *)(pDst + 12) = *(const __global uint *)(pSrc + 12);
+        } else {
+            vstore16(vload16(0, pSrc), 0, pDst);
+        }
+    } else {
+        for (int i = 0; i < rowBytes - x; i++) pDst[i] = pSrc[i];
     }
 }
