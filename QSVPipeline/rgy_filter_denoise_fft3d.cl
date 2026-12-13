@@ -471,7 +471,7 @@ __kernel void kernel_tfft_filter_ifft(
                 const int dst_x = global_bx * BLOCK_SIZE + thWorker;
                 const int dst_y = global_by * BLOCK_SIZE + y;
                 __global TypePixel *ptr_dst = (__global TypePixel *)(ptrDst + dst_y * dstPitch + dst_x * sizeof(TypePixel));
-                ptr_dst[0] = (TypePixel)clamp((float)(stmp[local_bx][y][thWorker].x) * winFuncInvX * ptrBlockWindowInverse[y] * ((float)((1 << bit_depth) - 1)), 0.0f, (1 << bit_depth) - 1e-6f);
+                ptr_dst[0] = (TypePixel)clamp((int)((float)(stmp[local_bx][y][thWorker].x) * winFuncInvX * ptrBlockWindowInverse[y] * ((float)((1 << bit_depth) - 1))), 0, (1 << bit_depth) - 1);
             }
         }
     }
