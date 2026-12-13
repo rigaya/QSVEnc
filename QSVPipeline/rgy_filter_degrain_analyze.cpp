@@ -1582,8 +1582,9 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo &p
         }
         for (int refine = 0; refine < level1SpatialRefineCount; refine++) {
             RGYOpenCLEvent refineEvent;
-            err = programL1->kernel("kernel_degrain_mv_spatial_refine").config(
-                queue, searchLocal1, searchGlobal1, { level1VectorReadyEvent }, &refineEvent).launch(
+            err = programL1->kernel(sgblockL1 > 0 ? "kernel_degrain_mv_spatial_refine_sgblock" : "kernel_degrain_mv_spatial_refine").config(
+                queue, sgblockL1 > 0 ? sgblockLocal : searchLocal1, sgblockL1 > 0 ? sgblockGlobal(blockCount1, sgblockL1) : searchGlobal1,
+                { level1VectorReadyEvent }, &refineEvent).launch(
                     level1Planes[0]->mem(),
                     level1Planes[dir + 1]->mem(),
                     useSubpelPlanes ? ws.subpelLevel1->mem() : level1Planes[dir + 1]->mem(),
@@ -1723,8 +1724,9 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo &p
         }
         for (int refine = 0; refine < level0SpatialRefineCount; refine++) {
             RGYOpenCLEvent refineEvent;
-            err = programL0->kernel("kernel_degrain_mv_spatial_refine").config(
-                queue, searchLocal0, searchGlobal0, { level0VectorReadyEvent }, &refineEvent).launch(
+            err = programL0->kernel(sgblockL0 > 0 ? "kernel_degrain_mv_spatial_refine_sgblock" : "kernel_degrain_mv_spatial_refine").config(
+                queue, sgblockL0 > 0 ? sgblockLocal : searchLocal0, sgblockL0 > 0 ? sgblockGlobal(blockCount0, sgblockL0) : searchGlobal0,
+                { level0VectorReadyEvent }, &refineEvent).launch(
                     planeMem(planeCur),
                     planeMem(refPlanes[dir]),
                     useSubpelPlanes ? ws.subpelLevel0->mem() : planeMem(refPlanes[dir]),

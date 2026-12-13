@@ -364,10 +364,10 @@ static inline uint degrain_motion_search_accumulate_luma_sad_lane(
         const int referenceStridePerLane = rowsPerLane * refPitch;
         __global const uchar *referencePtr = fastReferencePlane + (referenceY + firstLaneRow) * refPitch + referenceX + x;
         for (int y = firstLaneRow; y < DEGRAIN_BLK_SIZE; y += rowsPerLane) {
-            const uchar4 sourceValue = vload4(0, sourcePtr);
+            const uchar4 sourceValue = as_uchar4(*(const __local uint *)sourcePtr);
             const uchar4 referenceValue = vload4(0, referencePtr);
-            const uchar4 diff = abs_diff(sourceValue, referenceValue);
-            sad += diff.x + diff.y + diff.z + diff.w;
+            const ushort4 diff = abs(convert_short4(sourceValue) - convert_short4(referenceValue));
+            sad += (int)((ushort)(diff.x + diff.y) + (ushort)(diff.z + diff.w));
             sourcePtr += sourceStridePerLane;
             referencePtr += referenceStridePerLane;
         }
@@ -483,10 +483,10 @@ static inline uint degrain_motion_search_accumulate_luma_sad_lane_cached_ref(
         __local const uchar *sourcePtr = (__local const uchar *)(sourceBlockPixels + firstLaneRow * DEGRAIN_BLK_SIZE + x);
         __local const uchar *referencePtr = referenceWindowPixels + (localReferenceY + firstLaneRow) * DEGRAIN_MOTION_SEARCH_REF_LOCAL_CACHE_SIZE + localReferenceX + x;
         for (int y = firstLaneRow; y < DEGRAIN_BLK_SIZE; y += rowsPerLane) {
-            const uchar4 sourceValue = vload4(0, sourcePtr);
+            const uchar4 sourceValue = as_uchar4(*(const __local uint *)sourcePtr);
             const uchar4 referenceValue = vload4(0, referencePtr);
-            const uchar4 diff = abs_diff(sourceValue, referenceValue);
-            sad += diff.x + diff.y + diff.z + diff.w;
+            const ushort4 diff = abs(convert_short4(sourceValue) - convert_short4(referenceValue));
+            sad += (int)((ushort)(diff.x + diff.y) + (ushort)(diff.z + diff.w));
             sourcePtr += sourceStridePerLane;
             referencePtr += referenceStridePerLane;
         }
@@ -590,20 +590,18 @@ static inline void degrain_motion_search_select_lowest_candidate_cost(
     __local degrain_motion_search_candidate_cost_t *candidateCosts,
     const int localThreadId,
     const int candidateCount) {
-    if (localThreadId < 8 && localThreadId >= candidateCount) {
-        candidateCosts[localThreadId] = degrain_motion_search_make_candidate_cost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+    // 候補数は最大8個のため、4回のworkgroup barrierを伴う木構造リダクションより
+    // thread 0 の逐次比較＋1回barrierの方がIntel Arcでは圧倒的に低レイテンシ。
+    if (localThreadId == 0) {
+        degrain_motion_search_candidate_cost_t best = candidateCosts[0];
+        for (int i = 1; i < candidateCount; i++) {
+            if (degrain_motion_search_candidate_cost_prefers(candidateCosts[i], best)) {
+                best = candidateCosts[i];
+            }
+        }
+        candidateCosts[0] = best;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    for (int stride = 1; stride < 8; stride <<= 1) {
-        if (localThreadId < 8
-            && (localThreadId + stride) < 8
-            && (localThreadId & ((stride << 1) - 1)) == 0
-            && degrain_motion_search_candidate_cost_prefers(candidateCosts[localThreadId + stride], candidateCosts[localThreadId])) {
-            candidateCosts[localThreadId] = candidateCosts[localThreadId + stride];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
 }
 
 static inline int degrain_motion_search_find_first_matching_candidate(
@@ -1392,7 +1390,7 @@ __kernel void kernel_degrain_mv_search_parallel(
     const int kernelBlocksY = degrain_motion_search_const_blocks_y(blocksY);
     const int kernelStep = degrain_motion_search_const_step(step);
 
-    __local TypePixel sourceBlockPixels[DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE];
+    __local TypePixel sourceBlockPixels[DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE] __attribute__((aligned(16)));
     __local degrain_motion_search_search_context_t context;
     // Candidate/result/best stay in local memory because they are small, reused by
     // all lanes, and updated between initial search and refine without global trips.
@@ -1485,7 +1483,7 @@ __kernel void kernel_degrain_mv_spatial_refine(
 
     const int blockGridX = block % kernelBlocksX;
     const int blockGridY = block / kernelBlocksX;
-    __local TypePixel sourceBlockPixels[DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE];
+    __local TypePixel sourceBlockPixels[DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE] __attribute__((aligned(16)));
     __local degrain_motion_search_search_context_t context;
     // Keep the small candidate set in local memory so it can be scored and refined
     // together without serial candidate loops or extra global-memory round trips.
@@ -1534,10 +1532,33 @@ __kernel void kernel_degrain_mv_spatial_refine(
 
     const int sourceBaseX = blockGridX * kernelStep;
     const int sourceBaseY = blockGridY * kernelStep;
-    for (int i = localThreadId; i < DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE; i += localSize) {
-        const int x = i % DEGRAIN_BLK_SIZE;
-        const int y = i / DEGRAIN_BLK_SIZE;
-        sourceBlockPixels[i] = (TypePixel)degrain_pixel_load(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+#if DEGRAIN_PIXEL_BYTES == 1 && (DEGRAIN_BLK_SIZE % 16) == 0
+    // Intel Arcのbyte SLM書込みペナルティを回避するため、16byte整列uint4でSLMへ転送する。
+    if (sourceBaseX + DEGRAIN_BLK_SIZE <= kernelWidth && sourceBaseY + DEGRAIN_BLK_SIZE <= kernelHeight) {
+        const int chunksPerRow = DEGRAIN_BLK_SIZE / 16;
+        const __global uchar *source = sourcePlane + sourceBaseY * pitch + sourceBaseX;
+        __local uint4 *dst16 = (__local uint4 *)sourceBlockPixels;
+        if (((sourceBaseX | pitch) & 15) == 0) {
+            for (int i = localThreadId; i < DEGRAIN_BLK_SIZE * chunksPerRow; i += localSize) {
+                const int x = (i % chunksPerRow) * 16;
+                const int y = i / chunksPerRow;
+                dst16[i] = *(const __global uint4 *)(source + y * pitch + x);
+            }
+        } else {
+            for (int i = localThreadId; i < DEGRAIN_BLK_SIZE * chunksPerRow; i += localSize) {
+                const int x = (i % chunksPerRow) * 16;
+                const int y = i / chunksPerRow;
+                dst16[i] = as_uint4(vload16(0, source + y * pitch + x));
+            }
+        }
+    } else
+#endif
+    {
+        for (int i = localThreadId; i < DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE; i += localSize) {
+            const int x = i % DEGRAIN_BLK_SIZE;
+            const int y = i / DEGRAIN_BLK_SIZE;
+            sourceBlockPixels[i] = (TypePixel)degrain_pixel_load(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+        }
     }
 
     const degrain_mv_internal_t initialSeed =
@@ -1801,12 +1822,49 @@ static inline __global const uchar *degrain_motion_search_sgblock_fast_reference
     return useFastPath ? fastReferencePlane + referenceY * pitch + referenceX : (__global const uchar *)0;
 }
 
-static inline uint degrain_motion_search_sgblock_abs_diff_sum16(const uchar16 a, const uchar16 b) {
-    const ushort16 diff = convert_ushort16(abs_diff(a, b));
-    const ushort8 sum8 = diff.lo + diff.hi;
-    const ushort4 sum4 = sum8.lo + sum8.hi;
-    const ushort2 sum2 = sum4.lo + sum4.hi;
-    return (uint)sum2.x + (uint)sum2.y;
+static inline uint degrain_motion_search_sad_u4_word(const uint a, const uint b) {
+    // Intel IGCではabs_diff(uchar4, uchar4)がcmp/selを含む約44命令に展開されるが、
+    // short4差分へのabs()はハードウェアの(abs)修飾子＋add3で10命令に畳み込まれる。
+    const uchar4 va = as_uchar4(a);
+    const uchar4 vb = as_uchar4(b);
+    const ushort4 d = abs(convert_short4(va) - convert_short4(vb));
+    return (uint)((ushort)(d.x + d.y) + (ushort)(d.z + d.w));
+}
+
+static inline uint degrain_motion_search_sgblock_sad_u4(const uint4 src4, const uint4 ref4) {
+    return degrain_motion_search_sad_u4_word(src4.x, ref4.x)
+         + degrain_motion_search_sad_u4_word(src4.y, ref4.y)
+         + degrain_motion_search_sad_u4_word(src4.z, ref4.z)
+         + degrain_motion_search_sad_u4_word(src4.w, ref4.w);
+}
+
+static inline uint4 degrain_motion_search_sgblock_shift_u4(const uint4 r0, const uint4 r1, const int byteOff) {
+    uint4 w;
+    uint tail;
+    const int wordOff = byteOff >> 2;
+    if (wordOff == 0) {
+        w = r0;
+        tail = r1.x;
+    } else if (wordOff == 1) {
+        w = (uint4)(r0.y, r0.z, r0.w, r1.x);
+        tail = r1.y;
+    } else if (wordOff == 2) {
+        w = (uint4)(r0.z, r0.w, r1.x, r1.y);
+        tail = r1.z;
+    } else {
+        w = (uint4)(r0.w, r1.x, r1.y, r1.z);
+        tail = r1.w;
+    }
+    const int bitShift = (byteOff & 3) * 8;
+    if (bitShift != 0) {
+        const int rShift = 32 - bitShift;
+        w = (uint4)(
+            (w.x >> bitShift) | (w.y << rShift),
+            (w.y >> bitShift) | (w.z << rShift),
+            (w.z >> bitShift) | (w.w << rShift),
+            (w.w >> bitShift) | (tail << rShift));
+    }
+    return w;
 }
 #else
 #define DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD 0
@@ -1829,18 +1887,42 @@ static inline uint degrain_motion_search_sgblock_sad(
     const int subgroupSize) {
     uint sad = 0u;
 #if DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD
-    // 高速経路では1 laneで16画素ずつ読む。accumulate_luma_sad_laneの4画素単位より読み出し命令数が少ない。
-    // SADは整数和なので、画素の割り当てを変えても結果は同じ。
+    // 高速経路では1 laneで16画素ずつ読む。16byte整列uint4ロード＋シフト再構成と
+    // short4差分abs()により、命令数とメモリトランザクションを大幅に削減する。
+    // SADは整数和なので、画素の割り当てや行間の累積順序を変えても結果は同一。
+    const int referenceX = degrain_motion_search_ref_x(blockGridX, step, motionOffsetX);
     __global const uchar *reference = degrain_motion_search_sgblock_fast_reference(
         referencePlane, subpelPlanes, subpelPlaneStride, pitch, width, height, blockGridX, blockGridY, step, motionOffsetX, motionOffsetY);
     const int loadsPerRow = DEGRAIN_BLK_SIZE / 16;
     if (reference && (subgroupSize % loadsPerRow) == 0) {
         const int rowsPerStep = subgroupSize / loadsPerRow;
         const int x = (lane % loadsPerRow) * 16;
-        for (int y = lane / loadsPerRow; y < DEGRAIN_BLK_SIZE; y += rowsPerStep) {
-            sad += degrain_motion_search_sgblock_abs_diff_sum16(
-                vload16(0, (__local const uchar *)sourceBlockPixels + y * DEGRAIN_BLK_SIZE + x),
-                vload16(0, reference + y * pitch + x));
+        const int refX = referenceX + x;
+        const int byteOff16 = refX & 15;
+        const int alignedX16 = refX & ~15;
+        const int needBytes16 = (byteOff16 == 0) ? 16 : 32;
+        if (((pitch & 15) == 0) && ((subpelPlaneStride & 15) == 0) && (alignedX16 + needBytes16 <= pitch)) {
+            __global const uchar *refRowBase = reference - referenceX + alignedX16;
+            if (byteOff16 == 0) {
+                for (int y = lane / loadsPerRow; y < DEGRAIN_BLK_SIZE; y += rowsPerStep) {
+                    const uint4 src4 = *(const __local uint4 *)((__local const uchar *)sourceBlockPixels + y * DEGRAIN_BLK_SIZE + x);
+                    const uint4 ref4 = *(const __global uint4 *)(refRowBase + y * pitch);
+                    sad += degrain_motion_search_sgblock_sad_u4(src4, ref4);
+                }
+            } else {
+                for (int y = lane / loadsPerRow; y < DEGRAIN_BLK_SIZE; y += rowsPerStep) {
+                    const uint4 src4 = *(const __local uint4 *)((__local const uchar *)sourceBlockPixels + y * DEGRAIN_BLK_SIZE + x);
+                    const __global uint4 *pRef = (const __global uint4 *)(refRowBase + y * pitch);
+                    const uint4 ref4 = degrain_motion_search_sgblock_shift_u4(pRef[0], pRef[1], byteOff16);
+                    sad += degrain_motion_search_sgblock_sad_u4(src4, ref4);
+                }
+            }
+        } else {
+            for (int y = lane / loadsPerRow; y < DEGRAIN_BLK_SIZE; y += rowsPerStep) {
+                const uint4 src4 = *(const __local uint4 *)((__local const uchar *)sourceBlockPixels + y * DEGRAIN_BLK_SIZE + x);
+                const uint4 ref4 = as_uint4(vload16(0, reference + y * pitch + x));
+                sad += degrain_motion_search_sgblock_sad_u4(src4, ref4);
+            }
         }
         return sub_group_reduce_add(sad);
     }
@@ -1931,6 +2013,29 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
     const int subgroupSize) {
     best.score_primary = best.sad_metric;
     const int count = DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE;
+#if DEGRAIN_PIXEL_BYTES == 1 && DEGRAIN_BLK_SIZE <= 32 && (DEGRAIN_BLK_SIZE % 16) == 0
+    // 8bitかつcount<=1024ならsum<=261120、sumSq<=66585600となり32bit uintに収まる。
+    // 64bit ulong演算と1byteずつのSLM読込を避け、16byte単位の整列読込＋32bit集約にする。
+    uint partialSum = 0u;
+    uint partialSumSq = 0u;
+    const int count16 = count >> 4;
+    const __local uint4 *src16 = (const __local uint4 *)sourceBlockPixels;
+    for (int i = lane; i < count16; i += subgroupSize) {
+        const uchar16 v = as_uchar16(src16[i]);
+        const ushort8 lo = convert_ushort8(v.lo);
+        const ushort8 hi = convert_ushort8(v.hi);
+        const ushort8 s8 = lo + hi;
+        const ushort4 s4 = s8.lo + s8.hi;
+        const ushort2 s2 = s4.lo + s4.hi;
+        partialSum += (uint)s2.x + (uint)s2.y;
+        const uint4 sqLo = convert_uint4(lo.lo * lo.lo) + convert_uint4(lo.hi * lo.hi);
+        const uint4 sqHi = convert_uint4(hi.lo * hi.lo) + convert_uint4(hi.hi * hi.hi);
+        const uint4 sq4 = sqLo + sqHi;
+        partialSumSq += (sq4.x + sq4.y) + (sq4.z + sq4.w);
+    }
+    const long sum = (long)sub_group_reduce_add(partialSum);
+    const long sumSq = (long)sub_group_reduce_add(partialSumSq);
+#else
     ulong partialSum = 0;
     ulong partialSumSq = 0;
     for (int i = lane; i < count; i += subgroupSize) {
@@ -1940,6 +2045,7 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
     }
     const long sum = (long)sub_group_reduce_add(partialSum);
     const long sumSq = (long)sub_group_reduce_add(partialSumSq);
+#endif
     const long mean = sum / count;
     const long varianceNumer = sumSq - mean * sum;
     const uint variance = (varianceNumer <= 0) ? 0u : (uint)(varianceNumer / count);
@@ -1981,7 +2087,7 @@ __kernel void kernel_degrain_mv_search_sgblock(
     const int blocksX,
     const int blocksY,
     const int step) {
-    __local TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE];
+    __local TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE] __attribute__((aligned(16)));
     __local degrain_motion_search_search_context_t contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS];
 
     const int subgroupId = (int)get_sub_group_id();
@@ -2013,10 +2119,20 @@ __kernel void kernel_degrain_mv_search_sgblock(
     if (sourceBaseX + DEGRAIN_BLK_SIZE <= kernelWidth && sourceBaseY + DEGRAIN_BLK_SIZE <= kernelHeight) {
         const int chunksPerRow = DEGRAIN_BLK_SIZE / 16;
         const __global uchar *source = sourcePlane + sourceBaseY * pitch + sourceBaseX;
-        for (int i = lane; i < DEGRAIN_BLK_SIZE * chunksPerRow; i += subgroupSize) {
-            const int x = (i % chunksPerRow) * 16;
-            const int y = i / chunksPerRow;
-            vstore16(vload16(0, source + y * pitch + x), 0, sourceBlockPixels + i * 16);
+        if (((sourceBaseX | pitch) & 15) == 0) {
+            __local uint4 *dst16 = (__local uint4 *)sourceBlockPixels;
+            for (int i = lane; i < DEGRAIN_BLK_SIZE * chunksPerRow; i += subgroupSize) {
+                const int x = (i % chunksPerRow) * 16;
+                const int y = i / chunksPerRow;
+                dst16[i] = *(const __global uint4 *)(source + y * pitch + x);
+            }
+        } else {
+            __local uint4 *dst16 = (__local uint4 *)sourceBlockPixels;
+            for (int i = lane; i < DEGRAIN_BLK_SIZE * chunksPerRow; i += subgroupSize) {
+                const int x = (i % chunksPerRow) * 16;
+                const int y = i / chunksPerRow;
+                dst16[i] = as_uint4(vload16(0, source + y * pitch + x));
+            }
         }
     } else
 #endif
@@ -2083,6 +2199,198 @@ __kernel void kernel_degrain_mv_search_sgblock(
         blockGridX, blockGridY, kernelStep, best, lane, subgroupSize);
     if (lane == 0) {
         vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
+            degrain_motion_search_candidate_cost_to_saved_vector(best);
+    }
+}
+
+// 1 subgroup = 1 block で spatial refine を行う版 (kernel_degrain_mv_spatial_refine とビット一致)。
+// 256スレッド×約18回workgroup barrierの旧経路を置き換え、barrier 0回 + 16byte整列uint4ロードで処理する。
+__attribute__((reqd_work_group_size(DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE, 1, 1)))
+#ifdef DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG
+__attribute__((intel_reqd_sub_group_size(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG)))
+#endif
+__kernel void kernel_degrain_mv_spatial_refine_sgblock(
+    __global const uchar *sourcePlane,
+    __global const uchar *referencePlane,
+    __global const uchar *subpelPlanes,
+    const int subpelPlaneStride,
+    __global const degrain_mv_internal_t *vectors,
+    __global const degrain_mv_internal_t *vectorsPrev,
+    __global degrain_mv_internal_t *vectorsFinal,
+    const int pitch,
+    const int width,
+    const int height,
+    const int planeBase,
+    const int finalBase,
+    const int blockCount,
+    const int blocksX,
+    const int blocksY,
+    const int step) {
+    __local TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE] __attribute__((aligned(16)));
+    __local degrain_motion_search_search_context_t contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS];
+
+    const int subgroupId = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int subgroupSize = (int)get_sub_group_size();
+    const int block = (int)get_group_id(0) * (int)get_num_sub_groups() + subgroupId;
+    const int kernelWidth = degrain_motion_search_const_width(width);
+    const int kernelHeight = degrain_motion_search_const_height(height);
+    const int kernelBlocksX = degrain_motion_search_const_blocks_x(blocksX);
+    const int kernelBlocksY = degrain_motion_search_const_blocks_y(blocksY);
+    const int kernelStep = degrain_motion_search_const_step(step);
+    if (sourcePlane == 0 || referencePlane == 0 || kernelBlocksX <= 0 || kernelBlocksY <= 0 || block >= blockCount
+        || subgroupId >= DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS) {
+        return;
+    }
+    const int blockGridX = block % kernelBlocksX;
+    const int blockGridY = block / kernelBlocksX;
+    if (blockGridY >= kernelBlocksY) {
+        return;
+    }
+
+    const degrain_motion_search_saved_vector_t baseVector =
+        vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)];
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+    if ((baseVector.score_primary & DEGRAIN_MOTION_SEARCH_FLAT_FLAG) != 0u) {
+        if (lane == 0) {
+            vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] = baseVector;
+        }
+        return;
+    }
+#endif
+#if DEGRAIN_MOTION_SPATIAL_EARLY_SAD_THRESHOLD >= 0
+    const int skipSpatialRefine = (DEGRAIN_MOTION_SPATIAL_EARLY_SAD_THRESHOLD == 0)
+        ? (baseVector.sad_metric == 0u)
+        : (baseVector.sad_metric < (uint)DEGRAIN_MOTION_SPATIAL_EARLY_SAD_THRESHOLD);
+    if (skipSpatialRefine) {
+        if (lane == 0) {
+            vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] = baseVector;
+        }
+        return;
+    }
+#endif
+
+    __local TypePixel *sourceBlockPixels = sourceBlockPixelsAll[subgroupId];
+    __local degrain_motion_search_search_context_t *context = &contextAll[subgroupId];
+    const int sourceBaseX = blockGridX * kernelStep;
+    const int sourceBaseY = blockGridY * kernelStep;
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD
+    if (sourceBaseX + DEGRAIN_BLK_SIZE <= kernelWidth && sourceBaseY + DEGRAIN_BLK_SIZE <= kernelHeight) {
+        const int chunksPerRow = DEGRAIN_BLK_SIZE / 16;
+        const __global uchar *source = sourcePlane + sourceBaseY * pitch + sourceBaseX;
+        __local uint4 *dst16 = (__local uint4 *)sourceBlockPixels;
+        if (((sourceBaseX | pitch) & 15) == 0) {
+            for (int i = lane; i < DEGRAIN_BLK_SIZE * chunksPerRow; i += subgroupSize) {
+                const int x = (i % chunksPerRow) * 16;
+                const int y = i / chunksPerRow;
+                dst16[i] = *(const __global uint4 *)(source + y * pitch + x);
+            }
+        } else {
+            for (int i = lane; i < DEGRAIN_BLK_SIZE * chunksPerRow; i += subgroupSize) {
+                const int x = (i % chunksPerRow) * 16;
+                const int y = i / chunksPerRow;
+                dst16[i] = as_uint4(vload16(0, source + y * pitch + x));
+            }
+        }
+    } else
+#endif
+    {
+        for (int i = lane; i < DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE; i += subgroupSize) {
+            const int x = i % DEGRAIN_BLK_SIZE;
+            const int y = i / DEGRAIN_BLK_SIZE;
+            sourceBlockPixels[i] = (TypePixel)degrain_pixel_load(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX + x, sourceBaseY + y);
+        }
+    }
+
+    const degrain_mv_internal_t initialSeed =
+        vectorsPrev[degrain_motion_search_vec_prev_index(planeBase, blockCount, block)];
+    if (lane == 0) {
+        *context = degrain_motion_search_make_search_context(initialSeed, width, height, blockGridX, blockGridY, kernelStep);
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+    degrain_motion_search_saved_vector_t baseWithoutFlatFlag = baseVector;
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+    baseWithoutFlatFlag.score_primary &= ~DEGRAIN_MOTION_SEARCH_FLAT_FLAG;
+#endif
+    degrain_motion_search_candidate_cost_t best;
+    best.pos_x = baseVector.pos_x;
+    best.pos_y = baseVector.pos_y;
+    best.sad_metric = baseVector.sad_metric;
+    best.score_primary = baseWithoutFlatFlag.score_primary;
+
+    degrain_motion_search_candidate_t candidate[5];
+    candidate[0] = degrain_motion_search_constrain_candidate(
+        degrain_motion_search_saved_vector_to_spatial_candidate(baseWithoutFlatFlag), context);
+    const int reusePreviousSad = DEGRAIN_MOTION_SEARCH_SPATIAL_REUSE_PREVIOUS_SAD
+        && candidate[0].pos_x == baseVector.pos_x
+        && candidate[0].pos_y == baseVector.pos_y;
+    candidate[1] = (blockGridX > 0)
+        ? degrain_motion_search_constrain_candidate(degrain_motion_search_saved_vector_to_spatial_candidate(vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block - 1)]), context)
+        : candidate[0];
+    candidate[2] = (blockGridY > 0)
+        ? degrain_motion_search_constrain_candidate(degrain_motion_search_saved_vector_to_spatial_candidate(vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block - kernelBlocksX)]), context)
+        : candidate[0];
+    candidate[3] = (blockGridX + 1 < kernelBlocksX && blockGridY + 1 < kernelBlocksY)
+        ? degrain_motion_search_constrain_candidate(degrain_motion_search_saved_vector_to_spatial_candidate(vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block + kernelBlocksX + 1)]), context)
+        : candidate[0];
+    candidate[4].pos_x = (short)degrain_motion_search_median_of_three(candidate[1].pos_x, candidate[2].pos_x, candidate[3].pos_x);
+    candidate[4].pos_y = (short)degrain_motion_search_median_of_three(candidate[1].pos_y, candidate[2].pos_y, candidate[3].pos_y);
+    candidate[4].sad_metric = 0u;
+    candidate[4].score_primary = 0u;
+
+    degrain_motion_search_candidate_cost_t candidateCosts[DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS];
+    for (int i = 0; i < DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS; i++) {
+        candidateCosts[i] = degrain_motion_search_make_candidate_cost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+    }
+    for (int c = 0; c < 5; c++) {
+        int canonical = c;
+        for (int i = 0; i < c; i++) {
+            if (candidate[i].pos_x == candidate[c].pos_x && candidate[i].pos_y == candidate[c].pos_y) {
+                canonical = i;
+                break;
+            }
+        }
+        uint sad;
+        if (canonical != c) {
+            sad = candidateCosts[canonical].sad_metric;
+        } else if (c == 0 && reusePreviousSad) {
+            sad = best.sad_metric;
+        } else {
+            sad = degrain_motion_search_sgblock_sad(
+                sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, kernelWidth, kernelHeight,
+                blockGridX, blockGridY, kernelStep, candidate[c].pos_x, candidate[c].pos_y, lane, subgroupSize);
+        }
+        uint cost = sad;
+        if (c > 0) {
+            cost += degrain_motion_search_calc_motion_cost(candidate[c], initialSeed.pos_x, initialSeed.pos_y, context);
+        } else {
+            cost = min(best.score_primary, sad);
+        }
+        candidateCosts[c].pos_x = candidate[c].pos_x;
+        candidateCosts[c].pos_y = candidate[c].pos_y;
+        candidateCosts[c].sad_metric = sad;
+        candidateCosts[c].score_primary = cost;
+    }
+    const degrain_motion_search_candidate_cost_t lowest = degrain_motion_search_sgblock_select_lowest(candidateCosts);
+    if (degrain_motion_search_candidate_cost_prefers(lowest, best)) {
+        best = lowest;
+    }
+
+    best = degrain_motion_search_sgblock_refine(
+        sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, context, best, 8, pitch, kernelWidth, kernelHeight,
+        blockGridX, blockGridY, kernelStep, lane, subgroupSize);
+
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+    // 上記早期リターンにより非フラット確定のため、分散計算を省略できる。
+    best.score_primary = best.sad_metric;
+#else
+    best = degrain_motion_search_sgblock_finalize(
+        sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, kernelWidth, kernelHeight,
+        blockGridX, blockGridY, kernelStep, best, lane, subgroupSize);
+#endif
+    if (lane == 0) {
+        vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] =
             degrain_motion_search_candidate_cost_to_saved_vector(best);
     }
 }
