@@ -4622,6 +4622,7 @@ RGYParamCommon::RGYParamCommon() :
     videoCodecTag(),
     avcodec_videnc_prms(),
     videoMetadata(),
+    videoDispRotation(),
     formatMetadata(),
     seekRatio(0.0f),
     seekSec(0.0),                //指定された秒数分先頭を飛ばす
