@@ -82,6 +82,39 @@ static inline int bobInterpolate(
     return (int)(interp / weightSum + 0.5f);
 }
 
+#if bit_depth > 8
+#define Type4 ushort4
+#define convert_Type4 convert_ushort4
+#else
+#define Type4 uchar4
+#define convert_Type4 convert_uchar4
+#endif
+
+static inline Type4 readPix4Row(
+    const __global uchar *plane, const int x, const int y,
+    const int pitch
+) {
+#if bit_depth <= 8
+    if ((pitch & 3) == 0) {
+        return as_uchar4(((const __global uint *)(plane + y * pitch))[x >> 2]);
+    }
+#endif
+    return vload4(0, (const __global Type *)(plane + y * pitch) + x);
+}
+
+static inline void writePix4Row(
+    __global uchar *plane, const int x, const int y,
+    const int pitch, const Type4 val
+) {
+#if bit_depth <= 8
+    if ((pitch & 3) == 0) {
+        ((__global uint *)(plane + y * pitch))[x >> 2] = as_uint(val);
+        return;
+    }
+#endif
+    vstore4(val, 0, (__global Type *)(plane + y * pitch) + x);
+}
+
 __attribute__((reqd_work_group_size(rtgmc_bob_block_x, rtgmc_bob_block_y, 1)))
 __kernel void kernel_rtgmc_bob(
     __global uchar *restrict pDst, const int dstPitch,
@@ -91,15 +124,50 @@ __kernel void kernel_rtgmc_bob(
     const int preservedParity,
     const int phaseQuarter
 ) {
-    const int ix = get_global_id(0);
+    // 1 work-itemで横4画素をまとめて処理し、行内共通のMitchell-Netravali重み計算とメモリ読書きを1/4にする。
+    const int ix = get_global_id(0) * 4;
     const int iy = get_global_id(1);
     if (ix >= width || iy >= height) return;
 
     const int copySource = ((iy & 1) == preservedParity);
-    const int value = copySource
-        ? readPix(pSrc, ix, iy, srcPitch, width, height)
-        : bobInterpolate(pSrc, ix, iy, srcPitch, width, height, preservedParity, phaseQuarter);
+    if (ix + 3 < width) {
+        if (copySource) {
+            writePix4Row(pDst, ix, iy, dstPitch, readPix4Row(pSrc, ix, iy, srcPitch));
+            return;
+        }
+        const int sourceHeight = (height + 1 - preservedParity) >> 1;
+        const float cropStart = 0.25f * (float)phaseQuarter;
+        const float fieldPosRaw = cropStart - 0.25f + 0.5f * (float)iy;
+        const float fieldPos = clamp(fieldPosRaw, 0.0f, (float)(sourceHeight - 1));
+        int endTapField = (int)(fieldPosRaw + 2.0f);
+        if (endTapField > sourceHeight - 1) {
+            endTapField = sourceHeight - 1;
+        }
+        int firstTapField = endTapField - 3;
+        if (firstTapField < 0) {
+            firstTapField = 0;
+        }
+        float weightSum = 0.0f;
+        float4 interp = (float4)0.0f;
+        #pragma unroll
+        for (int tap = 0; tap < 4; tap++) {
+            const int tapField = firstTapField + tap;
+            const int tapY = clamp(preservedParity + tapField * 2, 0, height - 1);
+            const float tapWeight = mitchell_netravali_weight((float)tapField - fieldPos, 0.0f, 0.5f);
+            const Type4 p = readPix4Row(pSrc, ix, tapY, srcPitch);
+            interp += convert_float4(p) * tapWeight;
+            weightSum += tapWeight;
+        }
+        const int4 val = convert_int4(interp / weightSum + (float4)0.5f);
+        writePix4Row(pDst, ix, iy, dstPitch, convert_Type4(clamp(val, (int4)0, (int4)max_val)));
+        return;
+    }
 
-    __global Type *dstPix = (__global Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-    dstPix[0] = (Type)clamp(value, 0, max_val);
+    for (int x = ix; x < width; x++) {
+        const int value = copySource
+            ? readPix(pSrc, x, iy, srcPitch, width, height)
+            : bobInterpolate(pSrc, x, iy, srcPitch, width, height, preservedParity, phaseQuarter);
+        __global Type *dstPix = (__global Type *)(pDst + iy * dstPitch + x * sizeof(Type));
+        dstPix[0] = (Type)clamp(value, 0, max_val);
+    }
 }

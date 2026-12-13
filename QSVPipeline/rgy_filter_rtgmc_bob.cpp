@@ -143,7 +143,7 @@ RGY_ERR RGYFilterRtgmcBob::processFrame(RGYFrameInfo *pOutputFrame, const RGYFra
         const auto srcPlane = getPlane(pInputFrame, (RGY_PLANE)iplane);
 
         RGYWorkSize local(RTGMC_BOB_BLOCK_X, RTGMC_BOB_BLOCK_Y);
-        RGYWorkSize global(dstPlane.width, dstPlane.height);
+        RGYWorkSize global((dstPlane.width + 3) >> 2, dstPlane.height);
         const auto &waitHere = (iplane == 0) ? wait_events : std::vector<RGYOpenCLEvent>();
         auto err = m_rtgmcBob.get()->kernel(kernelName).config(queue, local, global, waitHere, (iplane == planes - 1) ? event : nullptr).launch(
             (cl_mem)dstPlane.ptr[0], dstPlane.pitch[0],
