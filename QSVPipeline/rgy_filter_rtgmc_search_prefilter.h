@@ -183,7 +183,8 @@ protected:
     RGY_ERR emitFieldStableSearch(int planeIndex, const RGYFrameInfo &prev2, const RGYFrameInfo &prev,
         const RGYFrameInfo &cur, const RGYFrameInfo &next, const RGYFrameInfo &next2,
         const RGYFrameInfo &dst, cl_mem sceneFlags, const RGYFilterParamRtgmcSearchPrefilter &prm,
-        RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &waitEvents, RGYOpenCLEvent *event);
+        RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &waitEvents, RGYOpenCLEvent *event,
+        bool needRepairIntermediates = true);
     RGY_ERR emitRepairFC(int planeIndex, const RGYFrameInfo &prev2, const RGYFrameInfo &prev,
         const RGYFrameInfo &cur, const RGYFrameInfo &next, const RGYFrameInfo &next2,
         cl_mem sceneFlags, const RGYFilterParamRtgmcSearchPrefilter &prm, RGYOpenCLQueue &queue,

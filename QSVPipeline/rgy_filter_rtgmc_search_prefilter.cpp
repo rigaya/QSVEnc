@@ -372,12 +372,23 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitFieldStableSearch(const int planeInde
     const RGYFrameInfo &prev2, const RGYFrameInfo &prev, const RGYFrameInfo &cur,
     const RGYFrameInfo &next, const RGYFrameInfo &next2, const RGYFrameInfo &dst,
     const cl_mem sceneFlags, const RGYFilterParamRtgmcSearchPrefilter &prm, RGYOpenCLQueue &queue,
-    const std::vector<RGYOpenCLEvent> &waitEvents, RGYOpenCLEvent *event) {
+    const std::vector<RGYOpenCLEvent> &waitEvents, RGYOpenCLEvent *event,
+    const bool needRepairIntermediates) {
+    auto &resources = m_repairPlaneResources[planeIndex];
+    const bool repairDisabled = (resources.stageCount == 0)
+        && ((prm.repairProfile.restoreFlags & RGY_RTGMC_REPAIR_RESTORE_ENABLED) == 0);
+    if (!needRepairIntermediates && repairDisabled && !m_searchLumaDumpEnabled) {
+        // 無修復時はdelta/FCの中間バッファと2回のコピー(repair_apply/copy_from_plane)を省略し直接dstへ出力する。
+        return m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_temporal_direct").config(
+            queue, RGYWorkSize(32, 8), RGYWorkSize(divCeil(cur.width, 4), cur.height), waitEvents, event).launch(
+                (cl_mem)prev2.ptr[0], (cl_mem)prev.ptr[0], (cl_mem)cur.ptr[0],
+                (cl_mem)next.ptr[0], (cl_mem)next2.ptr[0], cur.pitch[0],
+                (cl_mem)dst.ptr[0], dst.pitch[0], cur.width, cur.height, prm.tr0, sceneFlags);
+    }
     const RGYWorkSize local(RTGMC_SEARCH_PREFILTER_BLOCK_X, RTGMC_SEARCH_PREFILTER_BLOCK_Y);
     RGYOpenCLEvent ready;
     auto sts = emitRepairFC(planeIndex, prev2, prev, cur, next, next2, sceneFlags, prm, queue, waitEvents, &ready);
     if (sts != RGY_ERR_NONE) return sts;
-    auto &resources = m_repairPlaneResources[planeIndex];
     const auto &fc = resources.corrected->frame;
     RGYOpenCLEvent completed;
     sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_copy_from_plane").config(
@@ -957,7 +968,9 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChange
         return sts;
     }
 
-    const int groupCountX = divCeil(cur->width, RTGMC_SEARCH_PREFILTER_BLOCK_X);
+    const int pixPerThread = (RGY_CSP_BIT_DEPTH[cur->csp] <= 8) ? 16 : 1;
+    const int widthWork = divCeil(cur->width, pixPerThread);
+    const int groupCountX = divCeil(widthWork, RTGMC_SEARCH_PREFILTER_BLOCK_X);
     const int groupCountY = divCeil(cur->height, RTGMC_SEARCH_PREFILTER_BLOCK_Y);
     const int groupCount = std::max(groupCountX * groupCountY, 1);
     const size_t requiredSize = ((size_t)groupCount + 1) * 4 * sizeof(cl_uint);
@@ -1241,7 +1254,7 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
         }
         RGYOpenCLEvent motionGuideEvent;
         sts = emitFieldStableSearch(planeIndex, planePrev2Src, planePrevSrc, planeCurSrc,
-            planeNextSrc, planeNext2Src, planeMotionGuide, sceneFlags, *prm, queue, planeWaitEvents, &motionGuideEvent);
+            planeNextSrc, planeNext2Src, planeMotionGuide, sceneFlags, *prm, queue, planeWaitEvents, &motionGuideEvent, true);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at %s plane %d: %s.\n"),
                 _T("FCプレーン生成"), planeIndex, get_err_mes(sts));
@@ -1323,7 +1336,7 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
         }
         RGYOpenCLEvent motionGuideEvent;
         sts = emitFieldStableSearch(planeIndex, planePrev2Src, planePrevSrc, planeCurSrc,
-            planeNextSrc, planeNext2Src, planeMotionGuide, sceneFlags, *prm, queue, planeWaitEvents, &motionGuideEvent);
+            planeNextSrc, planeNext2Src, planeMotionGuide, sceneFlags, *prm, queue, planeWaitEvents, &motionGuideEvent, false);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at %s plane %d: %s.\n"),
                 _T("FCプレーン生成"), planeIndex, get_err_mes(sts));
@@ -1345,8 +1358,8 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
             }
             sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_refine2_tile").config(
                 queue,
-                RGYWorkSize(RTGMC_SEARCH_PREFILTER_BLOCK_X, RTGMC_SEARCH_PREFILTER_BLOCK_Y),
-                RGYWorkSize(planeDstSrc.width, planeDstSrc.height),
+                RGYWorkSize(32, 8),
+                RGYWorkSize(planeDstSrc.width, divCeil(planeDstSrc.height, 2)),
                 { motionGuideEvent },
                 planeEvent).launch(
                     (cl_mem)planeMotionGuide.ptr[0], planeMotionGuide.pitch[0],
