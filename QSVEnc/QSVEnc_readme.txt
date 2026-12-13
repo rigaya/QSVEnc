@@ -314,6 +314,21 @@ API v1.1  … Intel Media SDK v2.0
 
 
 【どうでもいいメモ】
+2026.12.13 (8.40)
+[QSVEncC]
+- 各フレームを測ってHDR10+を付与する--dhdr10-genを追加。
+- 近傍フレームの輝度統計からレベルとガンマを自動補正する--vpp-autolevelsを追加。
+- --keyfileと--key-on-chapterで、フレーム番号とチャプター位置のキーフレーム挿入に対応。( #346 )
+- --video-disp-rotationで回転メタデータの指定に対応。
+- 既定の--vpp-kfmで動き探索とFMCountの読み戻しを高速化。
+- --vpp-fft3dの一時バッファ確保量を修正。
+- --vpp-fft3dのclampをintに修正。
+- --dynamic-rcが多いと設定ダンプがスタックを破壊する問題を修正。( #349 )
+- --parallelで--dynamic-rcのゾーンをチャンク単位へ渡す際の変換を修正。
+- --audとHDR10+挿入の問題を修正。
+- --avswでの--trim開始位置を修正。
+- PCM音声コピー時のchannel layout未指定を処理。
+
 2026.11.28 (8.39)
 [QSVEncC]
 - --vpp-colorspaceのhdr2sdrにbt2446aとbt2446a-previewを追加。

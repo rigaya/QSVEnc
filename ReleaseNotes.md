@@ -1,5 +1,21 @@
 # QSVEnc Release Notes
 
+## 8.40
+
+- Add [--dhdr10-gen](./QSVEncC_Options.en.md#--dhdr10-gen-hevc-av1) to measure each frame and attach HDR10+.
+- Add [--vpp-autolevels](./QSVEncC_Options.en.md#--vpp-autolevels-param1value1param2value2) to correct levels and gamma from luminance statistics of nearby frames.
+- Support keyframe insertion at frame numbers and chapter positions with [--keyfile](./QSVEncC_Options.en.md#--keyfile-string) and [--key-on-chapter](./QSVEncC_Options.en.md#--key-on-chapter). ( #346 )
+- Support setting display rotation metadata with [--video-disp-rotation](./QSVEncC_Options.en.md#--video-disp-rotation-autoclearint).
+- Speed up motion search and FMCount readback in the default [--vpp-kfm](./QSVEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
+- Fix temporary buffer allocation in [--vpp-fft3d](./QSVEncC_Options.en.md#--vpp-fft3d-param1value1param2value2).
+- Fix [--vpp-fft3d](./QSVEncC_Options.en.md#--vpp-fft3d-param1value1param2value2) clamp to use an integer range.
+- Fix stack corruption in the settings dump when many [--dynamic-rc](./QSVEncC_Options.en.md#--dynamic-rc-intintintintparam1value1param2value2) entries are used. ( #349 )
+- Fix conversion of [--dynamic-rc](./QSVEncC_Options.en.md#--dynamic-rc-intintintintparam1value1param2value2) zones when passing them to [--parallel](./QSVEncC_Options.en.md#--parallel-int-or-string) chunks.
+- Fix HDR10+ insertion together with [--aud](./QSVEncC_Options.en.md#--aud).
+- Fix [--trim](./QSVEncC_Options.en.md#--trim-intintintintintint) start position on software decode.
+- Handle an unspecified channel layout when copying PCM audio.
+- Change where [--avoid-idle-clock](./QSVEncC_Options.en.md#--avoid-idle-clock-stringfloat) starts its dummy load.
+
 ## 8.39
 
 - Add `bt2446a` and `bt2446a-preview` to `hdr2sdr` in [--vpp-colorspace](./QSVEncC_Options.en.md#--vpp-colorspace-param1value1param2value2).
