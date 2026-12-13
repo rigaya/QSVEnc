@@ -607,6 +607,51 @@ static inline int rtgmc_degrain_reference_is_valid(
     return ((int)mv[index].refdir == clampedRefDirection) && (sad[index].sad < thsad);
 }
 
+static inline int rtgmc_degrain_compensate_block_sample_cur(
+    const int fallback,
+    __global const uchar *ref,
+    const int pitch,
+    const int width,
+    const int height,
+    __global const rtgmc_degrain_mv_t *mv,
+    __global const rtgmc_degrain_sad_t *sad,
+    const int block,
+    const int refDirection,
+    const int refs,
+    const uint thsad,
+    const int directionDisabled,
+    const int planeScaleX,
+    const int planeScaleY,
+    const int x,
+    const int y,
+    const int pel,
+    const int subpelInterp) {
+    if (directionDisabled) {
+        return fallback;
+    }
+    const int clampedRefDirection = clamp(refDirection, 0, refs - 1);
+    const int index = block * refs + clampedRefDirection;
+    const rtgmc_degrain_mv_t motion = mv[index];
+    if (((int)motion.refdir != clampedRefDirection) || (sad[index].sad >= thsad)) {
+        return fallback;
+    }
+    const int scaledDx = rtgmc_degrain_floor_rshift_signed((int)motion.dx, rtgmc_degrain_plane_scale_rshift(max(planeScaleX, 1)));
+    const int scaledDy = rtgmc_degrain_floor_rshift_signed((int)motion.dy, rtgmc_degrain_plane_scale_rshift(max(planeScaleY, 1)));
+    if (pel <= 1) {
+        const int sampleX = x + scaledDx;
+        const int sampleY = y + scaledDy;
+        if ((uint)sampleX < (uint)width && (uint)sampleY < (uint)height) {
+            return rtgmc_degrain_pixel_load_unchecked(ref, pitch, sampleX, sampleY);
+        }
+        return rtgmc_degrain_pixel_load_mirror(ref, pitch, width, height, sampleX, sampleY);
+    }
+    return rtgmc_degrain_pixel_load_pel_mirror(
+        ref, pitch, width, height,
+        x * pel + scaledDx,
+        y * pel + scaledDy,
+        pel, subpelInterp);
+}
+
 static inline int rtgmc_degrain_compensate_block_sample(
     __global const uchar *ref0,
     __global const uchar *ref,
@@ -809,15 +854,27 @@ static inline int2 rtgmc_degrain_compensate_overlap_pixel_value_pair(
     const int planeOverlapY = max(rtgmc_degrain_scale_floor(overlap, scaleY), 0);
     const int planeStepX = max(rtgmc_degrain_scale_floor(step, scaleX), 1);
     const int planeStepY = max(rtgmc_degrain_scale_floor(step, scaleY), 1);
-    const int primaryBlockX = min(x / planeStepX, blocksX - 1);
-    const int primaryBlockY = min(y / planeStepY, blocksY - 1);
+    const bool uniformBlock16X = (planeStepX == 16 && planeOverlapX == 16
+        && get_local_size(0) == 16 && (int)get_group_id(0) < blocksX);
+    const bool uniformBlock16Y = (planeStepY == 16 && planeOverlapY == 16
+        && get_local_size(1) == 16 && (int)get_group_id(1) < blocksY);
+    const int primaryBlockX = uniformBlock16X
+        ? (int)get_group_id(0)
+        : min((int)((uint)x / (uint)planeStepX), blocksX - 1);
+    const int primaryBlockY = uniformBlock16Y
+        ? (int)get_group_id(1)
+        : min((int)((uint)y / (uint)planeStepY), blocksY - 1);
     const int primaryBaseX = rtgmc_degrain_block_origin(primaryBlockX, planeStepX);
     const int primaryBaseY = rtgmc_degrain_block_origin(primaryBlockY, planeStepY);
     const int primaryLocalX = x - primaryBaseX;
     const int primaryLocalY = y - primaryBaseY;
     const int primaryBlock = primaryBlockY * blocksX + primaryBlockX;
-    const int usePrevBlockX = planeOverlapX > 0 && primaryBlockX > 0 && primaryLocalX < planeOverlapX;
-    const int usePrevBlockY = planeOverlapY > 0 && primaryBlockY > 0 && primaryLocalY < planeOverlapY;
+    const int usePrevBlockX = uniformBlock16X
+        ? (primaryBlockX > 0)
+        : (planeOverlapX > 0 && primaryBlockX > 0 && primaryLocalX < planeOverlapX);
+    const int usePrevBlockY = uniformBlock16Y
+        ? (primaryBlockY > 0)
+        : (planeOverlapY > 0 && primaryBlockY > 0 && primaryLocalY < planeOverlapY);
     const float wxPrev = usePrevBlockX ? windowRamp[primaryLocalX] : 0.0f;
     const float wyPrev = usePrevBlockY ? windowRamp[planeOverlapX + primaryLocalY] : 0.0f;
     const float wx[2] = { 1.0f - wxPrev, wxPrev };
@@ -850,14 +907,14 @@ static inline int2 rtgmc_degrain_compensate_overlap_pixel_value_pair(
             }
             const int block = blockRow - bxIndex;
             const float weight = wx[bxIndex] * wy[byIndex];
-            const int sampleBack = rtgmc_degrain_compensate_block_sample(
-                cur, refBack, curPitch, width, height, mv, sad,
+            const int sampleBack = rtgmc_degrain_compensate_block_sample_cur(
+                fallback, refBack, curPitch, width, height, mv, sad,
                 block, refDirectionBack, refs, thsad, directionDisabledBack,
-                planeScaleX, planeScaleY, x, y, pel, subpelInterp);
-            const int sampleForw = rtgmc_degrain_compensate_block_sample(
-                cur, refForw, curPitch, width, height, mv, sad,
+                scaleX, scaleY, x, y, pel, subpelInterp);
+            const int sampleForw = rtgmc_degrain_compensate_block_sample_cur(
+                fallback, refForw, curPitch, width, height, mv, sad,
                 block, refDirectionForw, refs, thsad, directionDisabledForw,
-                planeScaleX, planeScaleY, x, y, pel, subpelInterp);
+                scaleX, scaleY, x, y, pel, subpelInterp);
             rtgmc_degrain_accumulate_weighted_sample_fp32(&sampleSumBack, &weightSumBack, sampleBack, weight);
             rtgmc_degrain_accumulate_weighted_sample_fp32(&sampleSumForw, &weightSumForw, sampleForw, weight);
         }
@@ -1471,6 +1528,75 @@ __kernel void kernel_rtgmc_retouch_detail_boost_ref_blur_tile(
     const int x0 = get_group_id(0) * RTGMC_RETOUCH_TILE_W;
     const int y0 = get_group_id(1) * RTGMC_RETOUCH_TILE_H;
     const __global uchar *srcPtr = (const __global uchar *)src;
+    // 内部タイルでは各lyが連続4行(端lyは5行)を縦3行のレジスタスライディングウィンドウで計算し、
+    // 重複グローバル読出しと境界clampを排除しつつ、2段目で使うsrcPixもレジスタに保持する。
+    const bool interior = (x0 >= 1) && (x0 + RTGMC_RETOUCH_TILE_W < width)
+        && (y0 >= 2) && (y0 + RTGMC_RETOUCH_TILE_H + 1 < height);
+    if (interior) {
+        const int iyBegin = (ly == 0) ? 0 : (ly * 4 + 1);
+        const int iyEnd = (ly == 3) ? (RTGMC_RETOUCH_TILE_H + 2) : (ly * 4 + 5);
+        int srcSaved[4];
+        const int x = x0 + lx;
+        // メイン64列 (ix = lx+1, sx = x0 + lx = x) は 2段目用の srcSaved を同時保存する
+        {
+            const __global Type *colBase = (const __global Type *)(srcPtr + x * (int)sizeof(Type));
+            const int pitchT = srcPitch / (int)sizeof(Type);
+            int rPrev = (int)colBase[(y0 - 2 + iyBegin) * pitchT];
+            int rCur  = (int)colBase[(y0 - 1 + iyBegin) * pitchT];
+            for (int iy = iyBegin; iy < iyEnd; iy++) {
+                const int rNext = (int)colBase[(y0 + iy) * pitchT];
+                const int triadMedian = max(min(rPrev, rCur), min(max(rPrev, rCur), rNext));
+                int dref = (rPrev + rCur + rNext - triadMedian + 1) >> 1;
+                if (precise != 0) {
+                    dref = rtgmc_retouch_precise_clamp_value(dref, rCur);
+                }
+                detailRef[iy][lx + 1] = dref;
+                const int outRow = iy - 1 - ly * 4;
+                if ((uint)outRow < 4u) {
+                    srcSaved[outRow] = rCur;
+                }
+                rPrev = rCur;
+                rCur = rNext;
+            }
+        }
+        // 左右halo 2列 (lx==0 -> ix=0 (sx=x0-1), lx==1 -> ix=65 (sx=x0+64))
+        if (lx < 2) {
+            const int ix = (lx == 0) ? 0 : (RTGMC_RETOUCH_TILE_W + 1);
+            const int sx = x0 - 1 + ix;
+            const __global Type *colBase = (const __global Type *)(srcPtr + sx * (int)sizeof(Type));
+            const int pitchT = srcPitch / (int)sizeof(Type);
+            int rPrev = (int)colBase[(y0 - 2 + iyBegin) * pitchT];
+            int rCur  = (int)colBase[(y0 - 1 + iyBegin) * pitchT];
+            for (int iy = iyBegin; iy < iyEnd; iy++) {
+                const int rNext = (int)colBase[(y0 + iy) * pitchT];
+                const int triadMedian = max(min(rPrev, rCur), min(max(rPrev, rCur), rNext));
+                int dref = (rPrev + rCur + rNext - triadMedian + 1) >> 1;
+                if (precise != 0) {
+                    dref = rtgmc_retouch_precise_clamp_value(dref, rCur);
+                }
+                detailRef[iy][ix] = dref;
+                rPrev = rCur;
+                rCur = rNext;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int outBase = ly * 4;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int iy = outBase + k;
+            const int y = y0 + iy;
+            const int srcPix = srcSaved[k];
+            const int sum =
+                detailRef[iy][lx] + 2 * detailRef[iy][lx + 1] + detailRef[iy][lx + 2] +
+                2 * detailRef[iy + 1][lx] + 4 * detailRef[iy + 1][lx + 1] + 2 * detailRef[iy + 1][lx + 2] +
+                detailRef[iy + 2][lx] + 2 * detailRef[iy + 2][lx + 1] + detailRef[iy + 2][lx + 2];
+            const int blurPix = (sum + 8) >> 4;
+            const float value = (float)srcPix + (float)(srcPix - blurPix) * detailGain;
+            write_pix((__global uchar *)dst, x, y, dstPitch, rtgmc_retouch_round_clamp(value));
+        }
+        return;
+    }
+
     // detailRef[iy][ix] = detail_ref (x0-1+ix, y0-1+iy)。座標のclampは関数内で行う。
     for (int iy = ly; iy < RTGMC_RETOUCH_TILE_H + 2; iy += RTGMC_RETOUCH_TILE_LOCAL_Y) {
         for (int ix = lx; ix < RTGMC_RETOUCH_TILE_W + 2; ix += RTGMC_RETOUCH_TILE_W) {
@@ -1704,6 +1830,26 @@ __kernel void kernel_rtgmc_retouch_limit(
 #define RTGMC_COMP_PEL compPel
 #endif
 
+#if defined(RTGMC_COMP_STEP) && (RTGMC_COMP_STEP == 16) && defined(RTGMC_COMP_PLANE_SCALE_X) && (RTGMC_COMP_PLANE_SCALE_X == 1) && defined(RTGMC_COMP_PLANE_SCALE_Y) && (RTGMC_COMP_PLANE_SCALE_Y == 1)
+static inline int rtgmc_degrain_sample_ref_pel1(
+    const __global uchar *refPtr,
+    const int pitch,
+    const int width,
+    const int height,
+    const int x,
+    const int y,
+    const int dx,
+    const int dy) {
+    const int sx = x + dx;
+    const int sy = y + dy;
+    if ((uint)sx < (uint)width && (uint)sy < (uint)height) {
+        return rtgmc_degrain_pixel_load_unchecked(refPtr, pitch, sx, sy);
+    }
+    return rtgmc_degrain_pixel_load_mirror(refPtr, pitch, width, height, sx, sy);
+}
+
+__attribute__((reqd_work_group_size(16, 16, 1)))
+#endif
 __kernel void kernel_rtgmc_retouch_limit_inline_comp(
     __global Type *restrict dst, const int dstPitch,
     const __global Type *restrict src, const int srcPitch,
@@ -1738,6 +1884,142 @@ __kernel void kernel_rtgmc_retouch_limit_inline_comp(
 ) {
     const int ix = get_global_id(0);
     const int iy = get_global_id(1);
+#if defined(RTGMC_COMP_STEP) && (RTGMC_COMP_STEP == 16) && defined(RTGMC_COMP_OVERLAP) && (RTGMC_COMP_OVERLAP == 16) \
+    && defined(RTGMC_COMP_BLOCK_SIZE) && (RTGMC_COMP_BLOCK_SIZE == 32) \
+    && defined(RTGMC_COMP_PLANE_SCALE_X) && (RTGMC_COMP_PLANE_SCALE_X == 1) \
+    && defined(RTGMC_COMP_PLANE_SCALE_Y) && (RTGMC_COMP_PLANE_SCALE_Y == 1) \
+    && defined(RTGMC_COMP_PEL) && (RTGMC_COMP_PEL <= 1)
+    // 16x16 workgroup 内の全スレッドは同一の最大4重複ブロックを共有するため、
+    // MV/SAD と windowRamp を workgroup で1回だけ SLM へキャッシュする。
+    // さらに全有効重複ブロックの (valid, dx, dy) が一致する方向は単一参照ロードに畳み込む。
+    __local int blkValid[2][4];
+    __local int blkDx[2][4];
+    __local int blkDy[2][4];
+    __local float rampX[16];
+    __local float rampY[16];
+
+    const int gx = (int)get_group_id(0);
+    const int gy = (int)get_group_id(1);
+    const int fastUniform = (gx < compBlocksX) && (gy < compBlocksY)
+        && ((gx * 16 + 16) <= min(min(width, compWidth), compCoveredWidth))
+        && ((gy * 16 + 16) <= min(min(height, compHeight), compCoveredHeight));
+    if (fastUniform) {
+        const int lx = (int)get_local_id(0);
+        const int ly = (int)get_local_id(1);
+        const int lid = ly * 16 + lx;
+        const int usePrevX = (gx > 0);
+        const int usePrevY = (gy > 0);
+        const int blockCountX = usePrevX ? 2 : 1;
+        const int blockCountY = usePrevY ? 2 : 1;
+        const int primaryBlock = gy * compBlocksX + gx;
+
+        if (lid < 8) {
+            const int d = lid >> 2;
+            const int k = lid & 3;
+            const int bx = k & 1;
+            const int by = k >> 1;
+            int valid = 0;
+            int dx = 0;
+            int dy = 0;
+            if (bx < blockCountX && by < blockCountY) {
+                const int refDirRaw = (d == 0) ? compRefDirBack : compRefDirForw;
+                if (!rtgmc_degrain_ref_direction_disabled(compDisableMask, refDirRaw)) {
+                    const int clampedDir = clamp(refDirRaw, 0, RTGMC_COMP_REFS - 1);
+                    const int blk = primaryBlock - by * compBlocksX - bx;
+                    const int idx = blk * RTGMC_COMP_REFS + clampedDir;
+                    const rtgmc_degrain_mv_t motion = compMv[idx];
+                    if ((int)motion.refdir == clampedDir && compSad[idx].sad < compThsad) {
+                        valid = 1;
+                        dx = (int)motion.dx;
+                        dy = (int)motion.dy;
+                    }
+                }
+            }
+            blkValid[d][k] = valid;
+            blkDx[d][k] = dx;
+            blkDy[d][k] = dy;
+        }
+        if (lid < 16) {
+            rampX[lid] = compWindowRamp[lid];
+            rampY[lid] = compWindowRamp[16 + lid];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int vB0 = blkValid[0][0], dxB0 = blkDx[0][0], dyB0 = blkDy[0][0];
+        int sameBack = 1;
+        if (usePrevX && (blkValid[0][1] != vB0 || blkDx[0][1] != dxB0 || blkDy[0][1] != dyB0)) sameBack = 0;
+        if (usePrevY && (blkValid[0][2] != vB0 || blkDx[0][2] != dxB0 || blkDy[0][2] != dyB0)) sameBack = 0;
+        if (usePrevX && usePrevY && (blkValid[0][3] != vB0 || blkDx[0][3] != dxB0 || blkDy[0][3] != dyB0)) sameBack = 0;
+
+        const int vF0 = blkValid[1][0], dxF0 = blkDx[1][0], dyF0 = blkDy[1][0];
+        int sameForw = 1;
+        if (usePrevX && (blkValid[1][1] != vF0 || blkDx[1][1] != dxF0 || blkDy[1][1] != dyF0)) sameForw = 0;
+        if (usePrevY && (blkValid[1][2] != vF0 || blkDx[1][2] != dxF0 || blkDy[1][2] != dyF0)) sameForw = 0;
+        if (usePrevX && usePrevY && (blkValid[1][3] != vF0 || blkDx[1][3] != dxF0 || blkDy[1][3] != dyF0)) sameForw = 0;
+
+        const int needFallback = (!sameBack || !vB0) || (!sameForw || !vF0);
+        const int fallback = needFallback ? rtgmc_degrain_pixel_load_unchecked(compCur, compCurPitch, ix, iy) : 0;
+
+        int motionBackPix;
+        int motionForwPix;
+        if (sameBack && sameForw) {
+            motionBackPix = vB0
+                ? rtgmc_degrain_sample_ref_pel1(compRefBack, compCurPitch, compWidth, compHeight, ix, iy, dxB0, dyB0)
+                : fallback;
+            motionForwPix = vF0
+                ? rtgmc_degrain_sample_ref_pel1(compRefForw, compCurPitch, compWidth, compHeight, ix, iy, dxF0, dyF0)
+                : fallback;
+        } else {
+            const float wxPrev = usePrevX ? rampX[lx] : 0.0f;
+            const float wyPrev = usePrevY ? rampY[ly] : 0.0f;
+            const float wx[2] = { 1.0f - wxPrev, wxPrev };
+            const float wy[2] = { 1.0f - wyPrev, wyPrev };
+
+            if (sameBack) {
+                motionBackPix = vB0
+                    ? rtgmc_degrain_sample_ref_pel1(compRefBack, compCurPitch, compWidth, compHeight, ix, iy, dxB0, dyB0)
+                    : fallback;
+            } else {
+                float sumB = 0.0f, wsumB = 0.0f;
+                for (int by = 0; by < blockCountY; by++) {
+                    for (int bx = 0; bx < blockCountX; bx++) {
+                        const int k = by * 2 + bx;
+                        const int s = blkValid[0][k]
+                            ? rtgmc_degrain_sample_ref_pel1(compRefBack, compCurPitch, compWidth, compHeight, ix, iy, blkDx[0][k], blkDy[0][k])
+                            : fallback;
+                        rtgmc_degrain_accumulate_weighted_sample_fp32(&sumB, &wsumB, s, wx[bx] * wy[by]);
+                    }
+                }
+                motionBackPix = rtgmc_degrain_finalize_weighted_sample_fp32(sumB, wsumB, fallback);
+            }
+
+            if (sameForw) {
+                motionForwPix = vF0
+                    ? rtgmc_degrain_sample_ref_pel1(compRefForw, compCurPitch, compWidth, compHeight, ix, iy, dxF0, dyF0)
+                    : fallback;
+            } else {
+                float sumF = 0.0f, wsumF = 0.0f;
+                for (int by = 0; by < blockCountY; by++) {
+                    for (int bx = 0; bx < blockCountX; bx++) {
+                        const int k = by * 2 + bx;
+                        const int s = blkValid[1][k]
+                            ? rtgmc_degrain_sample_ref_pel1(compRefForw, compCurPitch, compWidth, compHeight, ix, iy, blkDx[1][k], blkDy[1][k])
+                            : fallback;
+                        rtgmc_degrain_accumulate_weighted_sample_fp32(&sumF, &wsumF, s, wx[bx] * wy[by]);
+                    }
+                }
+                motionForwPix = rtgmc_degrain_finalize_weighted_sample_fp32(sumF, wsumF, fallback);
+            }
+        }
+
+        const int srcPix = (int)(*(__global const Type *)((const __global uchar *)src + iy * srcPitch + ix * (int)sizeof(Type)));
+        const int refPix = (int)(*(__global const Type *)((const __global uchar *)ref + iy * refPitch + ix * (int)sizeof(Type)));
+        const int lower = min(refPix, min(motionBackPix, motionForwPix)) - sovs;
+        const int upper = max(refPix, max(motionBackPix, motionForwPix)) + sovs;
+        write_pix((__global uchar *)dst, ix, iy, dstPitch, clamp(srcPix, max(0, lower), min(max_val, upper)));
+        return;
+    }
+#endif
     if (ix >= width || iy >= height) return;
 
     const float value = (float)read_pix_clamped((const __global uchar *)src, ix, iy, srcPitch, width, height);

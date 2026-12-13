@@ -1034,7 +1034,13 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             specProgram = m_retouchInlineCompPrograms.emplace(specOptions, std::move(program)).first;
         }
         auto inlineCompProgram = specProgram->second ? specProgram->second.get() : m_retouch.get();
-        RGYWorkSize local(RTGMC_RETOUCH_BLOCK_X, RTGMC_RETOUCH_BLOCK_Y);
+        // planeStepX==16 && planeStepY==16 のときは workgroup (16,16) が1ブロックに一致するため、
+        // mv/sad 参照が workgroup 内で完全に一様 (スカラーロード) になる。
+        const bool uniformBlock16 = specProgram->second
+            && (compParams.step == 16)
+            && (compParams.planeScaleX == 1)
+            && (compParams.planeScaleY == 1);
+        RGYWorkSize local = uniformBlock16 ? RGYWorkSize(16, 16) : RGYWorkSize(RTGMC_RETOUCH_BLOCK_X, RTGMC_RETOUCH_BLOCK_Y);
         RGYWorkSize global(dstPlane.width, dstPlane.height);
         auto err = inlineCompProgram->kernel("kernel_rtgmc_retouch_limit_inline_comp").config(queue, local, global, {}, nullptr).launch(
             (cl_mem)dstPlane.ptr[0], dstPlane.pitch[0],
@@ -1109,6 +1115,9 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
         const RGYFrameInfo *curFrame = pInputFrame;
         RGYFrameInfo *curDst = curA;
         RGYFrameInfo *altDst = curB;
+        // pOutputFrame(m_frameBuf[0]) は入力や参照フレームと別バッファなので、
+        // 最終ノードの出力を直接 pOutputFrame へ書くことで末尾の retouch_copy を省く。
+        const size_t lastNodeIndex = plan.nodes.size() - 1;
 
         for (size_t inode = 0; inode < plan.nodes.size(); inode++) {
             const auto &node = plan.nodes[inode];
@@ -1123,22 +1132,28 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
                 && inode + 1 < plan.nodes.size()
                 && plan.nodes[inode + 1].kind == RtgmcRetouchNodeKind::EdgeNarrowCorrection;
             if (mergeDetailLine) {
-                auto err = launchDetailBoostEdgeNarrowFused(curDst, pInputFrame, iplane, waitHere);
+                RGYFrameInfo *nodeDst = (inode + 1 == lastNodeIndex) ? pOutputFrame : curDst;
+                auto err = launchDetailBoostEdgeNarrowFused(nodeDst, pInputFrame, iplane, waitHere);
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
-                curFrame = curDst;
-                std::swap(curDst, altDst);
+                curFrame = nodeDst;
+                if (nodeDst != pOutputFrame) {
+                    std::swap(curDst, altDst);
+                }
                 inode++;
                 break;
             }
+            RGYFrameInfo *nodeDst = (inode == lastNodeIndex) ? pOutputFrame : curDst;
             if (!disableFusion) {
-                auto err = launchDetailBoostFused(curDst, pInputFrame, iplane, waitHere);
+                auto err = launchDetailBoostFused(nodeDst, pInputFrame, iplane, waitHere);
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
-                curFrame = curDst;
-                std::swap(curDst, altDst);
+                curFrame = nodeDst;
+                if (nodeDst != pOutputFrame) {
+                    std::swap(curDst, altDst);
+                }
                 break;
             }
             auto err = (prm.rtgmc_retouch.smode == 2)
@@ -1182,30 +1197,35 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
                     return err;
                 }
             }
-            err = launchDetailBoost(curDst, pInputFrame, blurOutput, iplane, prm.rtgmc_retouch.smode == 2 ? std::vector<RGYOpenCLEvent>() : waitHere);
+            err = launchDetailBoost(nodeDst, pInputFrame, blurOutput, iplane, prm.rtgmc_retouch.smode == 2 ? std::vector<RGYOpenCLEvent>() : waitHere);
             if (err != RGY_ERR_NONE) {
                 return err;
             }
             if (iplane == 0) {
-                err = dumpStageFrame("detail_boost", curDst, "retouch", queue, {});
+                err = dumpStageFrame("detail_boost", nodeDst, "retouch", queue, {});
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
             }
-            curFrame = curDst;
-            std::swap(curDst, altDst);
+            curFrame = nodeDst;
+            if (nodeDst != pOutputFrame) {
+                std::swap(curDst, altDst);
+            }
             break;
         }
 
             case RtgmcRetouchNodeKind::EdgeNarrowCorrection: {
+            RGYFrameInfo *nodeDst = (inode == lastNodeIndex) ? pOutputFrame : altDst;
             if (!disableFusion) {
                 const auto &thinWait = (curFrame == pInputFrame) ? waitHere : std::vector<RGYOpenCLEvent>();
-                auto err = launchEdgeNarrowFused(altDst, curFrame, pInputFrame, iplane, thinWait);
+                auto err = launchEdgeNarrowFused(nodeDst, curFrame, pInputFrame, iplane, thinWait);
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
-                curFrame = altDst;
-                std::swap(curDst, altDst);
+                curFrame = nodeDst;
+                if (nodeDst != pOutputFrame) {
+                    std::swap(curDst, altDst);
+                }
                 break;
             }
             auto err = launchEdgeNarrowDelta(work0, pInputFrame, iplane, (curFrame == pInputFrame) ? waitHere : std::vector<RGYOpenCLEvent>());
@@ -1238,38 +1258,44 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
                     return err;
                 }
             }
-            err = launchAddDiff(altDst, curFrame, work0, iplane);
+            err = launchAddDiff(nodeDst, curFrame, work0, iplane);
             if (err != RGY_ERR_NONE) {
                 return err;
             }
             if (iplane == 0) {
-                err = dumpStageFrame("edge_narrow", altDst, "edge_narrow", queue, {});
+                err = dumpStageFrame("edge_narrow", nodeDst, "edge_narrow", queue, {});
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
             }
-            curFrame = altDst;
-            std::swap(curDst, altDst);
+            curFrame = nodeDst;
+            if (nodeDst != pOutputFrame) {
+                std::swap(curDst, altDst);
+            }
             break;
         }
 
             case RtgmcRetouchNodeKind::PreLimitRollback: {
-            auto err = launchDetailRollback(altDst, work0, work1, curFrame, pInputFrame, iplane, node.dumpStage);
+            RGYFrameInfo *nodeDst = (inode == lastNodeIndex) ? pOutputFrame : altDst;
+            auto err = launchDetailRollback(nodeDst, work0, work1, curFrame, pInputFrame, iplane, node.dumpStage);
             if (err != RGY_ERR_NONE) {
                 return err;
             }
             if (iplane == 0) {
-                err = dumpStageFrame(node.dumpStage, altDst, "rollback", queue, {});
+                err = dumpStageFrame(node.dumpStage, nodeDst, "rollback", queue, {});
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
             }
-            curFrame = altDst;
-            std::swap(curDst, altDst);
+            curFrame = nodeDst;
+            if (nodeDst != pOutputFrame) {
+                std::swap(curDst, altDst);
+            }
             break;
         }
 
             case RtgmcRetouchNodeKind::SpatialOvershootGuard: {
+            RGYFrameInfo *nodeDst = (inode == lastNodeIndex) ? pOutputFrame : altDst;
             if (iplane == 0 && prm.rtgmc_retouch.slmode == 3) {
                 auto err = dumpStageFrame("postlimit_spatial_guard_src", curFrame, "postlimit", queue, {});
                 if (err != RGY_ERR_NONE) {
@@ -1282,11 +1308,11 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             }
             auto err = RGY_ERR_NONE;
             if (prm.rtgmc_retouch.slrad <= 1) {
-                err = launchRepairMode1(altDst, curFrame, baseFrame, iplane);
+                err = launchRepairMode1(nodeDst, curFrame, baseFrame, iplane);
             } else {
                 err = launchRepairMode12(work0, curFrame, baseFrame, iplane);
                 if (err == RGY_ERR_NONE) {
-                    err = launchRepairMode1(altDst, curFrame, work0, iplane);
+                    err = launchRepairMode1(nodeDst, curFrame, work0, iplane);
                 }
             }
             if (err != RGY_ERR_NONE) {
@@ -1294,17 +1320,20 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             }
             if (iplane == 0) {
                 err = dumpStageFrame(node.dumpStage,
-                    altDst, (prm.rtgmc_retouch.slmode == 3) ? "postlimit" : "retouch", queue, {});
+                    nodeDst, (prm.rtgmc_retouch.slmode == 3) ? "postlimit" : "retouch", queue, {});
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
             }
-            curFrame = altDst;
-            std::swap(curDst, altDst);
+            curFrame = nodeDst;
+            if (nodeDst != pOutputFrame) {
+                std::swap(curDst, altDst);
+            }
             break;
         }
 
             case RtgmcRetouchNodeKind::TemporalOvershootGuard: {
+            RGYFrameInfo *nodeDst = (inode == lastNodeIndex) ? pOutputFrame : altDst;
             if (iplane == 0 && (prm.rtgmc_retouch.slmode == 2 || prm.rtgmc_retouch.slmode == 4)) {
                 const char *dumpTarget = (prm.rtgmc_retouch.slmode == 4) ? "postlimit" : "limitover";
                 const char *srcStage = (prm.rtgmc_retouch.slmode == 4) ? "postlimit_temporal_guard_src" : "temporal_guard_src";
@@ -1333,40 +1362,45 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             RGY_ERR err;
             const bool useInlineCompForPlane = m_temporalLimitFrames.useInlineComp && (!chromaPlane || m_temporalLimitFrames.inlineCompChroma);
             if (useInlineCompForPlane) {
-                err = launchLimitSinkInlineComp(altDst, curFrame, refFrame, iplane);
+                err = launchLimitSinkInlineComp(nodeDst, curFrame, refFrame, iplane);
             } else {
                 const auto motionBackForPlane = motionBackFrame ? motionBackFrame : refFrame;
                 const auto motionForwForPlane = motionForwFrame ? motionForwFrame : refFrame;
-                err = launchLimitSink(altDst, curFrame, baseFrame, refFrame, motionBackForPlane, motionForwForPlane, iplane);
+                err = launchLimitSink(nodeDst, curFrame, baseFrame, refFrame, motionBackForPlane, motionForwForPlane, iplane);
             }
             if (err != RGY_ERR_NONE) {
                 return err;
             }
             if (iplane == 0 && (prm.rtgmc_retouch.slmode == 2 || prm.rtgmc_retouch.slmode == 4)) {
                 err = dumpStageFrame(node.dumpStage,
-                    altDst, (prm.rtgmc_retouch.slmode == 4) ? "postlimit" : "limitover", queue, {});
+                    nodeDst, (prm.rtgmc_retouch.slmode == 4) ? "postlimit" : "limitover", queue, {});
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
             }
-            curFrame = altDst;
-            std::swap(curDst, altDst);
+            curFrame = nodeDst;
+            if (nodeDst != pOutputFrame) {
+                std::swap(curDst, altDst);
+            }
             break;
         }
 
             case RtgmcRetouchNodeKind::PostLimitRollback: {
-            auto err = launchDetailRollback(altDst, work0, work1, curFrame, pInputFrame, iplane, node.dumpStage);
+            RGYFrameInfo *nodeDst = (inode == lastNodeIndex) ? pOutputFrame : altDst;
+            auto err = launchDetailRollback(nodeDst, work0, work1, curFrame, pInputFrame, iplane, node.dumpStage);
             if (err != RGY_ERR_NONE) {
                 return err;
             }
             if (iplane == 0) {
-                err = dumpStageFrame(node.dumpStage, altDst, "rollback", queue, {});
+                err = dumpStageFrame(node.dumpStage, nodeDst, "rollback", queue, {});
                 if (err != RGY_ERR_NONE) {
                     return err;
                 }
             }
-            curFrame = altDst;
-            std::swap(curDst, altDst);
+            curFrame = nodeDst;
+            if (nodeDst != pOutputFrame) {
+                std::swap(curDst, altDst);
+            }
             break;
         }
             default:
@@ -1375,10 +1409,17 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             }
         }
 
-        const auto &copyWait = (curFrame == pInputFrame) ? waitHere : std::vector<RGYOpenCLEvent>();
-        auto err = launchCopy(pOutputFrame, curFrame, iplane, copyWait, (iplane == planes - 1) ? event : nullptr);
-        if (err != RGY_ERR_NONE) {
-            return err;
+        if (curFrame != pOutputFrame) {
+            const auto &copyWait = (curFrame == pInputFrame) ? waitHere : std::vector<RGYOpenCLEvent>();
+            auto err = launchCopy(pOutputFrame, curFrame, iplane, copyWait, (iplane == planes - 1) ? event : nullptr);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+        } else if (iplane == planes - 1 && event) {
+            auto err = queue.getmarker(*event);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
         }
     }
 
