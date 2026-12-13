@@ -515,6 +515,11 @@ static inline void kfm_ucf_preprocess(
     const int4 hx = min((int4)(x, x + 1, x + 2, x + 3) >> channelShift, (int4)(planeWidth - 1));
     if (y < height) {
         const int begin = offsetV[y];
+        float cv[9];
+        #pragma unroll
+        for (int i = 0; i < 9; i++) {
+            cv[i] = coeffV[y * 9 + i];
+        }
         for (int tx = lx * 4; tx < tileWidth; tx += 128) {
             const int vx = tileOrigin + tx;
             float4 result = 0.0f;
@@ -532,7 +537,7 @@ static inline void kfm_ucf_preprocess(
                         : (Type4)(p[min(vx, width - 1)], p[min(vx + 1, width - 1)],
                             p[min(vx + 2, width - 1)], p[min(vx + 3, width - 1)]);
                 }
-                result += convert_float4(pixels) * coeffV[y * 9 + i];
+                result += convert_float4(pixels) * cv[i];
             }
             ((__local KFMUcfPacked4 *)vertical[ly])[tx >> 2] = KFM_UCF_PACK4(KFM_TO_TYPE4(convert_int4(clamp(result, (float4)0.0f, (float4)maxValue) + 0.5f)));
         }
@@ -543,31 +548,67 @@ static inline void kfm_ucf_preprocess(
     const int4 begin = (int4)(offsetH[hx.s0], offsetH[hx.s1], offsetH[hx.s2], offsetH[hx.s3]);
     const int4 channel = (int4)(x, x + 1, x + 2, x + 3) & (channels - 1);
     const bool contiguous = x + 3 < width && begin.s3 == begin.s0 + (3 >> channelShift);
+    const int coeffPitch = (planeWidth + 3) & ~3;
     float4 result = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 9; i++) {
-        Type4 pixels;
-        if (contiguous) {
-            const int ix = (begin.s0 + i) * channels - tileOrigin;
-            const __local KFMUcfPacked4 *packed = (const __local KFMUcfPacked4 *)vertical[ly];
-            const int shift = (ix & 3) * (int)sizeof(Type) * 8;
-            const KFMUcfPacked4 lo = packed[ix >> 2];
-#ifdef __ENDIAN_LITTLE__
-            const KFMUcfPacked4 value = shift == 0 ? lo
-                : (lo >> shift) | (packed[(ix >> 2) + 1] << ((int)sizeof(KFMUcfPacked4) * 8 - shift));
-#else
-            const KFMUcfPacked4 value = shift == 0 ? lo
-                : (lo << shift) | (packed[(ix >> 2) + 1] >> ((int)sizeof(KFMUcfPacked4) * 8 - shift));
-#endif
-            pixels = KFM_UCF_UNPACK4(value);
-        } else {
-            const int4 ix = min(begin + i, (int4)(planeWidth - 1)) * channels + channel - tileOrigin;
-            pixels = (Type4)(vertical[ly][ix.s0], vertical[ly][ix.s1], vertical[ly][ix.s2], vertical[ly][ix.s3]);
+#if bit_depth <= 8 && defined(__ENDIAN_LITTLE__)
+    if (contiguous && channels == 1) {
+        // 連続12バイトを最初に最大4個の32-bit SLMロードでレジスタ(a0,a1,a2)へ揃えることで、
+        // 9-tap水平ループ内の18回SLMロードとシフト分岐を排除する。
+        const int ix0 = begin.s0 - tileOrigin;
+        const int wIdx = ix0 >> 2;
+        const uint s = (uint)((ix0 & 3) * 8);
+        const __local uint *packed = (const __local uint *)vertical[ly];
+        const uint w0 = packed[wIdx + 0];
+        const uint w1 = packed[wIdx + 1];
+        const uint w2 = packed[wIdx + 2];
+        const uint w3 = (s != 0u) ? packed[wIdx + 3] : 0u;
+        const uint rs = 32u - s;
+        const uint a0 = (s == 0u) ? w0 : ((w0 >> s) | (w1 << rs));
+        const uint a1 = (s == 0u) ? w1 : ((w1 >> s) | (w2 << rs));
+        const uint a2 = (s == 0u) ? w2 : ((w2 >> s) | (w3 << rs));
+        const uint taps[9] = {
+            a0,
+            (a0 >> 8)  | (a1 << 24),
+            (a0 >> 16) | (a1 << 16),
+            (a0 >> 24) | (a1 << 8),
+            a1,
+            (a1 >> 8)  | (a2 << 24),
+            (a1 >> 16) | (a2 << 16),
+            (a1 >> 24) | (a2 << 8),
+            a2
+        };
+        #pragma unroll
+        for (int i = 0; i < 9; i++) {
+            const float4 coeff = vload4(0, coeffH + i * coeffPitch + x);
+            result += convert_float4(as_uchar4(taps[i])) * coeff;
         }
-        const int coeffPitch = (planeWidth + 3) & ~3;
-        const float4 coeff = channels == 1 ? vload4(0, coeffH + i * coeffPitch + x)
-            : vload2(0, coeffH + i * coeffPitch + (x >> 1)).s0011;
-        result += convert_float4(pixels) * coeff;
+    } else
+#endif
+    {
+        #pragma unroll
+        for (int i = 0; i < 9; i++) {
+            Type4 pixels;
+            if (contiguous) {
+                const int ix = (begin.s0 + i) * channels - tileOrigin;
+                const __local KFMUcfPacked4 *packed = (const __local KFMUcfPacked4 *)vertical[ly];
+                const int shift = (ix & 3) * (int)sizeof(Type) * 8;
+                const KFMUcfPacked4 lo = packed[ix >> 2];
+#ifdef __ENDIAN_LITTLE__
+                const KFMUcfPacked4 value = shift == 0 ? lo
+                    : (lo >> shift) | (packed[(ix >> 2) + 1] << ((int)sizeof(KFMUcfPacked4) * 8 - shift));
+#else
+                const KFMUcfPacked4 value = shift == 0 ? lo
+                    : (lo << shift) | (packed[(ix >> 2) + 1] >> ((int)sizeof(KFMUcfPacked4) * 8 - shift));
+#endif
+                pixels = KFM_UCF_UNPACK4(value);
+            } else {
+                const int4 ix = min(begin + i, (int4)(planeWidth - 1)) * channels + channel - tileOrigin;
+                pixels = (Type4)(vertical[ly][ix.s0], vertical[ly][ix.s1], vertical[ly][ix.s2], vertical[ly][ix.s3]);
+            }
+            const float4 coeff = channels == 1 ? vload4(0, coeffH + i * coeffPitch + x)
+                : vload2(0, coeffH + i * coeffPitch + (x >> 1)).s0011;
+            result += convert_float4(pixels) * coeff;
+        }
     }
     const int4 noise = convert_int4(clamp(result, (float4)0.0f, (float4)maxValue) + 0.5f);
     const __global Type *original = (const __global Type *)(src + (y * srcYStep + srcYOffset) * srcPitch) + srcXOffset;
@@ -640,6 +681,23 @@ __kernel void kernel_kfm_ucf_preprocess_uv(
 #endif
 #endif
 
+#if bit_depth <= 8
+static inline uint kfm_ucf_hsum_us4(const ushort4 v) {
+    return (uint)((ushort)(v.x + v.y) + (ushort)(v.z + v.w));
+}
+
+static inline uint kfm_ucf_combe_u4_8bit(const uint a, const uint b, const uint c, const uint d, const uint e) {
+    const short4 sa = convert_short4(as_uchar4(a));
+    const short4 sb = convert_short4(as_uchar4(b));
+    const short4 sc = convert_short4(as_uchar4(c));
+    const short4 sd = convert_short4(as_uchar4(d));
+    const short4 se = convert_short4(as_uchar4(e));
+    // 最大絶対値 6*255 = 1530 のため short4 に収まる。
+    const ushort4 diff = abs(sa + sc * (short4)4 + se - (sb + sd) * (short4)3);
+    return kfm_ucf_hsum_us4(diff);
+}
+#endif
+
 __attribute__((reqd_work_group_size(32, 8, 1)))
 __kernel void kernel_kfm_ucf_analyze_partial(
     __global KFMUcfNoiseResult *dst, const int dstOffset,
@@ -654,6 +712,102 @@ __kernel void kernel_kfm_ucf_analyze_partial(
     // 横16画素を担当しても部分和は256 * 16 * 6 * 65535でuintに収まる。
     __local uint partial[6][256];
     uint sums[6] = { 0, 0, 0, 0, 0, 0 };
+#if bit_depth <= 8
+    // 8bitでは16byte整列uint4ロードとshort4演算で命令数・メモリアクセスを削減する。
+    if (y < noiseHeight) {
+        if (baseX + 3 < noiseWidth4 && ((noisePitch & 15) == 0)) {
+            const int byteOff = y * noisePitch + (baseX << 2);
+            const uint4 w0 = *(const __global uint4 *)(noise0 + byteOff);
+            const uint4 w1 = *(const __global uint4 *)(noise1 + byteOff);
+            const uint4 w2 = *(const __global uint4 *)(noise2 + byteOff);
+            const uint a0[4] = { w0.x, w0.y, w0.z, w0.w };
+            const uint a1[4] = { w1.x, w1.y, w1.z, w1.w };
+            const uint a2[4] = { w2.x, w2.y, w2.z, w2.w };
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const short4 s0 = convert_short4(as_uchar4(a0[j]));
+                const short4 s1 = convert_short4(as_uchar4(a1[j]));
+                const short4 s2 = convert_short4(as_uchar4(a2[j]));
+                sums[0] += kfm_ucf_hsum_us4(abs(s0 - (short4)128));
+                sums[1] += kfm_ucf_hsum_us4(abs(s1 - (short4)128));
+                sums[2] += kfm_ucf_hsum_us4(abs(s1 - s0));
+                sums[3] += kfm_ucf_hsum_us4(abs(s2 - s1));
+            }
+        } else {
+            const int pitch4 = noisePitch >> 2;
+            const int rowOff = y * pitch4;
+            for (int j = 0; j < 4; j++) {
+                const int x = baseX + j;
+                if (x < noiseWidth4) {
+                    const int off = x + rowOff;
+                    const short4 s0 = convert_short4(((const __global uchar4 *)noise0)[off]);
+                    const short4 s1 = convert_short4(((const __global uchar4 *)noise1)[off]);
+                    const short4 s2 = convert_short4(((const __global uchar4 *)noise2)[off]);
+                    sums[0] += kfm_ucf_hsum_us4(abs(s0 - (short4)128));
+                    sums[1] += kfm_ucf_hsum_us4(abs(s1 - (short4)128));
+                    sums[2] += kfm_ucf_hsum_us4(abs(s1 - s0));
+                    sums[3] += kfm_ucf_hsum_us4(abs(s2 - s1));
+                }
+            }
+        }
+    }
+    if (y < diffHeight) {
+        const int yy = y + srcYOffset;
+        if (baseX + 3 < diffWidth4 && ((diffPitch & 15) == 0)) {
+            const int bx = baseX << 2;
+            const uint4 va0 = *(const __global uint4 *)(src0 + (yy - 2) * diffPitch + bx);
+            const uint4 vb0 = *(const __global uint4 *)(src0 + (yy - 1) * diffPitch + bx);
+            const uint4 vc0 = *(const __global uint4 *)(src0 + (yy + 0) * diffPitch + bx);
+            const uint4 vd0 = *(const __global uint4 *)(src0 + (yy + 1) * diffPitch + bx);
+            const uint4 ve0 = *(const __global uint4 *)(src0 + (yy + 2) * diffPitch + bx);
+            sums[4] += kfm_ucf_combe_u4_8bit(va0.x, vb0.x, vc0.x, vd0.x, ve0.x)
+                     + kfm_ucf_combe_u4_8bit(va0.y, vb0.y, vc0.y, vd0.y, ve0.y)
+                     + kfm_ucf_combe_u4_8bit(va0.z, vb0.z, vc0.z, vd0.z, ve0.z)
+                     + kfm_ucf_combe_u4_8bit(va0.w, vb0.w, vc0.w, vd0.w, ve0.w);
+            if (y & 1) {
+                const uint4 vb1 = *(const __global uint4 *)(src1 + (yy - 1) * diffPitch + bx);
+                const uint4 vd1 = *(const __global uint4 *)(src1 + (yy + 1) * diffPitch + bx);
+                sums[5] += kfm_ucf_combe_u4_8bit(va0.x, vb1.x, vc0.x, vd1.x, ve0.x)
+                         + kfm_ucf_combe_u4_8bit(va0.y, vb1.y, vc0.y, vd1.y, ve0.y)
+                         + kfm_ucf_combe_u4_8bit(va0.z, vb1.z, vc0.z, vd1.z, ve0.z)
+                         + kfm_ucf_combe_u4_8bit(va0.w, vb1.w, vc0.w, vd1.w, ve0.w);
+            } else {
+                const uint4 va1 = *(const __global uint4 *)(src1 + (yy - 2) * diffPitch + bx);
+                const uint4 vc1 = *(const __global uint4 *)(src1 + (yy + 0) * diffPitch + bx);
+                const uint4 ve1 = *(const __global uint4 *)(src1 + (yy + 2) * diffPitch + bx);
+                sums[5] += kfm_ucf_combe_u4_8bit(va1.x, vb0.x, vc1.x, vd0.x, ve1.x)
+                         + kfm_ucf_combe_u4_8bit(va1.y, vb0.y, vc1.y, vd0.y, ve1.y)
+                         + kfm_ucf_combe_u4_8bit(va1.z, vb0.z, vc1.z, vd0.z, ve1.z)
+                         + kfm_ucf_combe_u4_8bit(va1.w, vb0.w, vc1.w, vd0.w, ve1.w);
+            }
+        } else {
+            const int pitch4 = diffPitch >> 2;
+            const __global uint *f0 = (const __global uint *)src0;
+            const __global uint *f1 = (const __global uint *)src1;
+            for (int j = 0; j < 4; j++) {
+                const int x = baseX + j;
+                if (x < diffWidth4) {
+                    const uint a0 = f0[x + (yy - 2) * pitch4];
+                    const uint b0 = f0[x + (yy - 1) * pitch4];
+                    const uint c0 = f0[x + yy * pitch4];
+                    const uint d0 = f0[x + (yy + 1) * pitch4];
+                    const uint e0 = f0[x + (yy + 2) * pitch4];
+                    sums[4] += kfm_ucf_combe_u4_8bit(a0, b0, c0, d0, e0);
+                    if (y & 1) {
+                        const uint b = f1[x + (yy - 1) * pitch4];
+                        const uint d = f1[x + (yy + 1) * pitch4];
+                        sums[5] += kfm_ucf_combe_u4_8bit(a0, b, c0, d, e0);
+                    } else {
+                        const uint a = f1[x + (yy - 2) * pitch4];
+                        const uint c = f1[x + yy * pitch4];
+                        const uint e = f1[x + (yy + 2) * pitch4];
+                        sums[5] += kfm_ucf_combe_u4_8bit(a, b0, c, d0, e);
+                    }
+                }
+            }
+        }
+    }
+#else
     #pragma unroll
     for (int j = 0; j < 4; j++) {
         const int x = baseX + j;
@@ -683,23 +837,18 @@ __kernel void kernel_kfm_ucf_analyze_partial(
             sums[4] += kfm_ucf_hsum4(kfm_ucf_calc_combe4(a0, b0, c0, d0, e0));
 
             if (y & 1) {
-                const Type4 a = f0[x + (yy - 2) * pitch4];
                 const Type4 b = f1[x + (yy - 1) * pitch4];
-                const Type4 c = f0[x + yy * pitch4];
                 const Type4 d = f1[x + (yy + 1) * pitch4];
-                const Type4 e = f0[x + (yy + 2) * pitch4];
-                sums[5] += kfm_ucf_hsum4(kfm_ucf_calc_combe4(a, b, c, d, e));
+                sums[5] += kfm_ucf_hsum4(kfm_ucf_calc_combe4(a0, b, c0, d, e0));
             } else {
                 const Type4 a = f1[x + (yy - 2) * pitch4];
-                const Type4 b = f0[x + (yy - 1) * pitch4];
                 const Type4 c = f1[x + yy * pitch4];
-                const Type4 d = f0[x + (yy + 1) * pitch4];
                 const Type4 e = f1[x + (yy + 2) * pitch4];
-                sums[5] += kfm_ucf_hsum4(kfm_ucf_calc_combe4(a, b, c, d, e));
+                sums[5] += kfm_ucf_hsum4(kfm_ucf_calc_combe4(a, b0, c, d0, e));
             }
         }
-
     }
+#endif
 
 #if KFM_UCF_SUBGROUP && !defined(KFM_UCF_DISABLE_SUBGROUPS)
     const int subgroup = get_sub_group_id();

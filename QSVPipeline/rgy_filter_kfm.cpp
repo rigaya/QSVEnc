@@ -3184,7 +3184,7 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
         return RGY_ERR_INVALID_PARAM;
     }
     pending.partialBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * partialCount, CL_MEM_READ_WRITE);
-    pending.resultBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * 2);
+    pending.resultBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * 2, CL_MEM_READ_WRITE);
     if (!pending.partialBuf || !pending.resultBuf) {
         return RGY_ERR_MEMORY_ALLOC;
     }
@@ -3236,7 +3236,8 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
         if (i == 0) lumaCount = count;
         events.push_back(event);
     }
-    // YとUVを別のwork groupで最終集計し、CPUへは96バイトだけ戻す。
+    // YとUVを別のwork groupで最終集計し、CPUへは96バイトだけ非同期readで戻す。
+    // map/unmapと毎フレームのqueue.flush()によるGPU隙間を避ける。
     RGYOpenCLEvent reduced;
     auto sts = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_analyze_reduce")
         .config(queue, RGYWorkSize(256), RGYWorkSize(512), events, &reduced)
@@ -3244,14 +3245,28 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    pending.segments.push_back({ 0, 1, 0 });
-    pending.segments.push_back({ 1, 1, 1 });
-    sts = pending.resultBuf->queueMapBuffer(queue, CL_MAP_READ, { reduced }, RGY_CL_MAP_BLOCK_NONE, "kfm.ucf.noise.result");
+    pending.asyncRead = true;
+    m_pendingUcfNoiseResults.push_back(std::move(pending));
+    auto &submitted = m_pendingUcfNoiseResults.back();
+    const cl_event waitReduced = reduced();
+    const size_t readBytes = sizeof(RGYKFM::NoiseResult) * 2;
+    auto &perf = RGYOpenCLPerfCollector::instance();
+    const bool perfEnabled = perf.isEnabled();
+    const auto hostStart = perfEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    sts = err_cl_to_rgy(clEnqueueReadBuffer(queue.get(), submitted.resultBuf->mem(), CL_FALSE, 0, readBytes,
+        submitted.hostResults.data(), waitReduced ? 1u : 0u, waitReduced ? &waitReduced : nullptr,
+        submitted.readEvent.reset_ptr()));
+    if (perfEnabled && sts == RGY_ERR_NONE) {
+        const auto hostEnd = std::chrono::steady_clock::now();
+        const auto startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(hostStart.time_since_epoch()).count();
+        const auto endNs = std::chrono::duration_cast<std::chrono::nanoseconds>(hostEnd.time_since_epoch()).count();
+        perf.recordCommand("clEnqueueReadBuffer:kfm.ucf.noise.result", readBytes, endNs - startNs, submitted.readEvent,
+            startNs, endNs, (uint64_t)(uintptr_t)queue.get());
+    }
     if (sts != RGY_ERR_NONE) {
+        m_pendingUcfNoiseResults.pop_back();
         return sts;
     }
-    queue.flush();
-    m_pendingUcfNoiseResults.push_back(std::move(pending));
     return RGY_ERR_NONE;
 }
 
@@ -3259,35 +3274,45 @@ RGY_ERR RGYFilterKfm::resolveUcfNoiseResult(KfmPendingUcfNoiseResult& pending, R
     if (!pending.resultBuf) {
         return RGY_ERR_NULL_PTR;
     }
-    auto sts = pending.resultBuf->mapEvent().wait();
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM UCF noise result map event: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    const auto *partials = reinterpret_cast<const RGYKFM::NoiseResult *>(pending.resultBuf->mappedPtr());
-    if (!partials) {
-        pending.resultBuf->unmapBuffer(queue);
-        return RGY_ERR_NULL_PTR;
-    }
     RGYKFM::NoiseResult results[2] = {};
-    results[0] = {};
-    results[1] = {};
-    for (const auto& segment : pending.segments) {
-        auto& result = results[segment.plane];
-        for (int i = 0; i < segment.count; i++) {
-            const auto& partial = partials[segment.offset + i];
-            result.noise0 += partial.noise0;
-            result.noise1 += partial.noise1;
-            result.noiseR0 += partial.noiseR0;
-            result.noiseR1 += partial.noiseR1;
-            result.diff0 += partial.diff0;
-            result.diff1 += partial.diff1;
+    if (pending.asyncRead) {
+        auto sts = pending.readEvent.wait();
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM UCF noise result read event: %s.\n"), get_err_mes(sts));
+            return sts;
         }
-    }
-    sts = pending.resultBuf->unmapBuffer(queue);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to unmap KFM UCF noise result buffer: %s.\n"), get_err_mes(sts));
-        return sts;
+        results[0] = pending.hostResults[0];
+        results[1] = pending.hostResults[1];
+    } else {
+        auto sts = pending.resultBuf->mapEvent().wait();
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM UCF noise result map event: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+        const auto *partials = reinterpret_cast<const RGYKFM::NoiseResult *>(pending.resultBuf->mappedPtr());
+        if (!partials) {
+            pending.resultBuf->unmapBuffer(queue);
+            return RGY_ERR_NULL_PTR;
+        }
+        results[0] = {};
+        results[1] = {};
+        for (const auto& segment : pending.segments) {
+            auto& result = results[segment.plane];
+            for (int i = 0; i < segment.count; i++) {
+                const auto& partial = partials[segment.offset + i];
+                result.noise0 += partial.noise0;
+                result.noise1 += partial.noise1;
+                result.noiseR0 += partial.noiseR0;
+                result.noiseR1 += partial.noiseR1;
+                result.diff0 += partial.diff0;
+                result.diff1 += partial.diff1;
+            }
+        }
+        sts = pending.resultBuf->unmapBuffer(queue);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to unmap KFM UCF noise result buffer: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
     }
     pushUcfNoiseResultDump(pending.sourceIndex, results, pending.meta);
     releaseUcfNoiseResultBuf(std::move(pending.partialBuf));

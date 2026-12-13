@@ -459,8 +459,11 @@ protected:
         std::unique_ptr<RGYCLBuf> partialBuf;
         std::vector<Segment> segments;
         RGYKFM::UCFNoiseMeta meta;
+        bool asyncRead;
+        std::array<RGYKFM::NoiseResult, 2> hostResults;
+        RGYOpenCLEvent readEvent;
 
-        KfmPendingUcfNoiseResult() : sourceIndex(-1), resultBuf(), partialBuf(), segments(), meta() {};
+        KfmPendingUcfNoiseResult() : sourceIndex(-1), resultBuf(), partialBuf(), segments(), meta(), asyncRead(false), hostResults(), readEvent() {};
     };
 
     struct KfmUcfGaussProgram {
