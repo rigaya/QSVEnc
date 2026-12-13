@@ -735,24 +735,50 @@ RGY_ERR RGYFilterDegrain::generateAnalysisLumaFrame(const int centerFrame, RGYOp
 
     const int slot = analysisCacheIndex(centerFrame);
     RGYOpenCLEvent lumaEvent;
-    auto err = m_degrain.get()->kernel("kernel_degrain_temporal_smooth_luma").config(
-        queue,
-        RGYWorkSize(DEGRAIN_DEBUG_BLOCK_X, DEGRAIN_DEBUG_BLOCK_Y),
-        RGYWorkSize(m_analysis.analysisLumaWidth, m_analysis.analysisLumaHeight),
-        wait_events,
-        &lumaEvent).launch(
-            (cl_mem)planePrev2.ptr[0],
-            (cl_mem)planePrev.ptr[0],
-            (cl_mem)planeCur.ptr[0],
-            (cl_mem)planeNext.ptr[0],
-            (cl_mem)planeNext2.ptr[0],
-            srcPitch,
-            m_analysis.analysisLuma[slot]->mem(),
-            m_analysis.analysisLumaPitch,
-            planeCur.width, planeCur.height,
-            prm->degrain.tr0,
-            prm->degrain.searchRefine,
-            prm->degrain.rep0);
+    const bool useFastU4 = (RGY_CSP_BIT_DEPTH[planeCur.csp] <= 8)
+        && prm->degrain.tr0 == 1
+        && prm->degrain.searchRefine >= 1
+        && prm->degrain.rep0 == 0
+        && planeCur.width == m_analysis.analysisLumaWidth
+        && planeCur.height == m_analysis.analysisLumaHeight
+        && (planeCur.width & 3) == 0
+        && (srcPitch & 3) == 0
+        && (m_analysis.analysisLumaPitch & 3) == 0;
+    RGY_ERR err = RGY_ERR_NONE;
+    if (useFastU4) {
+        err = m_degrain.get()->kernel("kernel_degrain_temporal_smooth_luma_u4").config(
+            queue,
+            RGYWorkSize(16, 8),
+            RGYWorkSize(planeCur.width / 4, divCeil(planeCur.height, 4)),
+            wait_events,
+            &lumaEvent).launch(
+                (cl_mem)planePrev.ptr[0],
+                (cl_mem)planeCur.ptr[0],
+                (cl_mem)planeNext.ptr[0],
+                srcPitch,
+                m_analysis.analysisLuma[slot]->mem(),
+                m_analysis.analysisLumaPitch,
+                planeCur.width, planeCur.height);
+    } else {
+        err = m_degrain.get()->kernel("kernel_degrain_temporal_smooth_luma").config(
+            queue,
+            RGYWorkSize(DEGRAIN_DEBUG_BLOCK_X, DEGRAIN_DEBUG_BLOCK_Y),
+            RGYWorkSize(m_analysis.analysisLumaWidth, m_analysis.analysisLumaHeight),
+            wait_events,
+            &lumaEvent).launch(
+                (cl_mem)planePrev2.ptr[0],
+                (cl_mem)planePrev.ptr[0],
+                (cl_mem)planeCur.ptr[0],
+                (cl_mem)planeNext.ptr[0],
+                (cl_mem)planeNext2.ptr[0],
+                srcPitch,
+                m_analysis.analysisLuma[slot]->mem(),
+                m_analysis.analysisLumaPitch,
+                planeCur.width, planeCur.height,
+                prm->degrain.tr0,
+                prm->degrain.searchRefine,
+                prm->degrain.rep0);
+    }
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to generate degrain analysis luma: %s.\n"), get_err_mes(err));
         return err;
@@ -1387,7 +1413,7 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo &p
         auto err = m_degrain.get()->kernel("kernel_degrain_downsample_luma2x").config(
             queue,
             RGYWorkSize(DEGRAIN_DEBUG_BLOCK_X, DEGRAIN_DEBUG_BLOCK_Y),
-            RGYWorkSize(m_analysis.lumaLevel1Width, m_analysis.lumaLevel1Height),
+            RGYWorkSize((m_analysis.lumaLevel1Width + 3) >> 2, m_analysis.lumaLevel1Height),
             wait_events,
             &downsampleEvents[i]).launch(
                 (cl_mem)level0Planes[i].ptr[0], level0Planes[i].pitch[0],

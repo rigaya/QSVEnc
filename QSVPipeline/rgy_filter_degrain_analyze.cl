@@ -56,30 +56,58 @@ __kernel void kernel_degrain_downsample_luma2x(
     const int src_height,
     const int dst_width,
     const int dst_height) {
-    const int x = (int)get_global_id(0);
+    // 4-tap 対称フィルタによる 2x ダウンサンプル。重み (1,3,3,1) を縦横独立に適用し、
+    // 合計 (1+3+3+1)^2 = 64 で正規化する。SLM・barrierを使わず1スレッドで横4出力画素を
+    // 4-byte整列ロード(行あたり4 uint)で処理し、L1キャッシュ効率を最大化する。
+    const int x = (int)get_global_id(0) * 4;
     const int y = (int)get_global_id(1);
     if (x >= dst_width || y >= dst_height) {
         return;
     }
 
-    // 4-tap 対称フィルタによる 2x ダウンサンプル。重み (1,3,3,1) を縦横独立に適用し、
-    // 合計 (1+3+3+1)^2 = 64 で正規化する。境界外ピクセルは degrain_pixel_load 側で
-    // 端値 clamp されるため、係数は端でも固定のまま。
     const int sx = x * 2;
     const int sy = y * 2;
+#if DEGRAIN_PIXEL_MAX <= 255
+    if (x + 3 < dst_width && sx >= 4 && sx + 11 < src_width && sy >= 1 && sy + 2 < src_height
+        && ((src_pitch | dst_pitch) & 3) == 0) {
+        const int wBase = sx >> 2;
+        const int wy[4] = { 1, 3, 3, 1 };
+        int4 sum4 = (int4)0;
+        #pragma unroll
+        for (int ky = 0; ky < 4; ++ky) {
+            const __global uint *row4 = (const __global uint *)(src + (sy + ky - 1) * src_pitch);
+            const uchar4 u0 = as_uchar4(row4[wBase - 1]);
+            const uchar4 u1 = as_uchar4(row4[wBase + 0]);
+            const uchar4 u2 = as_uchar4(row4[wBase + 1]);
+            const uchar4 u3 = as_uchar4(row4[wBase + 2]);
+            const int4 h = (int4)(
+                (int)u0.w + 3 * ((int)u1.x + (int)u1.y) + (int)u1.z,
+                (int)u1.y + 3 * ((int)u1.z + (int)u1.w) + (int)u2.x,
+                (int)u1.w + 3 * ((int)u2.x + (int)u2.y) + (int)u2.z,
+                (int)u2.y + 3 * ((int)u2.z + (int)u2.w) + (int)u3.x);
+            sum4 += h * wy[ky];
+        }
+        const uchar4 out4 = convert_uchar4(clamp((sum4 + 32) >> 6, (int4)0, (int4)DEGRAIN_PIXEL_MAX));
+        ((__global uint *)(dst + y * dst_pitch))[x >> 2] = as_uint(out4);
+        return;
+    }
+#endif
+
     const int wx[4] = { 1, 3, 3, 1 };
     const int wy[4] = { 1, 3, 3, 1 };
-
-    int sum = 0;
-    for (int ky = 0; ky < 4; ++ky) {
-        const int py = sy + ky - 1;
-        for (int kx = 0; kx < 4; ++kx) {
-            const int px = sx + kx - 1;
-            const int pix = degrain_pixel_load(src, src_pitch, src_width, src_height, px, py);
-            sum += pix * wy[ky] * wx[kx];
+    for (int i = 0; i < 4 && x + i < dst_width; ++i) {
+        const int sx_i = (x + i) * 2;
+        int sum = 0;
+        for (int ky = 0; ky < 4; ++ky) {
+            const int py = sy + ky - 1;
+            for (int kx = 0; kx < 4; ++kx) {
+                const int px = sx_i + kx - 1;
+                const int pix = degrain_pixel_load(src, src_pitch, src_width, src_height, px, py);
+                sum += pix * wy[ky] * wx[kx];
+            }
         }
+        *(__global TypePixel *)(dst + y * dst_pitch + (x + i) * (int)sizeof(TypePixel)) = degrain_clamp_pixel((sum + 32) >> 6);
     }
-    *(__global TypePixel *)(dst + y * dst_pitch + x * (int)sizeof(TypePixel)) = degrain_clamp_pixel((sum + 32) >> 6);
 }
 
 #ifndef DEGRAIN_TR0
@@ -439,6 +467,109 @@ __kernel void kernel_degrain_temporal_smooth_luma(
     *(__global TypePixel *)(dst + y * dst_pitch + x * (int)sizeof(TypePixel)) =
         degrain_clamp_pixel(degrain_analysis_luma_to_full_range(analysisValue));
 }
+
+#if DEGRAIN_PIXEL_MAX <= 255
+#ifdef cl_intel_subgroups
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#endif
+
+static inline void degrain_temporal_smooth_luma_u4_load_row(
+    __global const uchar *prev,
+    __global const uchar *cur,
+    __global const uchar *next,
+    const int src_pitch,
+    const int width,
+    const int height,
+    const int safeX,
+    const int lx,
+    const int ry,
+    __private int outRow[6]) {
+    const int cy = clamp(ry, 0, height - 1);
+    const int rowOff = cy * src_pitch;
+    const uchar4 p = as_uchar4(*(const __global uint *)(prev + rowOff + safeX));
+    const uchar4 c = as_uchar4(*(const __global uint *)(cur  + rowOff + safeX));
+    const uchar4 n = as_uchar4(*(const __global uint *)(next + rowOff + safeX));
+    const short4 t = (convert_short4(p) + (short4)2 * convert_short4(c) + convert_short4(n) + (short4)2) >> (short4)2;
+#ifdef cl_intel_subgroups
+    int tL = intel_sub_group_shuffle_up((int)t.w, (int)t.w, 1);
+    if (lx == 0) {
+        const int xL = max(safeX - 1, 0);
+        tL = ((int)prev[rowOff + xL] + 2 * (int)cur[rowOff + xL] + (int)next[rowOff + xL] + 2) >> 2;
+    }
+    int tR = intel_sub_group_shuffle_down((int)t.x, (int)t.x, 1);
+    if (lx == 15 || safeX + 4 >= width) {
+        const int xR = min(safeX + 4, width - 1);
+        tR = ((int)prev[rowOff + xR] + 2 * (int)cur[rowOff + xR] + (int)next[rowOff + xR] + 2) >> 2;
+    }
+#else
+    const int xL = max(safeX - 1, 0);
+    const int xR = min(safeX + 4, width - 1);
+    const int tL = ((int)prev[rowOff + xL] + 2 * (int)cur[rowOff + xL] + (int)next[rowOff + xL] + 2) >> 2;
+    const int tR = ((int)prev[rowOff + xR] + 2 * (int)cur[rowOff + xR] + (int)next[rowOff + xR] + 2) >> 2;
+#endif
+    outRow[0] = tL;
+    outRow[1] = (int)t.x;
+    outRow[2] = (int)t.y;
+    outRow[3] = (int)t.z;
+    outRow[4] = (int)t.w;
+    outRow[5] = tR;
+}
+
+// 8bit / tr0=1 / search_refine>=1 / rep0=0 専用高速経路。
+// 1スレッドが横4画素×縦4行(計16出力画素)を3行レジスタスライディングウィンドウで処理し、
+// 横境界1画素はsubgroup shuffleで隣接レーンから受け渡すことでSLM・barrierを完全に撤去する。
+__attribute__((reqd_work_group_size(16, 8, 1)))
+#ifdef cl_intel_subgroups
+__attribute__((intel_reqd_sub_group_size(16)))
+#endif
+__kernel void kernel_degrain_temporal_smooth_luma_u4(
+    __global const uchar *prev,
+    __global const uchar *cur,
+    __global const uchar *next,
+    const int src_pitch,
+    __global uchar *dst,
+    const int dst_pitch,
+    const int width,
+    const int height) {
+    const int gx = (int)get_global_id(0);
+    const int gy = (int)get_global_id(1);
+    const int lx = (int)get_local_id(0);
+    const int x = gx * 4;
+    const int y0 = gy * 4;
+    const int validX = (x < width);
+    const int safeX = min(x, width - 4);
+
+    int r0[6], r1[6], r2[6];
+    degrain_temporal_smooth_luma_u4_load_row(prev, cur, next, src_pitch, width, height, safeX, lx, y0 - 1, r0);
+    degrain_temporal_smooth_luma_u4_load_row(prev, cur, next, src_pitch, width, height, safeX, lx, y0 + 0, r1);
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        degrain_temporal_smooth_luma_u4_load_row(prev, cur, next, src_pitch, width, height, safeX, lx, y0 + r + 1, r2);
+        if (validX && (y0 + r) < height) {
+            uchar outPix[4];
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int blur = degrain_blur3x3_weighted(
+                    r0[k], r0[k + 1], r0[k + 2],
+                    r1[k], r1[k + 1], r1[k + 2],
+                    r2[k], r2[k + 1], r2[k + 2]);
+                const int edgeSoft = degrain_edge_soften_cross(
+                    r1[k], r0[k + 1], r1[k + 1], r2[k + 1], r1[k + 2]);
+                const int val = degrain_search_refine1_blend(
+                    r1[k + 1], blur, edgeSoft, r1[k], r0[k + 1], r1[k + 2], r2[k + 1]);
+                outPix[k] = degrain_clamp_pixel(degrain_analysis_luma_to_full_range(val));
+            }
+            *( __global uint *)(dst + (y0 + r) * dst_pitch + x) =
+                as_uint((uchar4)(outPix[0], outPix[1], outPix[2], outPix[3]));
+        }
+        #pragma unroll
+        for (int k = 0; k < 6; k++) {
+            r0[k] = r1[k];
+            r1[k] = r2[k];
+        }
+    }
+}
+#endif
 
 __kernel void kernel_degrain_clear_analysis(
     __global degrain_mv_t *mv,
