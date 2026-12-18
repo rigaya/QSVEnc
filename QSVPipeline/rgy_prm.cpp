@@ -1275,6 +1275,7 @@ VppNnedi::VppNnedi() :
     nsize(VPP_NNEDI_NSIZE_32x4),
     nns(32),
     quality(VPP_NNEDI_QUALITY_FAST),
+    precision(VPP_FP_PRECISION_AUTO),
     prescreen(2),
     errortype(VPP_NNEDI_ETYPE_ABS),
     doubleHeight(false),
@@ -1289,6 +1290,7 @@ bool VppNnedi::operator==(const VppNnedi& x) const {
         && nsize == x.nsize
         && nns == x.nns
         && quality == x.quality
+        && precision == x.precision
         && prescreen == x.prescreen
         && errortype == x.errortype
         && clamp == x.clamp
@@ -1301,11 +1303,12 @@ bool VppNnedi::operator!=(const VppNnedi& x) const {
 
 tstring VppNnedi::print() const {
     return strsprintf(
-        _T("nnedi: field %s, nsize %s, nns %d, quality %s, prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
+        _T("nnedi: field %s, nsize %s, nns %d, quality %s, prec %s, prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
         get_cx_desc(list_vpp_nnedi_field, field),
         get_cx_desc(list_vpp_nnedi_nsize, nsize),
         nns,
         get_cx_desc(list_vpp_nnedi_quality, quality),
+        get_cx_desc(list_vpp_fp_prec, precision),
         prescreen,
         get_cx_desc(list_vpp_nnedi_error_type, errortype),
         clamp,

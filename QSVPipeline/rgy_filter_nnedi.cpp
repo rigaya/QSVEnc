@@ -58,6 +58,26 @@ struct RGYNnediWorkGroup {
 static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_DEFAULT = { 32, 16, 16, 32 };
 static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_256 = { 32, 8, 16, 16 };
 
+// XMXのB行列は各レーンにK方向16要素をまとめ、SoftmaxとElliottを交互に並べる。
+// 末尾にはFP32のバイアスと、入力の中心化を補正するための量子化前の重み和を置く。
+static std::vector<uint16_t> nnediPackXmxWeights(const std::vector<float>& src, int samples, int neurons) {
+    const int body = samples * neurons * 2;
+    std::vector<uint16_t> packed(body + 8 * neurons);
+    std::vector<float> sums(2 * neurons, 0.0f);
+    for (int n = 0; n < neurons; n++) {
+        for (int k = 0; k < samples; k++) {
+            for (int j = 0; j < 2; j++) {
+                const float w = src[((n / 16 * samples + k) * 16 + n % 16) * 2 + j];
+                sums[2 * n + j] += w;
+                packed[((k / 16 * neurons + n) * 2 + j) * 16 + k % 16] = float2half(w);
+            }
+        }
+    }
+    memcpy(packed.data() + body, src.data() + body, 2 * neurons * sizeof(float));
+    memcpy(packed.data() + body + 4 * neurons, sums.data(), 2 * neurons * sizeof(float));
+    return packed;
+}
+
 static RGYNnediWorkGroup nnediWorkGroupForDevice(cl_device_id devid) {
     const auto maxWorkGroupSize = RGYOpenCLDevice(devid).info().max_work_group_size;
     return (maxWorkGroupSize > 0 && maxWorkGroupSize < (size_t)(NNEDI_WORKGROUP_DEFAULT.tileGroupsX * NNEDI_WORKGROUP_DEFAULT.tileRows))
@@ -199,6 +219,7 @@ RGYNnediParam::RGYNnediParam() :
     nsize(VPP_NNEDI_NSIZE_16x6),
     nns(32),
     quality(VPP_NNEDI_QUALITY_FAST),
+    precision(VPP_FP_PRECISION_FP32),
     prescreen(2),
     errortype(VPP_NNEDI_ETYPE_ABS),
     doubleHeight(false),
@@ -213,6 +234,7 @@ bool RGYNnediParam::operator==(const RGYNnediParam& x) const {
         && nsize == x.nsize
         && nns == x.nns
         && quality == x.quality
+        && precision == x.precision
         && prescreen == x.prescreen
         && errortype == x.errortype
         && clamp == x.clamp
@@ -227,12 +249,13 @@ bool RGYNnediParam::operator!=(const RGYNnediParam& x) const {
 tstring RGYNnediParam::print() const {
     const auto nsizeIndex = (int)nsize;
     return strsprintf(
-        _T("nnedi: field %s, nsize %s, nns %d, quality %s\n")
+        _T("nnedi: field %s, nsize %s, nns %d, quality %s, prec %s\n")
         _T("                         prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
         get_cx_desc(list_vpp_nnedi_field, field),
         nnedi_nsize_name(nsizeIndex),
         nns,
         get_cx_desc(list_vpp_nnedi_quality, quality),
+        get_cx_desc(list_vpp_fp_prec, precision),
         prescreen,
         get_cx_desc(list_vpp_nnedi_error_type, errortype),
         clamp,
@@ -510,9 +533,7 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
         m_tileRows,
         m_predLocalX,
         m_predLocalY);
-    AddMessage(RGY_LOG_DEBUG, _T("Starting async build for RGY_FILTER_NNEDI_CL: %s\n"),
-        char_to_tstring(m_nnediBuildOptions).c_str());
-    m_nnedi.set(m_cl->threadPool()->enqueue([
+    const auto buildFp32 = [
         cl = m_cl, log = m_pLog, buildOptions = m_nnediBuildOptions,
         predLocalX = m_predLocalX, predLocalY = m_predLocalY]() {
         auto program = cl->buildResource(_T("RGY_FILTER_NNEDI_CL"), _T("EXE_DATA"), buildOptions.c_str());
@@ -522,37 +543,24 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
         const auto kernelName = "kernel_nnedi_predictor_network";
         const RGYWorkSize local(predLocalX, predLocalY);
         const auto subgroupSize = (int)program->kernel(kernelName).config(cl->queue(), local, local).subGroupSize();
-        if (subgroupSize != 16 && subgroupSize != 32) {
-            if (RGYOpenCLDevice(cl->queue().devid()).checkExtension("cl_intel_required_subgroup_size")) {
-                // 自動選択の幅が16/32でない場合 (Arc A310ではSIMD8) でも、幅を指定できるデバイスでは16を要求してサブグループ版を使う
-                const int requiredSubgroupSize = 16;
-                const auto requiredBuildOptions = buildOptions + strsprintf(
-                    " -cl-std=CL2.0 -D NNEDI_PRED_SUBGROUP_OPT=1 -D NNEDI_PRED_SUBGROUP_SIZE=%d -D NNEDI_PRED_REQD_SUBGROUP_SIZE=%d",
-                    requiredSubgroupSize, requiredSubgroupSize);
-                auto requiredProgram = cl->buildResource(_T("RGY_FILTER_NNEDI_CL"), _T("EXE_DATA"), requiredBuildOptions.c_str());
-                const auto builtSubgroupSize = requiredProgram ? (int)requiredProgram->kernel(kernelName).config(cl->queue(), local, local).subGroupSize() : 0;
-                if (builtSubgroupSize == requiredSubgroupSize) {
-                    if (log) {
-                        log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP,
-                            _T("Built RGY_FILTER_NNEDI_CL with required predictor subgroup size %d (auto size %d).\n"), requiredSubgroupSize, subgroupSize);
-                    }
-                    return requiredProgram;
-                }
-            }
-            if (log) {
-                log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP,
-                    _T("NNEDI predictor subgroup optimization skipped: subgroup size %d.\n"), subgroupSize);
-            }
+        const bool canRequire = RGYOpenCLDevice(cl->queue().devid()).checkExtension("cl_intel_required_subgroup_size");
+        if (subgroupSize != 16 && subgroupSize != 32 && !canRequire) {
             return program;
         }
-        const auto subgroupBuildOptions = buildOptions + strsprintf(
-            " -cl-std=CL2.0 -D NNEDI_PRED_SUBGROUP_OPT=1 -D NNEDI_PRED_SUBGROUP_SIZE=%d", subgroupSize);
+        // 最適化を有効にするとIGCがSIMD幅を再選択することがある。
+        // 候補リストの走査とリダクションの幅が実際の幅と一致するように固定し、ビルド後にも確認する。
+        const int width = subgroupSize == 32 ? 32 : 16;
+        auto subgroupBuildOptions = buildOptions + strsprintf(
+            " -cl-std=CL2.0 -D NNEDI_PRED_SUBGROUP_OPT=1 -D NNEDI_PRED_SUBGROUP_SIZE=%d", width);
+        if (canRequire) {
+            subgroupBuildOptions += strsprintf(" -D NNEDI_PRED_REQD_SUBGROUP_SIZE=%d", width);
+        }
         if (log) {
             log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP,
-                _T("Building RGY_FILTER_NNEDI_CL with predictor subgroup size %d.\n"), subgroupSize);
+                _T("Building RGY_FILTER_NNEDI_CL with predictor subgroup size %d.\n"), width);
         }
         auto subgroupProgram = cl->buildResource(_T("RGY_FILTER_NNEDI_CL"), _T("EXE_DATA"), subgroupBuildOptions.c_str());
-        if (!subgroupProgram) {
+        if (!subgroupProgram || (int)subgroupProgram->kernel(kernelName).config(cl->queue(), local, local).subGroupSize() != width) {
             if (log) {
                 log->write(RGY_LOG_WARN, RGY_LOGT_VPP,
                     _T("failed to build subgroup RGY_FILTER_NNEDI_CL; using generic program.\n"));
@@ -560,8 +568,34 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
             return program;
         }
         return subgroupProgram;
-    }));
-    setFilterInfo(prm->nnedi.print());
+    };
+    bool useXmx = false;
+    if (prm->nnedi.precision != VPP_FP_PRECISION_FP32 && bitDepth == 8
+        && layout.xdia == 32 && layout.ydia == 4 && layout.neurons == 32 && prm->nnedi.quality == VPP_NNEDI_QUALITY_FAST) {
+        const auto device = RGYOpenCLDevice(m_cl->queue().devid()).info();
+        // Xe2以降のSIMD16版を対象とする。Xe-HPGのSIMD8版は行列の配置が異なる。
+        if ((device.ip_version_intel >> 22) >= 20 && device.checkExtension("cl_intel_subgroup_matrix_multiply_accumulate")
+            && device.checkExtension("cl_khr_fp16") && device.checkExtension("cl_intel_required_subgroup_size")) {
+            const auto options = m_nnediBuildOptions + " -cl-std=CL2.0 -D NNEDI_XMX=1 -D NNEDI_PRED_SUBGROUP_OPT=1"
+                " -D NNEDI_PRED_SUBGROUP_SIZE=16 -D NNEDI_PRED_REQD_SUBGROUP_SIZE=16";
+            // 重みの配置を決める前にビルド結果を確認し、autoなら失敗時に従来版へ戻す。
+            m_nnedi.set(m_cl->threadPool()->enqueue([cl = m_cl, options]() {
+                return cl->buildResource(_T("RGY_FILTER_NNEDI_CL"), _T("EXE_DATA"), options);
+            }));
+            const RGYWorkSize local(m_predLocalX, m_predLocalY);
+            auto program = m_nnedi.get();
+            useXmx = program && program->kernel("kernel_nnedi_predictor_network").config(m_cl->queue(), local, local).subGroupSize() == 16;
+            if (useXmx) m_nnediBuildOptions = options;
+        }
+    }
+    if (!useXmx) {
+        if (prm->nnedi.precision == VPP_FP_PRECISION_FP16) {
+            AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires Intel Xe2+ XMX, 8-bit input, nsize=32x4, nns=32 and quality=fast.\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        m_nnedi.set(m_cl->threadPool()->enqueue(buildFp32));
+    }
+    setFilterInfo(prm->nnedi.print() + (useXmx ? _T(" [XMX]") : _T(" [FP32]")));
 
     const int outputSlots = topology.frameMultiplier;
     err = AllocFrameBuf(prm->frameOut, outputSlots);
@@ -590,8 +624,13 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate NNEDI prescreener weights buffer.\n"));
         return RGY_ERR_MEMORY_ALLOC;
     }
-    m_predictorWeightBuf = m_cl->copyDataToBuffer(m_transformedWeights.predictorFp32.data(),
-        m_transformedWeights.predictorFp32.size() * sizeof(m_transformedWeights.predictorFp32[0]), CL_MEM_READ_ONLY, m_cl->queue().get());
+    const auto& predictor = m_transformedWeights.predictorFp32;
+    if (useXmx) {
+        const auto packed = nnediPackXmxWeights(predictor, layout.asize, layout.neurons);
+        m_predictorWeightBuf = m_cl->copyDataToBuffer(packed.data(), packed.size() * sizeof(packed[0]), CL_MEM_READ_ONLY, m_cl->queue().get());
+    } else {
+        m_predictorWeightBuf = m_cl->copyDataToBuffer(predictor.data(), predictor.size() * sizeof(predictor[0]), CL_MEM_READ_ONLY, m_cl->queue().get());
+    }
     if (!m_predictorWeightBuf) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate NNEDI predictor weights buffer.\n"));
         return RGY_ERR_MEMORY_ALLOC;

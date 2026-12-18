@@ -3124,6 +3124,7 @@ RGY_ERR CQSVPipeline::AddFilterOpenCL(std::vector<std::unique_ptr<RGYFilter>>& c
         param->nnedi.nsize = params->vpp.nnedi.nsize;
         param->nnedi.nns = params->vpp.nnedi.nns;
         param->nnedi.quality = params->vpp.nnedi.quality;
+        param->nnedi.precision = params->vpp.nnedi.precision;
         param->nnedi.prescreen = params->vpp.nnedi.prescreen;
         param->nnedi.errortype = params->vpp.nnedi.errortype;
         param->nnedi.clamp = params->vpp.nnedi.clamp;

@@ -2453,6 +2453,11 @@ nnedi deinterlacer.
     Neuron count. `16`, `32` (default), `64`, `128`, `256`.
   - quality=&lt;string&gt;  
     Quality mode. `fast` (default) or `slow`.
+  - prec=&lt;string&gt;  
+    Select the precision of the prediction network.
+    - `auto` (default) uses `fp16` when XMX is available for the selected settings and falls back to `fp32` otherwise.
+    - `fp32` uses the original FP32 implementation.
+    - `fp16` uses Intel XMX with FP16 inputs and FP32 accumulation. It requires Xe2 or newer, a compatible OpenCL driver, 8-bit filter input and `nsize=32x4,nns=32,quality=fast`. Explicitly selecting `fp16` when unavailable results in an error. Output may differ from `fp32`.
   - prescreen=&lt;int&gt;  
     Supported values: `2/3/4`. `0/1` are not implemented. Default: `2`.
   - errortype=&lt;string&gt;  
