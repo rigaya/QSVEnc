@@ -606,7 +606,10 @@ static inline int nnedi_prescreen_lane_count(const int mask) {
     return popcount((uint)(mask & 15));
 }
 
-#if !NNEDI_PRED_SUBGROUP_OPT
+// Intel向けの候補数集計とサブグループ内同期は、他のGPUでは従来のワークグループ版を使う。
+// Radeonではサブグループ版で一部の候補画素が書き込まれないことがある。
+#define NNEDI_INTEL_SUBGROUP (NNEDI_INTEL && NNEDI_PRED_SUBGROUP_OPT)
+#if !NNEDI_INTEL_SUBGROUP
 static inline void nnedi_local_prefix512(__local int *restrict prefix, const int tid, const int count) {
     prefix[tid] = count;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -637,7 +640,7 @@ static inline void nnedi_predictor_expand_tile_masks(
 ) {
     const int mask = (int)(candidateMask[maskOffset + tid] & 15);
     const int count = nnedi_prescreen_lane_count(mask);
-#if NNEDI_PRED_SUBGROUP_OPT
+#if NNEDI_INTEL_SUBGROUP
     // subgroup scanによりHillis-Steeleの19回バリアを2回に削減する
     const uint sgSize = (uint)NNEDI_PRED_SUBGROUP_SIZE;
     const uint sgId = get_sub_group_id();
@@ -745,7 +748,7 @@ __kernel void kernel_nnedi_prescreen_cubic(
     const int ybase = ty + get_group_id(1) * NNEDI_TILE_ROWS;
 
     __local float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
-#if NNEDI_PRED_SUBGROUP_OPT
+#if NNEDI_INTEL_SUBGROUP
     __local int candidateCount[64];
 #else
     __local int candidateCount[NNEDI_TILE_MASK_COUNT];
@@ -769,7 +772,7 @@ __kernel void kernel_nnedi_prescreen_cubic(
     const int bid = get_group_id(0) + get_group_id(1) * get_num_groups(0);
     candidateMask[bid * NNEDI_TILE_MASK_COUNT + tid] = (uchar)mask;
 
-#if NNEDI_PRED_SUBGROUP_OPT
+#if NNEDI_INTEL_SUBGROUP
     const int sgSum = sub_group_reduce_add(num);
     if (get_sub_group_local_id() == 0u) {
         candidateCount[get_sub_group_id()] = sgSum;
@@ -838,7 +841,7 @@ __kernel void kernel_nnedi_predictor_network(
 
     __local Type patchPixels[NNEDI_PRED_LOCAL_Y * NNEDI_PRED_K];
     __local ushort candidateQueue[NNEDI_TILE_MAX_CANDIDATES];
-#if NNEDI_PRED_SUBGROUP_OPT
+#if NNEDI_INTEL_SUBGROUP
     __local int candidatePrefix[NNEDI_TILE_MASK_COUNT / NNEDI_PRED_SUBGROUP_SIZE];
 #else
     __local int candidatePrefix[NNEDI_TILE_MASK_COUNT];
@@ -959,7 +962,7 @@ __kernel void kernel_nnedi_predictor_network(
         }
     }
 #else
-#if NNEDI_PRED_SUBGROUP_OPT && NNEDI_PRED_SUBGROUP_SIZE == 16
+#if NNEDI_INTEL_SUBGROUP && NNEDI_PRED_SUBGROUP_SIZE == 16
     // 各subgroup(16 lane)は専有のpatch領域のみを扱うため、workgroup全体のbarrierは不要で、
     // 末尾バッチで候補がないsubgroupも即座にループを終了できる
     for (int b = 0; b + ty < nb; b += NNEDI_PRED_LOCAL_Y) {
@@ -986,7 +989,7 @@ __kernel void kernel_nnedi_predictor_network(
 
         __local Type *patch = &patchPixels[NNEDI_PRED_PATCH_AT(ty, 0)];
         nnedi_load_patch_distributed(patch, pRef, refPitch, refOffset, x, y, active, tx);
-#if NNEDI_PRED_SUBGROUP_OPT
+#if NNEDI_INTEL_SUBGROUP
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 #else
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1116,7 +1119,7 @@ __kernel void kernel_nnedi_predictor_network(
         if (tx == 0 && active) {
             nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x, y, result, valMin, valMax);
         }
-#if NNEDI_PRED_SUBGROUP_OPT
+#if NNEDI_INTEL_SUBGROUP
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 #else
         barrier(CLK_LOCAL_MEM_FENCE);

@@ -58,6 +58,7 @@ struct RGYNnediWorkGroup {
 static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_DEFAULT = { 32, 16, 16, 32 };
 static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_256 = { 32, 8, 16, 16 };
 
+#if ENCODER_QSV
 // XMXのB行列は各レーンにK方向16要素をまとめ、SoftmaxとElliottを交互に並べる。
 // 末尾にはFP32のバイアスと、入力の中心化を補正するための量子化前の重み和を置く。
 static std::vector<uint16_t> nnediPackXmxWeights(const std::vector<float>& src, int samples, int neurons) {
@@ -77,6 +78,7 @@ static std::vector<uint16_t> nnediPackXmxWeights(const std::vector<float>& src, 
     memcpy(packed.data() + body + 4 * neurons, sums.data(), 2 * neurons * sizeof(float));
     return packed;
 }
+#endif
 
 static RGYNnediWorkGroup nnediWorkGroupForDevice(cl_device_id devid) {
     const auto maxWorkGroupSize = RGYOpenCLDevice(devid).info().max_work_group_size;
@@ -234,7 +236,9 @@ bool RGYNnediParam::operator==(const RGYNnediParam& x) const {
         && nsize == x.nsize
         && nns == x.nns
         && quality == x.quality
+#if ENCODER_QSV
         && precision == x.precision
+#endif
         && prescreen == x.prescreen
         && errortype == x.errortype
         && clamp == x.clamp
@@ -249,13 +253,19 @@ bool RGYNnediParam::operator!=(const RGYNnediParam& x) const {
 tstring RGYNnediParam::print() const {
     const auto nsizeIndex = (int)nsize;
     return strsprintf(
+#if ENCODER_QSV
         _T("nnedi: field %s, nsize %s, nns %d, quality %s, prec %s\n")
+#else
+        _T("nnedi: field %s, nsize %s, nns %d, quality %s\n")
+#endif
         _T("                         prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
         get_cx_desc(list_vpp_nnedi_field, field),
         nnedi_nsize_name(nsizeIndex),
         nns,
         get_cx_desc(list_vpp_nnedi_quality, quality),
+#if ENCODER_QSV
         get_cx_desc(list_vpp_fp_prec, precision),
+#endif
         prescreen,
         get_cx_desc(list_vpp_nnedi_error_type, errortype),
         clamp,
@@ -533,6 +543,13 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
         m_tileRows,
         m_predLocalX,
         m_predLocalY);
+#if ENCODER_QSV
+    const auto device = RGYOpenCLDevice(m_cl->queue().devid()).info();
+    const bool isIntel = device.vendor_id == 0x8086;
+    if (isIntel) {
+        m_nnediBuildOptions += " -D NNEDI_INTEL=1";
+    }
+#endif
     const auto buildFp32 = [
         cl = m_cl, log = m_pLog, buildOptions = m_nnediBuildOptions,
         predLocalX = m_predLocalX, predLocalY = m_predLocalY]() {
@@ -570,10 +587,10 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
         return subgroupProgram;
     };
     bool useXmx = false;
+#if ENCODER_QSV
     if (prm->nnedi.precision != VPP_FP_PRECISION_FP32 && bitDepth == 8) {
-        const auto device = RGYOpenCLDevice(m_cl->queue().devid()).info();
         // Xe2以降のSIMD16版を対象とする。Xe-HPGのSIMD8版は行列の配置が異なる。
-        if ((device.ip_version_intel >> 22) >= 20 && device.checkExtension("cl_intel_subgroup_matrix_multiply_accumulate")
+        if (isIntel && (device.ip_version_intel >> 22) >= 20 && device.checkExtension("cl_intel_subgroup_matrix_multiply_accumulate")
             && device.checkExtension("cl_khr_fp16") && device.checkExtension("cl_intel_required_subgroup_size")) {
             const auto options = m_nnediBuildOptions + " -cl-std=CL2.0 -D NNEDI_XMX=1 -D NNEDI_PRED_SUBGROUP_OPT=1"
                 " -D NNEDI_PRED_SUBGROUP_SIZE=16 -D NNEDI_PRED_REQD_SUBGROUP_SIZE=16";
@@ -596,14 +613,17 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
             useXmx = (largeGrf && buildXmx(options + " -cl-intel-256-GRF-per-thread")) || buildXmx(options);
         }
     }
-    if (!useXmx) {
-        if (prm->nnedi.precision == VPP_FP_PRECISION_FP16) {
-            AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires Intel Xe2+ XMX and 8-bit input.\n"));
-            return RGY_ERR_UNSUPPORTED;
-        }
-        m_nnedi.set(m_cl->threadPool()->enqueue(buildFp32));
+    if (!useXmx && prm->nnedi.precision == VPP_FP_PRECISION_FP16) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires Intel Xe2+ XMX and 8-bit input.\n"));
+        return RGY_ERR_UNSUPPORTED;
     }
     setFilterInfo(prm->nnedi.print() + (useXmx ? _T(" [XMX]") : _T(" [FP32]")));
+#else
+    setFilterInfo(prm->nnedi.print());
+#endif
+    if (!useXmx) {
+        m_nnedi.set(m_cl->threadPool()->enqueue(buildFp32));
+    }
 
     const int outputSlots = topology.frameMultiplier;
     err = AllocFrameBuf(prm->frameOut, outputSlots);
@@ -633,13 +653,16 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
         return RGY_ERR_MEMORY_ALLOC;
     }
     const auto& predictor = m_transformedWeights.predictorFp32;
+#if ENCODER_QSV
     if (useXmx) {
         // FP32版は全ネットワークの本体の後に全バイアスを格納する。
         // 各組のニューロン数は16の倍数なので、slowの2組も連続した列として変換できる。
         const int columns = layout.neurons * (int)prm->nnedi.quality;
         const auto packed = nnediPackXmxWeights(predictor, layout.asize, columns);
         m_predictorWeightBuf = m_cl->copyDataToBuffer(packed.data(), packed.size() * sizeof(packed[0]), CL_MEM_READ_ONLY, m_cl->queue().get());
-    } else {
+    } else
+#endif
+    {
         m_predictorWeightBuf = m_cl->copyDataToBuffer(predictor.data(), predictor.size() * sizeof(predictor[0]), CL_MEM_READ_ONLY, m_cl->queue().get());
     }
     if (!m_predictorWeightBuf) {
