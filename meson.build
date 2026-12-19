@@ -811,6 +811,7 @@ qsvpipeline_sources = files(
   'QSVPipeline/rgy_filter_hqdering.cpp',
   'QSVPipeline/rgy_filter_guidedfilter.cpp',
   'QSVPipeline/rgy_filter_clahe.cpp',
+  'QSVPipeline/rgy_filter_mosquitonr.cpp',
   'QSVPipeline/rgy_filter_dehaze.cpp',
   'QSVPipeline/rgy_filter_deflicker.cpp',
   'QSVPipeline/rgy_filter_autolevels.cpp',
