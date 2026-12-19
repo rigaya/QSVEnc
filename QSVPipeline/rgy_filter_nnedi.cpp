@@ -577,14 +577,23 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
             && device.checkExtension("cl_khr_fp16") && device.checkExtension("cl_intel_required_subgroup_size")) {
             const auto options = m_nnediBuildOptions + " -cl-std=CL2.0 -D NNEDI_XMX=1 -D NNEDI_PRED_SUBGROUP_OPT=1"
                 " -D NNEDI_PRED_SUBGROUP_SIZE=16 -D NNEDI_PRED_REQD_SUBGROUP_SIZE=16";
-            // 重みの配置を決める前にビルド結果を確認し、autoなら失敗時に従来版へ戻す。
-            m_nnedi.set(m_cl->threadPool()->enqueue([cl = m_cl, options]() {
-                return cl->buildResource(_T("RGY_FILTER_NNEDI_CL"), _T("EXE_DATA"), options);
-            }));
-            const RGYWorkSize local(m_predLocalX, m_predLocalY);
-            auto program = m_nnedi.get();
-            useXmx = program && program->kernel("kernel_nnedi_predictor_network").config(m_cl->queue(), local, local).subGroupSize() == 16;
-            if (useXmx) m_nnediBuildOptions = options;
+            // 48x6では正規化した入力だけで18個のshort8を保持するため、レジスタを増やしてスピルを抑える。
+            // ドライバが拡張オプションを受け付けない場合は通常のXMX版を使用する。
+            const auto buildXmx = [&](const std::string& opts) {
+                m_nnedi.set(m_cl->threadPool()->enqueue([cl = m_cl, opts]() {
+                    return cl->buildResource(_T("RGY_FILTER_NNEDI_CL"), _T("EXE_DATA"), opts);
+                }));
+                const RGYWorkSize local(m_predLocalX, m_predLocalY);
+                auto program = m_nnedi.get();
+                if (!program || program->kernel("kernel_nnedi_predictor_network").config(m_cl->queue(), local, local).subGroupSize() != 16) {
+                    return false;
+                }
+                m_nnediBuildOptions = opts;
+                return true;
+            };
+            // fastの16ニューロンではレジスタ増加による並列度の低下を避ける。
+            const bool largeGrf = layout.xdia == 48 && !(layout.neurons == 16 && prm->nnedi.quality == VPP_NNEDI_QUALITY_FAST);
+            useXmx = (largeGrf && buildXmx(options + " -cl-intel-256-GRF-per-thread")) || buildXmx(options);
         }
     }
     if (!useXmx) {

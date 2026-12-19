@@ -881,7 +881,12 @@ __kernel void kernel_nnedi_predictor_network(
     for (int b = get_sub_group_id() * 8; b < nb; b += NNEDI_PRED_LOCAL_Y * 8) {
         short8 a[NNEDI_PRED_K / 16];
         float8 mean, sigma, corr;
+        // 小規模なネットワークでは後続の積和も全展開されるため、入力の展開を半分に制限する。
+#if NNEDI_PRED_XDIA == 48 && NNEDI_PRED_NNS <= 32 && NNEDI_PRED_QUAL == 1
+        #pragma unroll 4
+#else
         #pragma unroll
+#endif
         for (int r = 0; r < 8; r++) {
             int x, y;
             nnedi_unpack_tile_xy(candidateQueue[min(b + r, nb - 1)], &x, &y);
