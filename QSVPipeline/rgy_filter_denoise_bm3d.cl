@@ -247,8 +247,77 @@ static inline float read_pixel_f32(const __global float *src, int srcPitch, int 
     return row[x];
 }
 
-// 探索順を保って上位候補を更新する。同距離は先着優先。
-// 座標差は±32、履歴は最大4なのでchar4に収まる。
+// 右シフトで隣接候補の先頭バイトを取り出す内積経路はリトルエンディアン専用。
+#if bit_depth == 8 && defined(__ENDIAN_LITTLE__) && defined(__opencl_c_integer_dot_product_input_4x8bit_packed)
+#define BM3D_PACKED_DOT 1
+#else
+#define BM3D_PACKED_DOT 0
+#endif
+
+// 8bit原画の連続する4候補を、4バイト境界から3ワードで読む。
+#if bit_depth == 8
+static inline uint3 match_words(const __global uchar *row, int pitch, int x, int W) {
+    if ((pitch & 3) == 0 && x >= 0 && x + 11 < W) {
+        return vload3(0, (const __global uint *)(row + x));
+    }
+    uchar16 p = 0;
+    #pragma unroll
+    for (int i = 0; i < 11; i++) p[i] = row[clamp(x + i, 0, W - 1)];
+    return as_uint4(p).xyz;
+}
+#endif
+
+#if BM3D_PACKED_DOT
+// SSD = 参照の二乗和 + 候補の二乗和 - 2×内積。参照の二乗和は行ごとに使い回す。
+static inline uint4 match_ssd_row(uint2 ref, uint ref_sq, uint3 words) {
+    uint4 sum = ref_sq;
+    #pragma unroll
+    for (int k = 0; k < 2; k++) {
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            const uint pix = (c == 0) ? words[k] : (words[k] >> (8 * c)) | (words[k + 1] << (32 - 8 * c));
+            sum[c] += dot_4x8packed_uu_uint(pix, pix) - 2u * dot_4x8packed_uu_uint(ref[k], pix);
+        }
+    }
+    return sum;
+}
+#endif
+
+static inline float8 match_reference(const __global uchar *src, int pitch, int x, int y, int W, int H, int guide) {
+    if (guide && x + 7 < W) {
+        return vload8(0, (const __global float *)(src + min(y, H - 1) * pitch) + x);
+    }
+    float8 v;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        v[i] = guide ? read_pixel_f32((const __global float *)src, pitch, x + i, y, W, H)
+                     : read_pixel(src, pitch, x + i, y, W, H);
+    }
+    return v;
+}
+
+static inline float16 match_pixels(const __global uchar *row, int pitch, int x, int W, int guide) {
+    float16 pixels = 0;
+    if (guide && x >= 0 && x + 10 < W) {
+        const __global float *p = (const __global float *)row + x;
+        pixels.lo = vload8(0, p);
+        pixels.s89a = vload3(0, p + 8);
+#if bit_depth == 8
+    } else if (!guide) {
+        const uint3 words = match_words(row, pitch, x, W);
+        pixels.lo = convert_float8(as_uchar8(words.xy));
+        pixels.s89ab = convert_float4(as_uchar4(words.z));
+#endif
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 11; i++) {
+            const int xx = clamp(x + i, 0, W - 1);
+            pixels[i] = guide ? ((const __global float *)row)[xx] : (float)((const __global Type *)row)[xx];
+        }
+    }
+    return pixels;
+}
+
 static inline void match_group(
     const __global uchar *src, int srcPitch,
 #if TEMPORAL
@@ -264,28 +333,38 @@ static inline void match_group(
     const int rx = rgx * block_step;
     const int ry = rgy * block_step;
     const int ref_id = rgy * ref_count_x + rgx;
-    float ref[8][8];
+    const int packed = bit_depth == 8 && !guide;
+    // 32枚設定で参照64画素と上位候補を同時に保持すると退避が増えるため、必要な行だけ読む。
+    const int cache_ref = gcap <= 16;
+    float8 ref[8];
+#if BM3D_PACKED_DOT
+    uint2 ref_words[8];
+    uint ref_sq[8];
+#endif
     #pragma unroll
     for (int j = 0; j < 8; j++) {
-        #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            ref[j][i] = guide ? read_pixel_f32((const __global float *)src, srcPitch, rx + i, ry + j, W, H)
-                              : read_pixel(src, srcPitch, rx + i, ry + j, W, H);
+        if (cache_ref) ref[j] = match_reference(src, srcPitch, rx, ry + j, W, H, guide);
+#if BM3D_PACKED_DOT
+        if (packed) {
+            const uint2 v = as_uint2(convert_uchar8(ref[j]));
+            ref_words[j] = v;
+            ref_sq[j] = dot_4x8packed_uu_uint(v.x, v.x) + dot_4x8packed_uu_uint(v.y, v.y);
         }
+#endif
     }
     float distances[GROUP_SIZE];
-    int positions[GROUP_SIZE];
+    uint positions[GROUP_SIZE];
     #pragma unroll
     for (int i = 0; i < GROUP_SIZE; i++) {
         distances[i] = 1e30f;
-        positions[i] = 0;
+        positions[i] = 0xffffffffu;
     }
     int count = 0;
 #if !TEMPORAL
     const int ring_filled = 0;
 #endif
     // 8bit原画では先頭を4バイト境界まで戻し、両端の範囲外候補を挿入前に除く。
-    const int first = -bm_range - ((bit_depth == 8 && !guide) ? ((rx - bm_range) & 3) : 0);
+    const int first = -bm_range - (packed ? ((rx - bm_range) & 3) : 0);
     for (int back = 0; back <= ring_filled; back++) {
         const __global uchar *frame = src;
         int pitch = srcPitch;
@@ -298,53 +377,68 @@ static inline void match_group(
 #endif
         for (int wy = -bm_range; wy <= bm_range; wy++) {
             for (int wx = first; wx <= bm_range; wx += 4) {
-                // 隣り合う4候補の8画素は11画素で賄える。SSDの加算順は各候補で維持する。
-                // 原画の整数SSDも採用閾値以下ならfloatで厳密に表現できる（12bitで最大640000）。
+                // 各行のSSDは非負。4候補とも閾値または現在の最下位を超えたら残りを省く。
+                const int x = rx + wx;
                 float4 dist = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 8; j++) {
-                    const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
-                    const int x = rx + wx;
-                    float16 pixels;
-                    if (guide && x >= 0 && x + 10 < W) {
-                        const __global float *p = (const __global float *)row + x;
-                        pixels.lo = vload8(0, p);
-                        pixels.s89a = vload3(0, p + 8);
-#if bit_depth == 8
-                    } else if (!guide && (pitch & 3) == 0 && x >= 0 && x + 11 < W) {
-                        const __global uint *p = (const __global uint *)(row + x);
-                        pixels.lo = convert_float8(as_uchar8(vload2(0, p)));
-                        pixels.s89ab = convert_float4(as_uchar4(p[2]));
-#endif
-                    } else {
-                        #pragma unroll
-                        for (int i = 0; i < 11; i++) {
-                            const int xx = clamp(x + i, 0, W - 1);
-                            pixels[i] = guide ? ((const __global float *)row)[xx] : (float)((const __global Type *)row)[xx];
-                        }
-                    }
+#if BM3D_PACKED_DOT
+                if (packed) {
+                    const uint limit = min((uint)threshold, positions[gcap - 1] >> 17);
+                    uint4 sum = 0;
                     #pragma unroll
-                    for (int i = 0; i < 8; i++) {
-                        const float4 diff = ref[j][i] - (float4)(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
-                        dist += diff * diff;
+                    for (int j = 0; j < 8; j++) {
+                        const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
+                        sum += match_ssd_row(ref_words[j], ref_sq[j], match_words(row, pitch, x, W));
+                        if ((j == 1 || j == 4) && all(sum > limit)) break;
                     }
+                    if (all(sum > limit)) continue;
+                    dist = convert_float4(sum);
+                } else
+#endif
+                {
+                    // 原画の整数SSDも採用閾値以下ならfloatで厳密に表現できる（12bitで最大640000）。
+                    const float limit = fmin(threshold, distances[gcap - 1]);
+                    #pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
+                        const float16 pixels = match_pixels(row, pitch, x, W, guide);
+                        const float8 r = cache_ref ? ref[j] : match_reference(src, srcPitch, rx, ry + j, W, H, guide);
+                        #pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            const float4 diff = r[i] - (float4)(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
+                            dist += diff * diff;
+                        }
+                        if ((j == 0 || j == 3) && all(dist > limit)) break;
+                    }
+                    if (all(dist > limit)) continue;
                 }
+                #pragma unroll
                 for (int c = 0; c < 4; c++) {
                     const float d = dist[c];
-                    if (wx + c < -bm_range || wx + c > bm_range || d > threshold || d >= distances[gcap - 1]) continue;
-                    // 末尾から元の隣接2要素だけを参照して挿入し、可変長のシフトを避ける。
-                    const int pos = as_int((char4)(wx + c, wy, back, 0));
-                    #pragma unroll
-                    for (int i = gcap - 1; i > 0; i--) {
-                        if (d < distances[i]) {
-                            const int shift = d < distances[i - 1];
-                            distances[i] = shift ? distances[i - 1] : d;
-                            positions[i] = shift ? positions[i - 1] : pos;
+                    if (wx + c < -bm_range || wx + c > bm_range || d > threshold) continue;
+                    // 下位17bitは探索順（履歴3bit、縦横各7bit）。同距離は先着優先。
+                    const uint pos = (back << 14) | ((wy + 32) << 7) | (wx + c + 32);
+                    if (packed) {
+                        // 8bit原画の採用範囲は整数SSDで0〜2500。位置と合わせて1ワードで比較できる。
+                        const uint key = ((uint)d << 17) | pos;
+                        if (key >= positions[gcap - 1]) continue;
+                        // 挿入後の各順位は、元の隣接2要素の間に新しいキーを収めた値になる。
+                        #pragma unroll
+                        for (int i = gcap - 1; i > 0; i--) {
+                            positions[i] = clamp(key, positions[i - 1], positions[i]);
                         }
-                    }
-                    if (d < distances[0]) {
-                        distances[0] = d;
-                        positions[0] = pos;
+                        positions[0] = min(positions[0], key);
+                    } else {
+                        if (d >= distances[gcap - 1]) continue;
+                        #pragma unroll
+                        for (int i = gcap - 1; i > 0; i--) {
+                            const uint p = d < distances[i - 1] ? positions[i - 1] : pos;
+                            positions[i] = d < distances[i] ? p : positions[i];
+                            distances[i] = clamp(d, distances[i - 1], distances[i]);
+                        }
+                        if (d < distances[0]) {
+                            distances[0] = d;
+                            positions[0] = pos;
+                        }
                     }
                     count = min(count + 1, gcap);
                 }
@@ -355,11 +449,11 @@ static inline void match_group(
     #pragma unroll
     for (int i = 0; i < gcap; i++) {
         if (i < count) {
-            const char4 pos = as_char4(positions[i]);
+            const uint pos = positions[i];
             const int idx = ref_id * gcap + i;
-            vstore2(convert_short2(pos.xy), idx, similar_coords);
+            vstore2((short2)((int)(pos & 127) - 32, (int)((pos >> 7) & 127) - 32), idx, similar_coords);
 #if TEMPORAL
-            similar_frame_idx[idx] = pos.z;
+            similar_frame_idx[idx] = (pos >> 14) & 7;
 #endif
         }
     }
@@ -415,10 +509,9 @@ __kernel void kernel_bm3d_match_basic(
         GROUP_SIZE, dist_threshold, 1);
 }
 
-// 1参照点を8×8スレッドで処理する。行、列、ブロック方向のいずれで
-// 読み出す場合も、ローカルメモリの同一バンクにアクセスが集中しない配置。
+// 各行の8要素を連続配置すると、行方向のローカルメモリアクセスをまとめられる。
 static inline int tile_index(int n, int y, int x) {
-    return n * 64 + (y ^ n) * 8 + (x ^ n);
+    return n * 64 + y * 8 + x;
 }
 
 // 行を変換して列に持ち替える。逆変換でも元の行→列の順を保つ。
@@ -435,7 +528,7 @@ static inline void transform_tile(__local float *tile, float v[8], int n, int li
     #pragma unroll
     for (int i = 0; i < 8; i++) v[i] *= DCT_NORM_2D;
     if (!inverse) {
-        barrier(CLK_LOCAL_MEM_FENCE);
+        // 各列は読み出したスレッド自身が上書きする。Haar方向に持ち替える直前だけ同期する。
         #pragma unroll
         for (int i = 0; i < 8; i++) tile[tile_index(n, i, line)] = v[i];
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -523,11 +616,10 @@ static inline void filter_group(
                 sum += 1.0f;
             }
         }
+        // 次の組でestimateを再利用する前に、原画のtransform_tile内で必ず同期する。
         ihaar8(coeff, noise);
         #pragma unroll
         for (int i = 0; i < 8; i++) tile[tile_index(i, n, line)] = noise[i];
-        // 次の組でestimateを再利用する前に全員の読み出しを終える。
-        if (wiener) barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     // 重みは8枚ごとに分けず、全ブロックの係数から算出する。
