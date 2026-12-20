@@ -1997,21 +1997,8 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
 }
 
 // finalize_candidate_cost_parallel と同じ。分散・SADはいずれも整数の総和なので集約順序に依らない。
-static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblock_finalize(
-    __local const TypePixel *sourceBlockPixels,
-    __global const uchar *referencePlane,
-    __global const uchar *subpelPlanes,
-    const int subpelPlaneStride,
-    const int pitch,
-    const int width,
-    const int height,
-    const int blockGridX,
-    const int blockGridY,
-    const int step,
-    degrain_motion_search_candidate_cost_t best,
-    const int lane,
-    const int subgroupSize) {
-    best.score_primary = best.sad_metric;
+static inline int degrain_motion_search_sgblock_flat(
+    __local const TypePixel *sourceBlockPixels, const int lane, const int subgroupSize) {
     const int count = DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE;
 #if DEGRAIN_PIXEL_BYTES == 1 && DEGRAIN_BLK_SIZE <= 32 && (DEGRAIN_BLK_SIZE % 16) == 0
     // 8bitかつcount<=1024ならsum<=261120、sumSq<=66585600となり32bit uintに収まる。
@@ -2049,7 +2036,25 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
     const long mean = sum / count;
     const long varianceNumer = sumSq - mean * sum;
     const uint variance = (varianceNumer <= 0) ? 0u : (uint)(varianceNumer / count);
-    const int isFlat = variance == 0u;
+    return variance == 0u;
+}
+
+static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblock_finalize(
+    __local const TypePixel *sourceBlockPixels,
+    __global const uchar *referencePlane,
+    __global const uchar *subpelPlanes,
+    const int subpelPlaneStride,
+    const int pitch,
+    const int width,
+    const int height,
+    const int blockGridX,
+    const int blockGridY,
+    const int step,
+    degrain_motion_search_candidate_cost_t best,
+    const int lane,
+    const int subgroupSize) {
+    best.score_primary = best.sad_metric;
+    const int isFlat = degrain_motion_search_sgblock_flat(sourceBlockPixels, lane, subgroupSize);
     if (isFlat) {
         const uint sadZero = degrain_motion_search_sgblock_sad(
             sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, width, height,
@@ -2149,6 +2154,25 @@ __kernel void kernel_degrain_mv_search_sgblock(
     }
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 
+    // 分散ゼロなら探索結果は必ずゼロベクトルになる。後段に渡す平坦フラグも維持する。
+    if (degrain_motion_search_sgblock_flat(sourceBlockPixels, lane, subgroupSize)) {
+        const uint sadZero = degrain_motion_search_sgblock_sad(
+            sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, kernelWidth, kernelHeight,
+            blockGridX, blockGridY, kernelStep, 0, 0, lane, subgroupSize);
+        if (lane == 0) {
+            degrain_motion_search_candidate_cost_t flat;
+            flat.pos_x = flat.pos_y = 0;
+            flat.sad_metric = sadZero;
+            flat.score_primary = sadZero;
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+            flat.score_primary |= DEGRAIN_MOTION_SEARCH_FLAT_FLAG;
+#endif
+            vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
+                degrain_motion_search_candidate_cost_to_saved_vector(flat);
+        }
+        return;
+    }
+
     // 初期候補 (zero / frame average / seed)。重複する候補は先に評価した同一位置のSADを使う。
     degrain_motion_search_candidate_t candidate[DEGRAIN_MOTION_SEARCH_SEARCH_CANDIDATES];
     degrain_motion_search_candidate_cost_t candidateCosts[DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS];
@@ -2194,9 +2218,7 @@ __kernel void kernel_degrain_mv_search_sgblock(
             blockGridX, blockGridY, kernelStep, lane, subgroupSize);
     }
 
-    best = degrain_motion_search_sgblock_finalize(
-        sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, kernelWidth, kernelHeight,
-        blockGridX, blockGridY, kernelStep, best, lane, subgroupSize);
+    best.score_primary = best.sad_metric;
     if (lane == 0) {
         vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
             degrain_motion_search_candidate_cost_to_saved_vector(best);
