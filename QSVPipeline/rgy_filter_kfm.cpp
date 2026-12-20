@@ -7177,66 +7177,30 @@ RGY_ERR RGYFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFrameI
         return sts;
     }
 
-    RGYOpenCLEvent boxY0Event;
-    sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_box3x3_min").config(queue, flagLocal, flagGlobal, { fromCombeEvent }, &boxY0Event).launch(
-        (cl_mem)m_switchFlagWork[0]->mem(), flagPitch,
-        (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
-        switchY.width, switchY.height,
-        innerWidth, innerHeight);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_box3x3_min (Y pass 0): %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box1-y", m_switchFlagWork[0], switchY.width, switchY.height, flagPitch, boxY0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYOpenCLEvent boxY1Event;
-    sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_box3x3_min").config(queue, flagLocal, flagGlobal, { boxY0Event }, &boxY1Event).launch(
-        (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
-        (cl_mem)m_switchFlagWork[0]->mem(), flagPitch,
-        switchY.width, switchY.height,
-        innerWidth, innerHeight);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_box3x3_min (Y pass 1): %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box2-y", m_switchFlagWork[2], switchY.width, switchY.height, flagPitch, boxY1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYOpenCLEvent boxC0Event;
-    sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_box3x3_min").config(queue, flagLocal, flagGlobal, { fromCombeEvent }, &boxC0Event).launch(
-        (cl_mem)m_switchFlagWork[1]->mem(), flagPitch,
-        (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
-        switchY.width, switchY.height,
-        innerWidth, innerHeight);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_box3x3_min (C pass 0): %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box1-c", m_switchFlagWork[1], switchY.width, switchY.height, flagPitch, boxC0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYOpenCLEvent boxC1Event;
-    sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_box3x3_min").config(queue, flagLocal, flagGlobal, { boxC0Event }, &boxC1Event).launch(
-        (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
-        (cl_mem)m_switchFlagWork[1]->mem(), flagPitch,
-        switchY.width, switchY.height,
-        innerWidth, innerHeight);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_box3x3_min (C pass 1): %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box2-c", m_switchFlagWork[3], switchY.width, switchY.height, flagPitch, boxC1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
+    // 同一サイズの輝度・色差をまとめて平滑化し、段間の依存関係だけを残す。
+    RGYOpenCLEvent boxEvent = fromCombeEvent;
+    for (int pass = 0; pass < 2; pass++) {
+        const int dst = pass * 2, src = 2 - dst;
+        RGYOpenCLEvent done;
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_box3x3_min")
+            .config(queue, flagLocal, RGYWorkSize(switchY.width, switchY.height, 2), { boxEvent }, &done).launch(
+                m_switchFlagWork[dst]->mem(), m_switchFlagWork[dst + 1]->mem(),
+                m_switchFlagWork[src]->mem(), m_switchFlagWork[src + 1]->mem(),
+                flagPitch, switchY.width, switchY.height, innerWidth, innerHeight);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("KFMの切替フラグの平滑化に失敗しました(段%d): %s。\n"), pass + 1, get_err_mes(sts));
+            return sts;
+        }
+        boxEvent = done;
+        sts = dumpSwitchWorkFrame(pass == 0 ? "switch-box1-y" : "switch-box2-y", m_switchFlagWork[dst], switchY.width, switchY.height, flagPitch, boxEvent);
+        if (sts != RGY_ERR_NONE) return sts;
+        sts = dumpSwitchWorkFrame(pass == 0 ? "switch-box1-c" : "switch-box2-c", m_switchFlagWork[dst + 1], switchY.width, switchY.height, flagPitch, boxEvent);
+        if (sts != RGY_ERR_NONE) return sts;
     }
 
     RGYOpenCLEvent switchEvent;
     if (kfmUseFusedSwitchFlagBinaryExtend()) {
-        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_binary_extend_hv_min").config(queue, flagLocal, flagGlobal, { boxY1Event, boxC1Event }, &switchEvent).launch(
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_binary_extend_hv_min").config(queue, flagLocal, flagGlobal, { boxEvent }, &switchEvent).launch(
             (cl_mem)switchY.ptr[0], switchY.pitch[0],
             (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
             (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
@@ -7249,7 +7213,7 @@ RGY_ERR RGYFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFrameI
         }
     } else {
         RGYOpenCLEvent binaryEvent;
-        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_binary_min").config(queue, flagLocal, flagGlobal, { boxY1Event, boxC1Event }, &binaryEvent).launch(
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_binary_min").config(queue, flagLocal, flagGlobal, { boxEvent }, &binaryEvent).launch(
             (cl_mem)switchY.ptr[0], switchY.pitch[0],
             (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
             (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,

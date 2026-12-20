@@ -416,20 +416,21 @@ __kernel void kernel_kfm_switch_flag_from_combe_min(
 }
 
 __kernel void kernel_kfm_switch_flag_box3x3_min(
-    __global uchar *dst,
-    const int dstPitch,
-    const __global uchar *src,
-    const int srcPitch,
+    __global uchar *dstY, __global uchar *dstC,
+    const __global uchar *srcY, const __global uchar *srcC,
+    const int pitch,
     const int width,
     const int height,
     const int innerWidth,
     const int innerHeight) {
+    __global uchar *dst = get_global_id(2) == 0 ? dstY : dstC;
+    const __global uchar *src = get_global_id(2) == 0 ? srcY : srcC;
     const int x = get_global_id(0);
     const int y = get_global_id(1);
     if (x >= width || y >= height) return;
 
     if (x < 4 || y < 2 || x >= innerWidth + 4 || y >= innerHeight + 2) {
-        dst[y * dstPitch + x] = (uchar)0;
+        dst[y * pitch + x] = (uchar)0;
         return;
     }
 
@@ -438,10 +439,10 @@ __kernel void kernel_kfm_switch_flag_box3x3_min(
         const int sy = y + dy;
         for (int dx = -1; dx <= 1; dx++) {
             const int sx = x + dx;
-            sum += (sx < 0 || sy < 0 || sx >= width || sy >= height) ? 0 : (int)src[sy * srcPitch + sx];
+            sum += (sx < 0 || sy < 0 || sx >= width || sy >= height) ? 0 : (int)src[sy * pitch + sx];
         }
     }
-    dst[y * dstPitch + x] = (uchar)min(sum >> 2, 255);
+    dst[y * pitch + x] = (uchar)min(sum >> 2, 255);
 }
 
 __kernel void kernel_kfm_switch_flag_binary_min(
