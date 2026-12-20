@@ -29,53 +29,12 @@
 //
 // -----------------------------------------------------------------------------------------
 
-// Type
-// bit_depth
-//
-// BM3D denoise (--vpp-bm3d), Step 1 Basic estimate. Clean-room from
-// Dabov 2007 ("Image denoising by sparse 3D transform-domain
-// collaborative filtering"). Port methodology mirrors the
-// MIT-licensed Sampas/bm3dcl reference (Sarjanoja / Boutellier /
-// Hannuksela, DASIP 2015): three-kernel pipeline.
-//
-//   1. kernel_bm3d_match  - per reference patch, find up to
-//      group_size most-similar blocks within +/- bm_range; output
-//      sorted top-K positions + block_count.
-//   2. kernel_bm3d_basic  - per reference patch, stack the matched
-//      blocks; apply 2D DCT per block; apply 1D Haar across the
-//      group dimension; hard-threshold at tau_1d; inverse 1D Haar;
-//      inverse 2D DCT; scatter the filtered blocks into a global
-//      float accumulator + weight map (Kaiser-weighted aggregation,
-//      atomic float add via CAS).
-//   3. kernel_bm3d_normalize - per output pixel, out = sat(acc / w).
-//
-// BLOCK_SIZE is compile-time 8 (the DCT-8 butterfly math is fixed
-// at this width per the spec). block_step, group_size, bm_range,
-// and sigma flow as runtime kernel args.
-
-
-// The fixed-count inner loops below are unrolled. Their trip counts are
-// compile-time constants (BLOCK_SIZE, and 8 for the Haar stage), and leaving
-// them rolled costs more than the loop bodies: measured on an Arc A770 this is
-// worth -18.7% to -54.4% depending on profile. Unrolling does not reorder any
-// accumulation, so the result is unchanged.
-#define BLOCK_SIZE 8
+// BM3Dの2段推定。原画からBasicを作り、その推定画像で再探索して
+// Wiener係数を求める。各段は探索、協調フィルタ、正規化の順に実行する。
+// DCTとHaarは常に8点。探索と変換で同じグループ上限を使い、
+// 端数のある場合もローカルメモリは8枚単位で確保する。
 #define BLOCK_SIZE_SQ 64
-#define MAX_GROUP_SIZE_BASIC 16
-// The Wiener step admits a larger group than the basic step because
-// the basic-estimate-driven block-matching produces cleaner matches
-// (Sampas reference: MAX_BLOCK_COUNT_1 = 16, MAX_BLOCK_COUNT_2 = 32).
-#define MAX_GROUP_SIZE_WIENER 32
-
-// V-BM3D temporal mode (radius > 0) caps group_size at 16. The temporal
-// kernels build the noise + basic stacks in per-WI private memory just
-// like the spatial Wiener kernel; capping the group at 16 keeps the
-// per-WI private memory at 16*8*8*4 = 4 KB per stack (8 KB total for
-// the Wiener step), the same envelope as the spatial basic step which
-// is proven safe on Arc A770. A previous V-BM3D attempt that left the
-// cap at 32 + scattered to per-frame accumulators crashed the Arc
-// graphics driver via cumulative LSC scratch exhaustion.
-#define MAX_GROUP_SIZE_TEMPORAL 16
+#define STACK_SIZE(count) (((count) + 7) / 8 * 8 * BLOCK_SIZE_SQ)
 
 // 2D DCT-8 butterfly constants (Sampas-port, all spec-derived).
 // cos(3*PI/16)
@@ -108,23 +67,27 @@ __constant float c_kaiser[BLOCK_SIZE_SQ] = {
     0.1924f, 0.2989f, 0.3846f, 0.4325f, 0.4325f, 0.3846f, 0.2989f, 0.1924f
 };
 
-inline float read_pixel(const __global uchar *src, int srcPitch, int x, int y, int W, int H) {
+static inline float read_pixel(const __global uchar *src, int srcPitch, int x, int y, int W, int H) {
     x = clamp(x, 0, W - 1);
     y = clamp(y, 0, H - 1);
     const __global Type *row = (const __global Type *)(src + y * srcPitch);
     return (float)row[x];
 }
 
-inline void atomic_add_global_float(volatile __global float *addr, float val) {
+static inline void atomic_add_global_float(volatile __global float *addr, float val) {
+#if __OPENCL_C_VERSION__ >= 200 && defined(__opencl_c_ext_fp32_global_atomic_add)
+    atomic_fetch_add_explicit((volatile __global atomic_float *)addr, val, memory_order_relaxed, memory_scope_device);
+#else
     union { uint u; float f; } prev, next;
     do {
         prev.f = *addr;
         next.f = prev.f + val;
     } while (atomic_cmpxchg((volatile __global uint *)addr, prev.u, next.u) != prev.u);
+#endif
 }
 
 // 8-point DCT-II (in-place via temporaries). Normalised at the end.
-inline void dct8_row(float v[8]) {
+static inline void dct8_row(float v[8]) {
     float s[8], t[2], tmp;
     s[0] = v[0] + v[7]; s[1] = v[1] + v[6]; s[2] = v[2] + v[5]; s[3] = v[3] + v[4];
     s[4] = v[3] - v[4]; s[5] = v[2] - v[5]; s[6] = v[1] - v[6]; s[7] = v[0] - v[7];
@@ -152,7 +115,7 @@ inline void dct8_row(float v[8]) {
 }
 
 // 8-point IDCT-II (in-place via temporaries). Normalised at the end.
-inline void idct8_row(float v[8]) {
+static inline void idct8_row(float v[8]) {
     float r[8], s4[2], tmp;
     s4[0] = v[1] - v[7];
     float st5 = v[3] * DCT_SQRT2;
@@ -188,37 +151,8 @@ inline void idct8_row(float v[8]) {
     v[7] = w[0] - w[7];
 }
 
-// 2D DCT-8 on an 8x8 block: rows then columns, then normalise.
-inline void dct2d(float blk[BLOCK_SIZE][BLOCK_SIZE]) {
-    #pragma unroll 8
-    for (int j = 0; j < BLOCK_SIZE; j++) dct8_row(blk[j]);
-    #pragma unroll 8
-    for (int i = 0; i < BLOCK_SIZE; i++) {
-        float col[8];
-        #pragma unroll 8
-        for (int j = 0; j < BLOCK_SIZE; j++) col[j] = blk[j][i];
-        dct8_row(col);
-        #pragma unroll 8
-        for (int j = 0; j < BLOCK_SIZE; j++) blk[j][i] = col[j] * DCT_NORM_2D;
-    }
-}
-
-inline void idct2d(float blk[BLOCK_SIZE][BLOCK_SIZE]) {
-    #pragma unroll 8
-    for (int j = 0; j < BLOCK_SIZE; j++) idct8_row(blk[j]);
-    #pragma unroll 8
-    for (int i = 0; i < BLOCK_SIZE; i++) {
-        float col[8];
-        #pragma unroll 8
-        for (int j = 0; j < BLOCK_SIZE; j++) col[j] = blk[j][i];
-        idct8_row(col);
-        #pragma unroll 8
-        for (int j = 0; j < BLOCK_SIZE; j++) blk[j][i] = col[j] * DCT_NORM_2D;
-    }
-}
-
 // 8-point Haar transform (in/out separate, Sampas-style).
-inline void haar8(float x[8], float y[8]) {
+static inline void haar8(float x[8], float y[8]) {
     int k = 8;
     for (int j = 0; j < 3; j++) {
         int k2 = k;
@@ -233,7 +167,7 @@ inline void haar8(float x[8], float y[8]) {
     }
 }
 
-inline void ihaar8(float x[8], float y[8]) {
+static inline void ihaar8(float x[8], float y[8]) {
     int k = 1;
     for (int j = 0; j < 3; j++) {
         for (int i = 0; i < k; i++) {
@@ -244,261 +178,6 @@ inline void ihaar8(float x[8], float y[8]) {
         }
         k <<= 1;
         for (int i = 0; i < k; i++) x[i] = y[i];
-    }
-}
-
-// kernel_bm3d_match: for each reference patch, find up to group_size
-// most-similar blocks within a (2*bm_range+1)^2 window. SSD distance
-// metric. Sorted insertion. Emits similar_coords[ref * G * 2] + block
-// count. Global work = (ref_count_x, ref_count_y).
-__kernel void kernel_bm3d_match(
-    const __global uchar *src, const int srcPitch,
-#if TEMPORAL
-    const __global uchar *noisy_ring, const int noisy_ring_pitch,
-    const int noisy_ring_slot_stride,
-    const int ring_cursor, const int ring_radius, const int ring_filled,
-#endif
-    const int W, const int H,
-    const int ref_count_x, const int ref_count_y,
-    __global short *similar_coords,
-#if TEMPORAL
-    __global uchar *similar_frame_idx,
-#endif
-    __global uchar *block_counts,
-    const int block_step, const int bm_range,
-    const int group_size, const int dist_threshold) {
-
-    const int rgx = get_global_id(0);
-    const int rgy = get_global_id(1);
-    if (rgx >= ref_count_x || rgy >= ref_count_y) return;
-
-    const int rx = rgx * block_step;
-    const int ry = rgy * block_step;
-    const int ref_id = rgy * ref_count_x + rgx;
-
-    // Read reference patch.
-    float ref[BLOCK_SIZE][BLOCK_SIZE];
-    #pragma unroll 8
-    for (int j = 0; j < BLOCK_SIZE; j++) {
-        #pragma unroll 8
-        for (int i = 0; i < BLOCK_SIZE; i++) {
-            ref[j][i] = read_pixel(src, srcPitch, rx + i, ry + j, W, H);
-        }
-    }
-
-    int distances[MAX_GROUP_SIZE_BASIC];
-    short positions_x[MAX_GROUP_SIZE_BASIC];
-    short positions_y[MAX_GROUP_SIZE_BASIC];
-#if TEMPORAL
-    uchar positions_f[MAX_GROUP_SIZE_BASIC];
-#endif
-    for (int n = 0; n < MAX_GROUP_SIZE_BASIC; n++) {
-        distances[n] = 0x7FFFFFFF;
-        positions_x[n] = 0;
-        positions_y[n] = 0;
-#if TEMPORAL
-        positions_f[n] = 0;
-#endif
-    }
-    int count = 0;
-
-    const int gcap = min(group_size, MAX_GROUP_SIZE_BASIC);
-
-    // 時間版では現在フレームと利用可能な過去フレームを同じ探索経路へ流す。
-#if TEMPORAL
-    const int temporal_count = ring_filled;
-#else
-    const int temporal_count = 0;
-#endif
-    for (int k_back = 0; k_back <= temporal_count; k_back++) {
-        const __global uchar *frame_src = src;
-        int frame_pitch = srcPitch;
-#if TEMPORAL
-        if (k_back > 0) {
-            const int slot = (ring_cursor + ring_radius - k_back) % ring_radius;
-            frame_src = noisy_ring + slot * noisy_ring_slot_stride;
-            frame_pitch = noisy_ring_pitch;
-        }
-#endif
-        for (int wy = -bm_range; wy <= bm_range; wy++) {
-            for (int wx = -bm_range; wx <= bm_range; wx++) {
-            int d = 0;
-            #pragma unroll 8
-            for (int j = 0; j < BLOCK_SIZE; j++) {
-                #pragma unroll 8
-                for (int i = 0; i < BLOCK_SIZE; i++) {
-                    const float p = read_pixel(frame_src, frame_pitch, rx + wx + i, ry + wy + j, W, H);
-                    const float diff = ref[j][i] - p;
-                    d += (int)(diff * diff);
-                }
-            }
-
-            if (d > dist_threshold) continue;
-
-            // Sorted insert.
-            for (int n = 0; n < gcap; n++) {
-                if (d < distances[n]) {
-                    for (int k = gcap - 1; k > n; k--) {
-                        distances[k] = distances[k - 1];
-                        positions_x[k] = positions_x[k - 1];
-                        positions_y[k] = positions_y[k - 1];
-#if TEMPORAL
-                        positions_f[k] = positions_f[k - 1];
-#endif
-                    }
-                    distances[n] = d;
-                    positions_x[n] = (short)wx;
-                    positions_y[n] = (short)wy;
-#if TEMPORAL
-                    positions_f[n] = (uchar)k_back;
-#endif
-                    if (count < gcap) count++;
-                    break;
-                }
-            }
-        }
-    }
-    }
-
-    block_counts[ref_id] = (uchar)count;
-    const int base = ref_id * gcap * 2;
-    for (int n = 0; n < count; n++) {
-        similar_coords[base + n * 2]     = positions_x[n];
-        similar_coords[base + n * 2 + 1] = positions_y[n];
-#if TEMPORAL
-        similar_frame_idx[ref_id * gcap + n] = positions_f[n];
-#endif
-    }
-}
-
-// kernel_bm3d_basic: collaborative hard-threshold filter. Per reference
-// patch, build stack from input + matched-block coords; 2D DCT per
-// block; 1D Haar across the stack (depth); hard-threshold at tau_1d;
-// inverse Haar; inverse 2D DCT; scatter to global accumulator + weight
-// map with Kaiser weights and atomic float add.
-__kernel void kernel_bm3d_basic(
-    const __global uchar *src, const int srcPitch,
-#if TEMPORAL
-    const __global uchar *noisy_ring, const int noisy_ring_pitch,
-    const int noisy_ring_slot_stride,
-    const int ring_cursor, const int ring_radius,
-#endif
-    const int W, const int H,
-    const int ref_count_x, const int ref_count_y,
-    const __global short *similar_coords,
-#if TEMPORAL
-    const __global uchar *similar_frame_idx,
-#endif
-    const __global uchar *block_counts,
-    __global float *accumulator, const int accPitch,
-    __global float *weight_map,  const int wmapPitch,
-    const int block_step, const int group_size,
-    const float sigma_scaled, const float tau_1d) {
-
-    const int rgx = get_global_id(0);
-    const int rgy = get_global_id(1);
-    if (rgx >= ref_count_x || rgy >= ref_count_y) return;
-
-    const int rx = rgx * block_step;
-    const int ry = rgy * block_step;
-    const int ref_id = rgy * ref_count_x + rgx;
-    const int gcap = min(group_size, MAX_GROUP_SIZE_BASIC);
-
-    const int block_count = (int)block_counts[ref_id];
-    if (block_count == 0) return;
-
-    // Build the stack and DCT each block in-place.
-    float stack[MAX_GROUP_SIZE_BASIC][BLOCK_SIZE][BLOCK_SIZE];
-    const int base = ref_id * gcap * 2;
-    for (int n = 0; n < block_count; n++) {
-        const int sx = (int)similar_coords[base + n * 2];
-        const int sy = (int)similar_coords[base + n * 2 + 1];
-        const __global uchar *frame_src = src;
-        int frame_pitch = srcPitch;
-#if TEMPORAL
-        const int sf = (int)similar_frame_idx[ref_id * gcap + n];
-        if (sf > 0) {
-            const int slot = (ring_cursor + ring_radius - sf) % ring_radius;
-            frame_src = noisy_ring + slot * noisy_ring_slot_stride;
-            frame_pitch = noisy_ring_pitch;
-        }
-#endif
-        #pragma unroll 8
-        for (int j = 0; j < BLOCK_SIZE; j++) {
-            #pragma unroll 8
-            for (int i = 0; i < BLOCK_SIZE; i++) {
-                stack[n][j][i] = read_pixel(frame_src, frame_pitch, rx + sx + i, ry + sy + j, W, H);
-            }
-        }
-        dct2d(stack[n]);
-    }
-
-    // 1D Haar across the stack + hard-threshold + inverse Haar.
-    // Process in slabs of 8 (Haar-8). For block_count < 8, the upper
-    // entries stay zero (and are filtered out as below-threshold).
-    int retained = 0;
-    #pragma unroll 8
-    for (int j = 0; j < BLOCK_SIZE; j++) {
-        #pragma unroll 8
-        for (int i = 0; i < BLOCK_SIZE; i++) {
-            int left = block_count;
-            int k = 0;
-            while (left > 0) {
-                // 'slab' carries an 8-element vertical slice of the
-                // matched-block stack at fixed (j, i). Cannot be named
-                // 'pipe' because that identifier is reserved in OpenCL
-                // C 2.0+ (built-in pipe type qualifier).
-                float slab[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-                float tpipe[8];
-                const int take = min(left, 8);
-                for (int n = 0; n < take; n++) slab[n] = stack[k * 8 + n][j][i];
-                haar8(slab, tpipe);
-                #pragma unroll 8
-                for (int n = 0; n < 8; n++) {
-                    if (fabs(tpipe[n]) <= tau_1d) {
-                        tpipe[n] = 0.0f;
-                    } else {
-                        retained++;
-                    }
-                }
-                ihaar8(tpipe, slab);
-                for (int n = 0; n < take; n++) stack[k * 8 + n][j][i] = slab[n];
-                k++;
-                left -= 8;
-            }
-        }
-    }
-
-    // Group weight: inverse of (sigma^2 * retained_coefs). Falls back
-    // to 1.0 when nothing was retained (rare with sensible sigma).
-    const float wx = (retained >= 1) ? (1.0f / (sigma_scaled * sigma_scaled * (float)retained)) : 1.0f;
-
-    // Inverse 2D DCT + scatter to accumulator. Each pixel contributes
-    // block_value * wx * kaiser to the accumulator; weight_map gets
-    // wx * kaiser. Out-of-bounds pixels are skipped via clamp guard.
-    for (int n = 0; n < block_count; n++) {
-        idct2d(stack[n]);
-#if TEMPORAL
-        if (similar_frame_idx[ref_id * gcap + n] != 0) continue;
-#endif
-        const int sx = (int)similar_coords[base + n * 2];
-        const int sy = (int)similar_coords[base + n * 2 + 1];
-        #pragma unroll 8
-        for (int j = 0; j < BLOCK_SIZE; j++) {
-            const int py = ry + sy + j;
-            if (py < 0 || py >= H) continue;
-            __global float *acc_row  = (__global float *)((__global char *)accumulator + py * accPitch);
-            __global float *wmap_row = (__global float *)((__global char *)weight_map  + py * wmapPitch);
-            #pragma unroll 8
-            for (int i = 0; i < BLOCK_SIZE; i++) {
-                const int px = rx + sx + i;
-                if (px < 0 || px >= W) continue;
-                const float k_w = c_kaiser[j * BLOCK_SIZE + i];
-                const float pix_w = wx * k_w;
-                atomic_add_global_float(&acc_row[px],  stack[n][j][i] * pix_w);
-                atomic_add_global_float(&wmap_row[px], pix_w);
-            }
-        }
     }
 }
 
@@ -561,22 +240,156 @@ __kernel void kernel_bm3d_normalize_f32(
 }
 
 // Helper: read a clamped float pixel from a strided float buffer.
-inline float read_pixel_f32(const __global float *src, int srcPitch, int x, int y, int W, int H) {
+static inline float read_pixel_f32(const __global float *src, int srcPitch, int x, int y, int W, int H) {
     x = clamp(x, 0, W - 1);
     y = clamp(y, 0, H - 1);
     const __global float *row = (const __global float *)((const __global char *)src + y * srcPitch);
     return row[x];
 }
 
-// kernel_bm3d_match_basic: second-pass block-matching that uses the
-// basic estimate (float) as the reference clip. Same sorted-top-K
-// strategy as kernel_bm3d_match, but the SSD distance metric runs on
-// float values and the threshold is float. The basic estimate has
-// lower noise than the noisy original, so the matches are cleaner -
-// the standard BM3D rationale for the two-step pipeline.
-//
-// Output: overwrites the same similar_coords / block_counts buffers
-// that the Step 1 match populated; the Wiener step reads them.
+// 探索順を保って上位候補を更新する。同距離は先着優先。
+// 座標差は±32、履歴は最大4なのでchar4に収まる。
+static inline void match_group(
+    const __global uchar *src, int srcPitch,
+#if TEMPORAL
+    const __global uchar *ring, int ring_pitch, int slot_stride,
+    int ring_cursor, int ring_radius, int ring_filled, __global uchar *similar_frame_idx,
+#endif
+    int W, int H, int ref_count_x, int ref_count_y, __global short *similar_coords,
+    __global uchar *block_counts, int block_step, int bm_range, int gcap, float threshold, int guide) {
+
+    const int rgx = get_global_id(0);
+    const int rgy = get_global_id(1);
+    if (rgx >= ref_count_x || rgy >= ref_count_y) return;
+    const int rx = rgx * block_step;
+    const int ry = rgy * block_step;
+    const int ref_id = rgy * ref_count_x + rgx;
+    float ref[8][8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            ref[j][i] = guide ? read_pixel_f32((const __global float *)src, srcPitch, rx + i, ry + j, W, H)
+                              : read_pixel(src, srcPitch, rx + i, ry + j, W, H);
+        }
+    }
+    float distances[GROUP_SIZE];
+    int positions[GROUP_SIZE];
+    #pragma unroll
+    for (int i = 0; i < GROUP_SIZE; i++) {
+        distances[i] = 1e30f;
+        positions[i] = 0;
+    }
+    int count = 0;
+#if !TEMPORAL
+    const int ring_filled = 0;
+#endif
+    // 8bit原画では先頭を4バイト境界まで戻し、両端の範囲外候補を挿入前に除く。
+    const int first = -bm_range - ((bit_depth == 8 && !guide) ? ((rx - bm_range) & 3) : 0);
+    for (int back = 0; back <= ring_filled; back++) {
+        const __global uchar *frame = src;
+        int pitch = srcPitch;
+#if TEMPORAL
+        if (back > 0) {
+            const int slot = (ring_cursor + ring_radius - back) % ring_radius;
+            frame = ring + slot * slot_stride;
+            pitch = ring_pitch;
+        }
+#endif
+        for (int wy = -bm_range; wy <= bm_range; wy++) {
+            for (int wx = first; wx <= bm_range; wx += 4) {
+                // 隣り合う4候補の8画素は11画素で賄える。SSDの加算順は各候補で維持する。
+                // 原画の整数SSDも採用閾値以下ならfloatで厳密に表現できる（12bitで最大640000）。
+                float4 dist = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
+                    const int x = rx + wx;
+                    float16 pixels;
+                    if (guide && x >= 0 && x + 10 < W) {
+                        const __global float *p = (const __global float *)row + x;
+                        pixels.lo = vload8(0, p);
+                        pixels.s89a = vload3(0, p + 8);
+#if bit_depth == 8
+                    } else if (!guide && (pitch & 3) == 0 && x >= 0 && x + 11 < W) {
+                        const __global uint *p = (const __global uint *)(row + x);
+                        pixels.lo = convert_float8(as_uchar8(vload2(0, p)));
+                        pixels.s89ab = convert_float4(as_uchar4(p[2]));
+#endif
+                    } else {
+                        #pragma unroll
+                        for (int i = 0; i < 11; i++) {
+                            const int xx = clamp(x + i, 0, W - 1);
+                            pixels[i] = guide ? ((const __global float *)row)[xx] : (float)((const __global Type *)row)[xx];
+                        }
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        const float4 diff = ref[j][i] - (float4)(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
+                        dist += diff * diff;
+                    }
+                }
+                for (int c = 0; c < 4; c++) {
+                    const float d = dist[c];
+                    if (wx + c < -bm_range || wx + c > bm_range || d > threshold || d >= distances[gcap - 1]) continue;
+                    // 末尾から元の隣接2要素だけを参照して挿入し、可変長のシフトを避ける。
+                    const int pos = as_int((char4)(wx + c, wy, back, 0));
+                    #pragma unroll
+                    for (int i = gcap - 1; i > 0; i--) {
+                        if (d < distances[i]) {
+                            const int shift = d < distances[i - 1];
+                            distances[i] = shift ? distances[i - 1] : d;
+                            positions[i] = shift ? positions[i - 1] : pos;
+                        }
+                    }
+                    if (d < distances[0]) {
+                        distances[0] = d;
+                        positions[0] = pos;
+                    }
+                    count = min(count + 1, gcap);
+                }
+            }
+        }
+    }
+    block_counts[ref_id] = (uchar)count;
+    #pragma unroll
+    for (int i = 0; i < gcap; i++) {
+        if (i < count) {
+            const char4 pos = as_char4(positions[i]);
+            const int idx = ref_id * gcap + i;
+            vstore2(convert_short2(pos.xy), idx, similar_coords);
+#if TEMPORAL
+            similar_frame_idx[idx] = pos.z;
+#endif
+        }
+    }
+}
+
+__kernel void kernel_bm3d_match(
+    const __global uchar *src, const int srcPitch,
+#if TEMPORAL
+    const __global uchar *noisy_ring, const int noisy_ring_pitch,
+    const int noisy_ring_slot_stride,
+    const int ring_cursor, const int ring_radius, const int ring_filled,
+#endif
+    const int W, const int H,
+    const int ref_count_x, const int ref_count_y,
+    __global short *similar_coords,
+#if TEMPORAL
+    __global uchar *similar_frame_idx,
+#endif
+    __global uchar *block_counts,
+    const int block_step, const int bm_range,
+    const int dist_threshold) {
+
+    match_group(src, srcPitch,
+#if TEMPORAL
+        noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride, ring_cursor, ring_radius, ring_filled, similar_frame_idx,
+#endif
+        W, H, ref_count_x, ref_count_y, similar_coords, block_counts, block_step, bm_range,
+        GROUP_SIZE_BASIC, dist_threshold, 0);
+}
+
 __kernel void kernel_bm3d_match_basic(
     const __global float *basic, const int basicPitch,
 #if TEMPORAL
@@ -592,116 +405,202 @@ __kernel void kernel_bm3d_match_basic(
 #endif
     __global uchar *block_counts,
     const int block_step, const int bm_range,
-    const int group_size, const float dist_threshold) {
+    const float dist_threshold) {
 
-    const int rgx = get_global_id(0);
-    const int rgy = get_global_id(1);
-    if (rgx >= ref_count_x || rgy >= ref_count_y) return;
-
-    const int rx = rgx * block_step;
-    const int ry = rgy * block_step;
-    const int ref_id = rgy * ref_count_x + rgx;
-
-    float ref[BLOCK_SIZE][BLOCK_SIZE];
-    #pragma unroll 8
-    for (int j = 0; j < BLOCK_SIZE; j++) {
-        #pragma unroll 8
-        for (int i = 0; i < BLOCK_SIZE; i++) {
-            ref[j][i] = read_pixel_f32(basic, basicPitch, rx + i, ry + j, W, H);
-        }
-    }
-
-    float distances[MAX_GROUP_SIZE_WIENER];
-    short positions_x[MAX_GROUP_SIZE_WIENER];
-    short positions_y[MAX_GROUP_SIZE_WIENER];
+    match_group((const __global uchar *)basic, basicPitch,
 #if TEMPORAL
-    uchar positions_f[MAX_GROUP_SIZE_WIENER];
+        (const __global uchar *)basic_ring, basic_ring_pitch, basic_ring_slot_stride, ring_cursor, ring_radius, ring_filled, similar_frame_idx,
 #endif
-    for (int n = 0; n < MAX_GROUP_SIZE_WIENER; n++) {
-        distances[n] = 1e30f;
-        positions_x[n] = 0;
-        positions_y[n] = 0;
-#if TEMPORAL
-        positions_f[n] = 0;
-#endif
-    }
-    int count = 0;
+        W, H, ref_count_x, ref_count_y, similar_coords, block_counts, block_step, bm_range,
+        GROUP_SIZE, dist_threshold, 1);
+}
 
-    const int gcap = min(group_size, MAX_GROUP_SIZE_WIENER);
+// 1参照点を8×8スレッドで処理する。行、列、ブロック方向のいずれで
+// 読み出す場合も、ローカルメモリの同一バンクにアクセスが集中しない配置。
+static inline int tile_index(int n, int y, int x) {
+    return n * 64 + (y ^ n) * 8 + (x ^ n);
+}
 
-#if TEMPORAL
-    const int temporal_count = ring_filled;
-#else
-    const int temporal_count = 0;
-#endif
-    for (int k_back = 0; k_back <= temporal_count; k_back++) {
-        const __global float *frame_src = basic;
-        int frame_pitch = basicPitch;
-#if TEMPORAL
-        if (k_back > 0) {
-            const int slot = (ring_cursor + ring_radius - k_back) % ring_radius;
-            frame_src = (const __global float *)((const __global char *)basic_ring + slot * basic_ring_slot_stride);
-            frame_pitch = basic_ring_pitch;
-        }
-#endif
-        for (int wy = -bm_range; wy <= bm_range; wy++) {
-            for (int wx = -bm_range; wx <= bm_range; wx++) {
-            float d = 0.0f;
-            #pragma unroll 8
-            for (int j = 0; j < BLOCK_SIZE; j++) {
-                #pragma unroll 8
-                for (int i = 0; i < BLOCK_SIZE; i++) {
-                    const float p = read_pixel_f32(frame_src, frame_pitch, rx + wx + i, ry + wy + j, W, H);
-                    const float diff = ref[j][i] - p;
-                    d += diff * diff;
-                }
-            }
-
-            if (d > dist_threshold) continue;
-
-            for (int n = 0; n < gcap; n++) {
-                if (d < distances[n]) {
-                    for (int k = gcap - 1; k > n; k--) {
-                        distances[k] = distances[k - 1];
-                        positions_x[k] = positions_x[k - 1];
-                        positions_y[k] = positions_y[k - 1];
-#if TEMPORAL
-                        positions_f[k] = positions_f[k - 1];
-#endif
-                    }
-                    distances[n] = d;
-                    positions_x[n] = (short)wx;
-                    positions_y[n] = (short)wy;
-#if TEMPORAL
-                    positions_f[n] = (uchar)k_back;
-#endif
-                    if (count < gcap) count++;
-                    break;
-                }
-            }
-        }
-    }
-    }
-
-    block_counts[ref_id] = (uchar)count;
-    const int base = ref_id * gcap * 2;
-    for (int n = 0; n < count; n++) {
-        similar_coords[base + n * 2]     = positions_x[n];
-        similar_coords[base + n * 2 + 1] = positions_y[n];
-#if TEMPORAL
-        similar_frame_idx[ref_id * gcap + n] = positions_f[n];
-#endif
+// 行を変換して列に持ち替える。逆変換でも元の行→列の順を保つ。
+static inline void transform_tile(__local float *tile, float v[8], int n, int line, int inverse) {
+    if (inverse) idct8_row(v);
+    else dct8_row(v);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) tile[tile_index(n, line, i)] = v[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, i, line)];
+    if (inverse) idct8_row(v);
+    else dct8_row(v);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) v[i] *= DCT_NORM_2D;
+    if (!inverse) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) tile[tile_index(n, i, line)] = v[i];
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
 
-// kernel_bm3d_wiener: Final estimate (Step 2). Build TWO stacks per
-// reference patch - basic_stack from the basic estimate, noise_stack
-// from the noisy original - using the basic-step-refined positions.
-// 2D DCT both stacks; 1D Haar across the stack on both; compute
-// Wiener shrinkage W = |B|^2 / (|B|^2 + sigma^2) from the basic
-// coefficients; multiply the noise coefficients by W; inverse Haar
-// + iDCT the filtered noise stack; scatter to accumulator + weight
-// map. The group weight is wx = 1 / (sigma^2 * sum(W^2)).
+// BasicとWienerで変換と散布を共用する。wienerは呼び出し側で定数にする。
+static inline void filter_group(
+    const __global uchar *src, int srcPitch,
+    const __global float *basic, int basicPitch,
+#if TEMPORAL
+    const __global uchar *noisy_ring, int noisy_ring_pitch, int noisy_ring_slot_stride,
+    const __global float *basic_ring, int basic_ring_pitch, int basic_ring_slot_stride,
+    int ring_cursor, int ring_radius, const __global uchar *similar_frame_idx,
+#endif
+    int W, int H, const __global short *similar_coords,
+    const __global uchar *block_counts, __global float *accumulator, int accPitch,
+    __global float *weight_map, int wmapPitch, int block_step, int group_size,
+    float sigma_scaled, float tau_1d, int wiener,
+    __local float *stack, __local float *estimate, __local float *weights) {
+
+    const int rx = get_group_id(0) * block_step;
+    const int ry = get_group_id(1) * block_step;
+    const int ref_id = get_group_id(1) * get_num_groups(0) + get_group_id(0);
+    const int count = block_counts[ref_id];
+    if (count == 0) return;
+    const int base = ref_id * group_size;
+    const int line = get_local_id(0);
+    const int n = get_local_id(1);
+    const float sigma_sq = sigma_scaled * sigma_scaled;
+    float sum = 0.0f;
+
+    // Haarは8枚単位。最後の組の不足分はゼロで埋め、全員が同期に参加する。
+    for (int offset = 0; offset < count; offset += 8) {
+        __local float *tile = stack + offset * 64;
+        float noise[8] = { 0 };
+        float clean[8] = { 0 };
+        if (offset + n < count) {
+            const int idx = base + offset + n;
+            const int x = rx + similar_coords[2 * idx];
+            const int y = ry + similar_coords[2 * idx + 1] + line;
+            const __global uchar *input = src;
+            const __global float *guide = basic;
+            int pitch = srcPitch, guidePitch = basicPitch;
+#if TEMPORAL
+            const int back = similar_frame_idx[idx];
+            if (back > 0) {
+                const int slot = (ring_cursor + ring_radius - back) % ring_radius;
+                input = noisy_ring + slot * noisy_ring_slot_stride;
+                pitch = noisy_ring_pitch;
+                if (wiener) {
+                    guide = (const __global float *)((const __global uchar *)basic_ring + slot * basic_ring_slot_stride);
+                    guidePitch = basic_ring_pitch;
+                }
+            }
+#endif
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                noise[i] = read_pixel(input, pitch, x + i, y, W, H);
+                if (wiener) clean[i] = read_pixel_f32(guide, guidePitch, x + i, y, W, H);
+            }
+        }
+        transform_tile(tile, noise, n, line, 0);
+        if (wiener) transform_tile(estimate, clean, n, line, 0);
+
+        // 各スレッドが同一周波数の係数を8枚分受け持つ。
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            noise[i] = tile[tile_index(i, n, line)];
+            if (wiener) clean[i] = estimate[tile_index(i, n, line)];
+        }
+        float coeff[8], guide_coeff[8];
+        haar8(noise, coeff);
+        if (wiener) haar8(clean, guide_coeff);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            if (wiener) {
+                const float b2 = guide_coeff[i] * guide_coeff[i];
+                const float w = b2 / (b2 + sigma_sq);
+                sum += w * w;
+                coeff[i] *= w;
+            } else if (fabs(coeff[i]) <= tau_1d) {
+                coeff[i] = 0.0f;
+            } else {
+                sum += 1.0f;
+            }
+        }
+        ihaar8(coeff, noise);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) tile[tile_index(i, n, line)] = noise[i];
+        // 次の組でestimateを再利用する前に全員の読み出しを終える。
+        if (wiener) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // 重みは8枚ごとに分けず、全ブロックの係数から算出する。
+    weights[n * 8 + line] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (n == 0) {
+        #pragma unroll
+        for (int i = 1; i < 8; i++) sum += weights[i * 8 + line];
+        weights[line] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) total += weights[i];
+    const float wx = (total > 1e-12f) ? 1.0f / (sigma_sq * total) : 1.0f;
+
+    for (int offset = 0; offset < count; offset += 8) {
+        __local float *tile = stack + offset * 64;
+        float v[8];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, line, i)];
+        transform_tile(tile, v, n, line, 1);
+        if (offset + n >= count) continue;
+        const int idx = base + offset + n;
+#if TEMPORAL
+        if (similar_frame_idx[idx] != 0) continue;
+#endif
+        const int x = rx + similar_coords[2 * idx] + line;
+        const int y = ry + similar_coords[2 * idx + 1];
+        if (x < 0 || x >= W) continue;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int py = y + i;
+            if (py < 0 || py >= H) continue;
+            __global float *acc_row = (__global float *)((__global uchar *)accumulator + py * accPitch);
+            __global float *wmap_row = (__global float *)((__global uchar *)weight_map + py * wmapPitch);
+            const float pix_w = wx * c_kaiser[i * 8 + line];
+            atomic_add_global_float(&acc_row[x], v[i] * pix_w);
+            atomic_add_global_float(&wmap_row[x], pix_w);
+        }
+    }
+}
+
+__kernel void kernel_bm3d_basic(
+    const __global uchar *src, const int srcPitch,
+#if TEMPORAL
+    const __global uchar *noisy_ring, const int noisy_ring_pitch,
+    const int noisy_ring_slot_stride,
+    const int ring_cursor, const int ring_radius,
+#endif
+    const int W, const int H,
+    const __global short *similar_coords,
+#if TEMPORAL
+    const __global uchar *similar_frame_idx,
+#endif
+    const __global uchar *block_counts,
+    __global float *accumulator, const int accPitch,
+    __global float *weight_map,  const int wmapPitch,
+    const int block_step,
+    const float sigma_scaled, const float tau_1d) {
+
+    __local float stack[STACK_SIZE(GROUP_SIZE_BASIC)];
+    __local float weights[64];
+    filter_group(src, srcPitch, 0, 0,
+#if TEMPORAL
+        noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride,
+        0, 0, 0, ring_cursor, ring_radius, similar_frame_idx,
+#endif
+        W, H, similar_coords, block_counts, accumulator, accPitch,
+        weight_map, wmapPitch, block_step, GROUP_SIZE_BASIC, sigma_scaled, tau_1d, 0,
+        stack, 0, weights);
+}
+
 __kernel void kernel_bm3d_wiener(
     const __global uchar *src, const int srcPitch,
 #if TEMPORAL
@@ -715,7 +614,6 @@ __kernel void kernel_bm3d_wiener(
     const int ring_cursor, const int ring_radius,
 #endif
     const int W, const int H,
-    const int ref_count_x, const int ref_count_y,
     const __global short *similar_coords,
 #if TEMPORAL
     const __global uchar *similar_frame_idx,
@@ -723,123 +621,18 @@ __kernel void kernel_bm3d_wiener(
     const __global uchar *block_counts,
     __global float *accumulator, const int accPitch,
     __global float *weight_map,  const int wmapPitch,
-    const int block_step, const int group_size,
+    const int block_step,
     const float sigma_scaled) {
 
-    const int rgx = get_global_id(0);
-    const int rgy = get_global_id(1);
-    if (rgx >= ref_count_x || rgy >= ref_count_y) return;
-
-    const int rx = rgx * block_step;
-    const int ry = rgy * block_step;
-    const int ref_id = rgy * ref_count_x + rgx;
-    const int gcap = min(group_size, MAX_GROUP_SIZE_WIENER);
-
-    const int block_count = (int)block_counts[ref_id];
-    if (block_count == 0) return;
-
-    float noise_stack[MAX_GROUP_SIZE_WIENER][BLOCK_SIZE][BLOCK_SIZE];
-    float basic_stack[MAX_GROUP_SIZE_WIENER][BLOCK_SIZE][BLOCK_SIZE];
-
-    const int base = ref_id * gcap * 2;
-    for (int n = 0; n < block_count; n++) {
-        const int sx = (int)similar_coords[base + n * 2];
-        const int sy = (int)similar_coords[base + n * 2 + 1];
-        const __global uchar *noise_src = src;
-        int noise_pitch = srcPitch;
-        const __global float *basic_src = basic;
-        int basic_src_pitch = basicPitch;
+    __local float stack[STACK_SIZE(GROUP_SIZE)];
+    __local float estimate[STACK_SIZE(8)];
+    __local float weights[64];
+    filter_group(src, srcPitch, basic, basicPitch,
 #if TEMPORAL
-        const int sf = (int)similar_frame_idx[ref_id * gcap + n];
-        if (sf > 0) {
-            const int slot = (ring_cursor + ring_radius - sf) % ring_radius;
-            noise_src = noisy_ring + slot * noisy_ring_slot_stride;
-            noise_pitch = noisy_ring_pitch;
-            basic_src = (const __global float *)((const __global char *)basic_ring + slot * basic_ring_slot_stride);
-            basic_src_pitch = basic_ring_pitch;
-        }
+        noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride,
+        basic_ring, basic_ring_pitch, basic_ring_slot_stride, ring_cursor, ring_radius, similar_frame_idx,
 #endif
-        #pragma unroll 8
-        for (int j = 0; j < BLOCK_SIZE; j++) {
-            #pragma unroll 8
-            for (int i = 0; i < BLOCK_SIZE; i++) {
-                noise_stack[n][j][i] = read_pixel(noise_src, noise_pitch, rx + sx + i, ry + sy + j, W, H);
-                basic_stack[n][j][i] = read_pixel_f32(basic_src, basic_src_pitch, rx + sx + i, ry + sy + j, W, H);
-            }
-        }
-        dct2d(noise_stack[n]);
-        dct2d(basic_stack[n]);
-    }
-
-    const float sigma_sq = sigma_scaled * sigma_scaled;
-    float sumsqr_weights = 0.0f;
-
-    #pragma unroll 8
-    for (int j = 0; j < BLOCK_SIZE; j++) {
-        #pragma unroll 8
-        for (int i = 0; i < BLOCK_SIZE; i++) {
-            int left = block_count;
-            int k = 0;
-            while (left > 0) {
-                float noise_pipe[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-                float basic_pipe[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-                float tr_noise[8];
-                float tr_basic[8];
-                const int take = min(left, 8);
-                for (int n = 0; n < take; n++) {
-                    noise_pipe[n] = noise_stack[k * 8 + n][j][i];
-                    basic_pipe[n] = basic_stack[k * 8 + n][j][i];
-                }
-                haar8(noise_pipe, tr_noise);
-                haar8(basic_pipe, tr_basic);
-
-                float filt[8];
-                #pragma unroll 8
-                for (int n = 0; n < 8; n++) {
-                    const float b2 = tr_basic[n] * tr_basic[n];
-                    const float w  = b2 / (b2 + sigma_sq);
-                    sumsqr_weights += w * w;
-                    filt[n] = w * tr_noise[n];
-                }
-
-                float out_pipe[8];
-                ihaar8(filt, out_pipe);
-                for (int n = 0; n < take; n++) noise_stack[k * 8 + n][j][i] = out_pipe[n];
-                k++;
-                left -= 8;
-            }
-        }
-    }
-
-    // Group weight. Sumsqr_weights of zero would mean every Wiener
-    // coefficient was exactly zero - essentially no signal at all in
-    // any matched block. Fall back to 1.0 (preserves what little
-    // contribution this group makes).
-    const float wx = (sumsqr_weights > 1e-12f) ? (1.0f / (sigma_sq * sumsqr_weights)) : 1.0f;
-
-    for (int n = 0; n < block_count; n++) {
-        idct2d(noise_stack[n]);
-#if TEMPORAL
-        if (similar_frame_idx[ref_id * gcap + n] != 0) continue;
-#endif
-        const int sx = (int)similar_coords[base + n * 2];
-        const int sy = (int)similar_coords[base + n * 2 + 1];
-        #pragma unroll 8
-        for (int j = 0; j < BLOCK_SIZE; j++) {
-            const int py = ry + sy + j;
-            if (py < 0 || py >= H) continue;
-            __global float *acc_row  = (__global float *)((__global char *)accumulator + py * accPitch);
-            __global float *wmap_row = (__global float *)((__global char *)weight_map  + py * wmapPitch);
-            #pragma unroll 8
-            for (int i = 0; i < BLOCK_SIZE; i++) {
-                const int px = rx + sx + i;
-                if (px < 0 || px >= W) continue;
-                const float k_w = c_kaiser[j * BLOCK_SIZE + i];
-                const float pix_w = wx * k_w;
-                atomic_add_global_float(&acc_row[px],  noise_stack[n][j][i] * pix_w);
-                atomic_add_global_float(&wmap_row[px], pix_w);
-            }
-        }
-    }
+        W, H, similar_coords, block_counts, accumulator, accPitch,
+        weight_map, wmapPitch, block_step, GROUP_SIZE, sigma_scaled, 0.0f, 1,
+        stack, estimate, weights);
 }
-

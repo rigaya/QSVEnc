@@ -32,9 +32,7 @@
 #include "rgy_filter_denoise_bm3d.h"
 #include <cmath>
 
-// Block size is fixed at compile time -- the DCT-8 butterfly math in
-// the kernel only implements the 8-point variant. Group caps must
-// match MAX_GROUP_SIZE_BASIC / MAX_GROUP_SIZE_WIENER in the kernel.
+// DCTのブロック幅は8固定。各段のグループ上限はカーネルのビルド時に渡す。
 static const int BM3D_BLOCK_SIZE = 8;
 static const int BM3D_MAX_GROUP_SIZE_BASIC = 16;
 static const int BM3D_MAX_GROUP_SIZE_WIENER = 32;
@@ -128,8 +126,6 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
     }
 
     const int block_step = m_scratchBlockStep;
-    // Temporal mode caps group_size at MAX_GROUP_SIZE_TEMPORAL (16).
-    const int group_size = std::min(prm->bm3d.group_size, 16);
     const int bm_range   = prm->bm3d.bm_range;
     const int ref_count_x = (W + block_step - 1) / block_step;
     const int ref_count_y = (H + block_step - 1) / block_step;
@@ -180,7 +176,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
             m_bufSimilarCoords->mem(),
             m_bufSimilarFrameIdx->mem(),
             m_bufBlockCounts->mem(),
-            block_step, bm_range, group_size, dist_threshold);
+            block_step, bm_range, dist_threshold);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_match: %s.\n"), get_err_mes(err));
             return err;
@@ -190,20 +186,18 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
     // 1.2 Temporal basic collaborative filter.
     {
         RGYWorkSize local(8, 8);
-        RGYWorkSize global(ALIGN(ref_count_x, 8), ALIGN(ref_count_y, 8));
+        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * BM3D_BLOCK_SIZE);
         auto err = m_bm3d.get()->kernel("kernel_bm3d_basic").config(queue, local, global).launch(
             (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
             m_pastNoisyRing[planeIdx]->mem(), noisy_pitch, noisy_slot_stride,
             ring_cursor, ring_radius,
             W, H,
-            ref_count_x, ref_count_y,
             m_bufSimilarCoords->mem(),
             m_bufSimilarFrameIdx->mem(),
             m_bufBlockCounts->mem(),
             m_bufAccumulator->mem(), m_accPitch,
             m_bufWeightMap->mem(),   m_wmapPitch,
-            block_step, group_size,
-            sigma_scaled, tau_1d);
+            block_step, sigma_scaled, tau_1d);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_basic: %s.\n"), get_err_mes(err));
             return err;
@@ -248,7 +242,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
             m_bufSimilarCoords->mem(),
             m_bufSimilarFrameIdx->mem(),
             m_bufBlockCounts->mem(),
-            block_step, bm_range, group_size, dist_threshold_basic);
+            block_step, bm_range, dist_threshold_basic);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_match_basic: %s.\n"), get_err_mes(err));
             return err;
@@ -258,7 +252,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
     // 2.2 Temporal Wiener collaborative filter.
     {
         RGYWorkSize local(8, 8);
-        RGYWorkSize global(ALIGN(ref_count_x, 8), ALIGN(ref_count_y, 8));
+        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * BM3D_BLOCK_SIZE);
         auto err = m_bm3d.get()->kernel("kernel_bm3d_wiener").config(queue, local, global).launch(
             (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
             m_pastNoisyRing[planeIdx]->mem(), noisy_pitch, noisy_slot_stride,
@@ -266,14 +260,12 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
             m_pastBasicRing[planeIdx]->mem(), basic_pitch, basic_slot_stride,
             ring_cursor, ring_radius,
             W, H,
-            ref_count_x, ref_count_y,
             m_bufSimilarCoords->mem(),
             m_bufSimilarFrameIdx->mem(),
             m_bufBlockCounts->mem(),
             m_bufAccumulator->mem(), m_accPitch,
             m_bufWeightMap->mem(),   m_wmapPitch,
-            block_step, group_size,
-            sigma_scaled);
+            block_step, sigma_scaled);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_wiener: %s.\n"), get_err_mes(err));
             return err;
@@ -316,7 +308,6 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
     }
 
     const int block_step = m_scratchBlockStep;
-    const int group_size = m_scratchGroupSize;
     const int bm_range   = prm->bm3d.bm_range;
     const int ref_count_x = (W + block_step - 1) / block_step;
     const int ref_count_y = (H + block_step - 1) / block_step;
@@ -364,7 +355,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
             ref_count_x, ref_count_y,
             m_bufSimilarCoords->mem(),
             m_bufBlockCounts->mem(),
-            block_step, bm_range, group_size, dist_threshold);
+            block_step, bm_range, dist_threshold);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_match: %s.\n"), get_err_mes(err));
             return err;
@@ -373,18 +364,15 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
 
     // Step 1.2: hard-threshold collaborative filter + scatter.
     {
-        const int group_basic = std::min(group_size, BM3D_MAX_GROUP_SIZE_BASIC);
         RGYWorkSize local(8, 8);
-        RGYWorkSize global(ALIGN(ref_count_x, 8), ALIGN(ref_count_y, 8));
+        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * BM3D_BLOCK_SIZE);
         auto err = m_bm3d.get()->kernel("kernel_bm3d_basic").config(queue, local, global).launch(
             (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0], W, H,
-            ref_count_x, ref_count_y,
             m_bufSimilarCoords->mem(),
             m_bufBlockCounts->mem(),
             m_bufAccumulator->mem(), m_accPitch,
             m_bufWeightMap->mem(),   m_wmapPitch,
-            block_step, group_basic,
-            sigma_scaled, tau_1d);
+            block_step, sigma_scaled, tau_1d);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_basic: %s.\n"), get_err_mes(err));
             return err;
@@ -428,7 +416,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
             ref_count_x, ref_count_y,
             m_bufSimilarCoords->mem(),
             m_bufBlockCounts->mem(),
-            block_step, bm_range, group_size, dist_threshold_basic);
+            block_step, bm_range, dist_threshold_basic);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_match_basic: %s.\n"), get_err_mes(err));
             return err;
@@ -438,18 +426,16 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
     // Step 2.2: Wiener collaborative filter + scatter.
     {
         RGYWorkSize local(8, 8);
-        RGYWorkSize global(ALIGN(ref_count_x, 8), ALIGN(ref_count_y, 8));
+        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * BM3D_BLOCK_SIZE);
         auto err = m_bm3d.get()->kernel("kernel_bm3d_wiener").config(queue, local, global).launch(
             (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
             m_bufBasicEstimate->mem(),   m_basicPitch,
             W, H,
-            ref_count_x, ref_count_y,
             m_bufSimilarCoords->mem(),
             m_bufBlockCounts->mem(),
             m_bufAccumulator->mem(), m_accPitch,
             m_bufWeightMap->mem(),   m_wmapPitch,
-            block_step, group_size,
-            sigma_scaled);
+            block_step, sigma_scaled);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_wiener: %s.\n"), get_err_mes(err));
             return err;
@@ -618,10 +604,7 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         prm->bm3d.bm_range = clamp(prm->bm3d.bm_range, 1, 32);
         AddMessage(RGY_LOG_WARN, _T("bm_range should be in range of %d - %d.\n"), 1, 32);
     }
-    // V-BM3D temporal radius cap. Per-WI noise + basic stacks are
-    // capped at 16 entries in the temporal kernels to stay within the
-    // spatial-basic safe envelope (8 KB total per WI). Radius cap 4 =
-    // 4 past frames searched + current = 5-frame temporal window.
+    // 現在と最大4フレームの履歴を参照する。履歴番号のバッファは16枚分。
     if (prm->bm3d.radius < 0 || 4 < prm->bm3d.radius) {
         prm->bm3d.radius = clamp(prm->bm3d.radius, 0, 4);
         AddMessage(RGY_LOG_WARN, _T("radius should be in range of %d - %d.\n"), 0, 4);
@@ -653,10 +636,17 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
     if (!m_bm3d.get()
         || !prmPrev
         || RGY_CSP_BIT_DEPTH[prmPrev->frameOut.csp] != RGY_CSP_BIT_DEPTH[pParam->frameOut.csp]
+        || prmPrev->bm3d.group_size != prm->bm3d.group_size
         || (prmPrev->bm3d.radius > 0) != temporal_build) {
-        std::string options = strsprintf("-D Type=%s -D bit_depth=%d -D TEMPORAL=%d",
+        std::string options = strsprintf("-D Type=%s -D bit_depth=%d -D TEMPORAL=%d -D GROUP_SIZE=%d -D GROUP_SIZE_BASIC=%d",
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp] > 8 ? "ushort" : "uchar",
-            RGY_CSP_BIT_DEPTH[prm->frameOut.csp], temporal_build ? 1 : 0);
+            RGY_CSP_BIT_DEPTH[prm->frameOut.csp], temporal_build ? 1 : 0,
+            prm->bm3d.group_size, std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_BASIC));
+        // float加算の対応可否はカーネル側の機能マクロで判定し、未対応ならCASを使う。
+        const RGYOpenCLDevice device(m_cl->queue().devid());
+        if (device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics")) {
+            options += " -cl-std=CL2.0";
+        }
         m_bm3d.set(m_cl->buildResourceAsync(_T("RGY_FILTER_DENOISE_BM3D_CL"), _T("EXE_DATA"), options.c_str()));
     }
 
