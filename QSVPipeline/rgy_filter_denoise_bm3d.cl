@@ -254,30 +254,36 @@ static inline float read_pixel_f32(const __global float *src, int srcPitch, int 
 #define BM3D_PACKED_DOT 0
 #endif
 
-// 8bit原画の連続する4候補を、4バイト境界から3ワードで読む。
+// 8bit原画の連続する8候補を4バイト境界から読む。内積非対応時は4候補分でよい。
 #if bit_depth == 8
-static inline uint3 match_words(const __global uchar *row, int pitch, int x, int W) {
-    if ((pitch & 3) == 0 && x >= 0 && x + 11 < W) {
-        return vload3(0, (const __global uint *)(row + x));
+static inline uint4 match_words(const __global uchar *row, int pitch, int x, int W) {
+    const int bytes = BM3D_PACKED_DOT ? 16 : 12;
+    if ((pitch & 3) == 0 && x >= 0 && x + bytes <= W) {
+        const __global uint *p = (const __global uint *)(row + x);
+        return BM3D_PACKED_DOT ? vload4(0, p) : (uint4)(vload3(0, p), 0u);
     }
     uchar16 p = 0;
     #pragma unroll
-    for (int i = 0; i < 11; i++) p[i] = row[clamp(x + i, 0, W - 1)];
-    return as_uint4(p).xyz;
+    for (int i = 0; i < bytes - 1; i++) p[i] = row[clamp(x + i, 0, W - 1)];
+    return as_uint4(p);
 }
 #endif
 
 #if BM3D_PACKED_DOT
 // SSD = 参照の二乗和 + 候補の二乗和 - 2×内積。参照の二乗和は行ごとに使い回す。
-static inline uint4 match_ssd_row(uint2 ref, uint ref_sq, uint3 words) {
-    uint4 sum = ref_sq;
+static inline uint8 match_ssd_row(uint2 ref, uint ref_sq, uint4 words) {
+    uint8 sum;
     #pragma unroll
-    for (int k = 0; k < 2; k++) {
-        #pragma unroll
-        for (int c = 0; c < 4; c++) {
-            const uint pix = (c == 0) ? words[k] : (words[k] >> (8 * c)) | (words[k + 1] << (32 - 8 * c));
-            sum[c] += dot_4x8packed_uu_uint(pix, pix) - 2u * dot_4x8packed_uu_uint(ref[k], pix);
-        }
+    for (int c = 0; c < 4; c++) {
+        const uint3 p = (c == 0) ? words.xyz : (words.xyz >> (8 * c)) | (words.yzw << (32 - 8 * c));
+        // 4画素ずれた2候補で中央4画素の二乗和を共有する。
+        const uint mid = dot_4x8packed_uu_uint(p.y, p.y);
+        const uint sq0 = dot_4x8packed_uu_uint(p.x, p.x) + mid;
+        const uint sq1 = mid + dot_4x8packed_uu_uint(p.z, p.z);
+        const uint prod0 = dot_4x8packed_uu_uint(ref.x, p.x) + dot_4x8packed_uu_uint(ref.y, p.y);
+        const uint prod1 = dot_4x8packed_uu_uint(ref.x, p.y) + dot_4x8packed_uu_uint(ref.y, p.z);
+        sum[c] = ref_sq + sq0 - 2u * prod0;
+        sum[c + 4] = ref_sq + sq1 - 2u * prod1;
     }
     return sum;
 }
@@ -304,7 +310,7 @@ static inline float16 match_pixels(const __global uchar *row, int pitch, int x, 
         pixels.s89a = vload3(0, p + 8);
 #if bit_depth == 8
     } else if (!guide) {
-        const uint3 words = match_words(row, pitch, x, W);
+        const uint4 words = match_words(row, pitch, x, W);
         pixels.lo = convert_float8(as_uchar8(words.xy));
         pixels.s89ab = convert_float4(as_uchar4(words.z));
 #endif
@@ -334,8 +340,9 @@ static inline void match_group(
     const int ry = rgy * block_step;
     const int ref_id = rgy * ref_count_x + rgx;
     const int packed = bit_depth == 8 && !guide;
-    // 32枚設定で参照64画素と上位候補を同時に保持すると退避が増えるため、必要な行だけ読む。
-    const int cache_ref = gcap <= 16;
+    const int candidates = packed && BM3D_PACKED_DOT ? 8 : 4;
+    // 上位候補の保持でレジスタが不足する場合、途中打ち切りまでに使う参照行を優先する。
+    const int cache_rows = (packed || gcap <= 8) ? 8 : (gcap <= 16 ? 4 : 1);
     float8 ref[8];
 #if BM3D_PACKED_DOT
     uint2 ref_words[8];
@@ -343,7 +350,7 @@ static inline void match_group(
 #endif
     #pragma unroll
     for (int j = 0; j < 8; j++) {
-        if (cache_ref) ref[j] = match_reference(src, srcPitch, rx, ry + j, W, H, guide);
+        if (j < cache_rows) ref[j] = match_reference(src, srcPitch, rx, ry + j, W, H, guide);
 #if BM3D_PACKED_DOT
         if (packed) {
             const uint2 v = as_uint2(convert_uchar8(ref[j]));
@@ -376,22 +383,23 @@ static inline void match_group(
         }
 #endif
         for (int wy = -bm_range; wy <= bm_range; wy++) {
-            for (int wx = first; wx <= bm_range; wx += 4) {
-                // 各行のSSDは非負。4候補とも閾値または現在の最下位を超えたら残りを省く。
+            for (int wx = first; wx <= bm_range; wx += candidates) {
+                // 各行のSSDは非負。全候補が閾値または現在の最下位を超えたら残りを省く。
                 const int x = rx + wx;
-                float4 dist = 0.0f;
+                float8 dist = 0.0f;
 #if BM3D_PACKED_DOT
                 if (packed) {
                     const uint limit = min((uint)threshold, positions[gcap - 1] >> 17);
-                    uint4 sum = 0;
+                    uint8 sum = 0;
                     #pragma unroll
                     for (int j = 0; j < 8; j++) {
                         const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
-                        sum += match_ssd_row(ref_words[j], ref_sq[j], match_words(row, pitch, x, W));
+                        const uint4 words = match_words(row, pitch, x, W);
+                        sum += match_ssd_row(ref_words[j], ref_sq[j], words);
                         if ((j == 1 || j == 4) && all(sum > limit)) break;
                     }
                     if (all(sum > limit)) continue;
-                    dist = convert_float4(sum);
+                    dist = convert_float8(sum);
                 } else
 #endif
                 {
@@ -401,18 +409,18 @@ static inline void match_group(
                     for (int j = 0; j < 8; j++) {
                         const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
                         const float16 pixels = match_pixels(row, pitch, x, W, guide);
-                        const float8 r = cache_ref ? ref[j] : match_reference(src, srcPitch, rx, ry + j, W, H, guide);
+                        const float8 r = j < cache_rows ? ref[j] : match_reference(src, srcPitch, rx, ry + j, W, H, guide);
                         #pragma unroll
                         for (int i = 0; i < 8; i++) {
                             const float4 diff = r[i] - (float4)(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
-                            dist += diff * diff;
+                            dist.lo += diff * diff;
                         }
-                        if ((j == 0 || j == 3) && all(dist > limit)) break;
+                        if ((j == 0 || j == 3) && all(dist.lo > limit)) break;
                     }
-                    if (all(dist > limit)) continue;
+                    if (all(dist.lo > limit)) continue;
                 }
                 #pragma unroll
-                for (int c = 0; c < 4; c++) {
+                for (int c = 0; c < candidates; c++) {
                     const float d = dist[c];
                     if (wx + c < -bm_range || wx + c > bm_range || d > threshold) continue;
                     // 下位17bitは探索順（履歴3bit、縦横各7bit）。同距離は先着優先。
@@ -548,7 +556,7 @@ static inline void filter_group(
     const __global uchar *block_counts, __global float *accumulator, int accPitch,
     __global float *weight_map, int wmapPitch, int block_step, int group_size,
     float sigma_scaled, float tau_1d, int wiener,
-    __local float *stack, __local float *estimate, __local float *weights) {
+    __local float *stack, __local float *restore_tile, __local float *weights) {
 
     const int rx = get_group_id(0) * block_step;
     const int ry = get_group_id(1) * block_step;
@@ -561,9 +569,12 @@ static inline void filter_group(
     const float sigma_sq = sigma_scaled * sigma_scaled;
     float sum = 0.0f;
 
+    // 8枚ずつ2組のタイルを交互に使う。再利用までに別の組の変換で必ず同期する。
+    // 17枚以上のWienerで上書きされる組だけ、逆変換まで各スレッドで保持する。
+    float8 first, second;
     // Haarは8枚単位。最後の組の不足分はゼロで埋め、全員が同期に参加する。
     for (int offset = 0; offset < count; offset += 8) {
-        __local float *tile = stack + offset * 64;
+        __local float *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
         float noise[8] = { 0 };
         float clean[8] = { 0 };
         if (offset + n < count) {
@@ -592,13 +603,15 @@ static inline void filter_group(
             }
         }
         transform_tile(tile, noise, n, line, 0);
-        if (wiener) transform_tile(estimate, clean, n, line, 0);
-
         // 各スレッドが同一周波数の係数を8枚分受け持つ。
         #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            noise[i] = tile[tile_index(i, n, line)];
-            if (wiener) clean[i] = estimate[tile_index(i, n, line)];
+        for (int i = 0; i < 8; i++) noise[i] = tile[tile_index(i, n, line)];
+        if (wiener) {
+            // 原画の係数を読み終えてから、同じタイルで推定画像を変換する。
+            barrier(CLK_LOCAL_MEM_FENCE);
+            transform_tile(tile, clean, n, line, 0);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) clean[i] = tile[tile_index(i, n, line)];
         }
         float coeff[8], guide_coeff[8];
         haar8(noise, coeff);
@@ -616,10 +629,14 @@ static inline void filter_group(
                 sum += 1.0f;
             }
         }
-        // 次の組でestimateを再利用する前に、原画のtransform_tile内で必ず同期する。
         ihaar8(coeff, noise);
-        #pragma unroll
-        for (int i = 0; i < 8; i++) tile[tile_index(i, n, line)] = noise[i];
+        if (group_size > 16 && offset + 16 < count) {
+            if (offset == 0) first = vload8(0, noise);
+            else second = vload8(0, noise);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) tile[tile_index(i, n, line)] = noise[i];
+        }
     }
 
     // 重みは8枚ごとに分けず、全ブロックの係数から算出する。
@@ -637,7 +654,16 @@ static inline void filter_group(
     const float wx = (total > 1e-12f) ? 1.0f / (sigma_sq * total) : 1.0f;
 
     for (int offset = 0; offset < count; offset += 8) {
-        __local float *tile = stack + offset * 64;
+        __local float *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
+        if (group_size > 16 && offset + 16 < count) {
+            // 保存分を専用タイルで逆変換する。2組目は前の列読み出し完了を待つ。
+            tile = restore_tile;
+            const float8 saved = (offset == 0) ? first : second;
+            if (offset != 0) barrier(CLK_LOCAL_MEM_FENCE);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) tile[tile_index(i, n, line)] = saved[i];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
         float v[8];
         #pragma unroll
         for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, line, i)];
@@ -716,8 +742,8 @@ __kernel void kernel_bm3d_wiener(
     const int block_step,
     const float sigma_scaled) {
 
-    __local float stack[STACK_SIZE(GROUP_SIZE)];
-    __local float estimate[STACK_SIZE(8)];
+    __local float stack[STACK_SIZE((GROUP_SIZE > 16 ? 16 : GROUP_SIZE))];
+    __local float restore_tile[STACK_SIZE(8)];
     __local float weights[64];
     filter_group(src, srcPitch, basic, basicPitch,
 #if TEMPORAL
@@ -726,5 +752,5 @@ __kernel void kernel_bm3d_wiener(
 #endif
         W, H, similar_coords, block_counts, accumulator, accPitch,
         weight_map, wmapPitch, block_step, GROUP_SIZE, sigma_scaled, 0.0f, 1,
-        stack, estimate, weights);
+        stack, restore_tile, weights);
 }
