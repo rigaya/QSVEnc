@@ -1205,7 +1205,7 @@ RGY_ERR RGYFilterDegrain::attachAnalysisData(const RGYFrameInfo *sourceFrame, RG
     return RGY_ERR_NONE;
 }
 
-RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo &planeCur, const std::array<RGYFrameInfo, RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS> &refPlanes,
+RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, const RGYFrameInfo &planeCur, const std::array<RGYFrameInfo, RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS> &refPlanes,
     RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events) {
     auto prm = std::dynamic_pointer_cast<RGYFilterParamDegrain>(m_param);
     if (!prm) {
@@ -1345,13 +1345,22 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo &p
     std::array<RGYCLBuf*, RGY_DEGRAIN_MAX_LEVEL1_LUMA_FRAMES> level1Planes = {};
     std::array<RGYDegrainLevel1LumaKey, RGY_DEGRAIN_MAX_LEVEL1_LUMA_FRAMES> requestedKeys = {};
     bool useLevel1Cache = refs == 2 && prm->degrain.pel == 1
-        && useAnalysisLumaCache() && !m_lastAnalysisUsedSearchLuma;
+        && useAnalysisLumaCache();
     // queueを変更した呼出側は、従来どおり旧queueのreader完了を保証する。異queueのhitは使わない。
     if (m_analysis.lumaLevel1CacheQueue != nullptr && m_analysis.lumaLevel1CacheQueue != queue.get()) {
         m_analysis.invalidateLevel1LumaCache();
     }
     for (int i = 0; i < level1FrameCount; i++) {
-        requestedKeys[i] = degrainOwnedAnalysisLumaKey(m_analysis, level0Planes[i]);
+        if (useLevel1Cache && m_lastAnalysisUsedSearchLuma) {
+            // 添付探索Yは入力キャッシュの保持中は不変。再利用されるGPUアドレスや入力IDではなく、
+            // resolveFrameSetと同じ内部連番で識別し、内部生成Yとはスロット番号を分ける。
+            const int delta = i == 0 ? 0 : (i == 1 + rgy_degrain_ref_index(1, false) ? 1 : -1);
+            const int ref = currentFrame + delta;
+            const int frame = (ref >= 0 && ref < m_inputCount) ? ref : currentFrame;
+            requestedKeys[i] = { (int)m_analysis.analysisLuma.size() + cacheIndex(frame), (uint64_t)frame + 1, m_analysis.lumaLevel1Epoch };
+        } else {
+            requestedKeys[i] = degrainOwnedAnalysisLumaKey(m_analysis, level0Planes[i]);
+        }
         useLevel1Cache = useLevel1Cache && requestedKeys[i].valid();
         level1Planes[i] = m_analysis.lumaLevel1[i].get();
     }
@@ -1359,7 +1368,7 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo &p
     if (useLevel1Cache && m_analysis.lumaLevel1CacheQueue != queue.get()
         && (queue.getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE)) useLevel1Cache = false;
     if (!useLevel1Cache) {
-        // 外部探索Y・生Y・別設定のscratch上書きで、以前の半解像度keyを残さない。
+        // 生Y・別設定のscratch上書きで、以前の半解像度keyを残さない。
         m_analysis.invalidateLevel1LumaCache();
     } else {
         m_analysis.lumaLevel1CacheQueue = queue.get();
@@ -1838,7 +1847,7 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo &p
     return RGY_ERR_NONE;
 }
 
-RGY_ERR RGYFilterDegrain::prepareAnalysisState(const RGYFilterDegrainFrameSet &frames, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events) {
+RGY_ERR RGYFilterDegrain::prepareAnalysisState(const RGYFilterDegrainFrameSet &frames, int currentFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events) {
     const int requiredDelta = std::min(RGY_DEGRAIN_MAX_DELTA, std::max(1, m_analysis.layout.temporalDirections / 2));
     m_lastAnalysisUsedSearchLuma = false;
     m_lastAnalysisIncludedChroma = false;
@@ -1938,7 +1947,7 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisState(const RGYFilterDegrainFrameSet &f
             }
         }
     }
-    const auto motionSearchErr = prepareAnalysisStateMotionSearch(planeCur, refPlanes, queue, analysisWaitEvents);
+    const auto motionSearchErr = prepareAnalysisStateMotionSearch(currentFrame, planeCur, refPlanes, queue, analysisWaitEvents);
     if (motionSearchErr != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("degrain motion search analysis failed: %s.\n"), get_err_mes(motionSearchErr));
         return motionSearchErr;
@@ -2003,13 +2012,13 @@ RGY_ERR RGYFilterDegrain::prepareFallbackAnalysisState(const RGYFilterDegrainPro
         }
         analysisFrames = resolveAnalysisFrameSet(currentFrame);
     }
-    return prepareAnalysisState(analysisFrames, queue, wait_events);
+    return prepareAnalysisState(analysisFrames, currentFrame, queue, wait_events);
 }
 
 RGY_ERR RGYFilterDegrain::runAnalyzeMode(const RGYFilterDegrainProcessFrameSet &frames, const int currentFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
     RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     clearFrameAnalysisData();
-    auto err = prepareAnalysisState(frames.analysis, queue, wait_events);
+    auto err = prepareAnalysisState(frames.analysis, currentFrame, queue, wait_events);
     if (err != RGY_ERR_NONE) {
         return err;
     }
