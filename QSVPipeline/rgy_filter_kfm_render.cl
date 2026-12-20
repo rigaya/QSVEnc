@@ -772,7 +772,7 @@ __kernel void kernel_kfm_remove_combe_binomial(
 __kernel void kernel_kfm_clean_super_cached(
     __global uchar *dstY, __global uchar *dstU, __global uchar *dstV,
     int pitchY, int pitchU, int pitchV, int widthPairs, int height,
-    __global const uchar4 *first, __global const uchar4 *second, int parity) {
+    __global const uchar4 *first, int firstOffset, __global const uchar4 *second, int secondOffset, int parity) {
     const int tx = get_global_id(0);
     const int ty = get_global_id(1);
     if (tx >= widthPairs || ty >= height + height / 2) return;
@@ -785,10 +785,10 @@ __kernel void kernel_kfm_clean_super_cached(
     uchar2 v = (uchar2)0;
     if (x && y) {
         const int pos = base + (y - 1) * (widthPairs >> chroma) + x - 1;
-        const uchar4 a = first[pos];
+        const uchar4 a = first[firstOffset + pos];
         v = parity ? a.zw : a.xy;
         if (second) {
-            const uchar4 b = second[pos];
+            const uchar4 b = second[secondOffset + pos];
             v = max(v, parity ? b.xy : b.zw);
         }
     }

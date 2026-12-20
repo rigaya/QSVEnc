@@ -411,7 +411,8 @@ protected:
         std::shared_ptr<RGYCLFrame> paddedFrame;
         std::shared_ptr<RGYCLFrame> sourceFrame;
         RGYOpenCLEvent readyEvent;
-        std::unique_ptr<RGYCLBuf> clean;
+        std::shared_ptr<RGYCLBuf> clean;
+        int cleanOffset = 0; // uchar4単位
         RGYOpenCLEvent cleanReady;
         cl_mem_flags flags;
 
@@ -695,6 +696,8 @@ protected:
         RGYOpenCLQueue& queue, RGYOpenCLEvent *event);
     std::unique_ptr<RGYKFM::KFMAnalyze> m_analyzer;
     std::shared_ptr<RGYCLSharedFramePool> m_kfmFramePool;
+    std::shared_ptr<RGYCLBuf> m_cleanSlab;
+    int m_cleanSlabUsed = 0;
     std::deque<std::shared_ptr<KfmSourceSlot>> m_kfmSourceSlotFree;
     std::deque<std::shared_ptr<KfmSourceSlot>> m_kfmSourceSlotRetired;
     std::deque<KfmCachedSource> m_sourceCache;

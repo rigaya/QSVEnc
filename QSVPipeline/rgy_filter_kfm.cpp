@@ -1114,6 +1114,8 @@ void RGYFilterKfm::clearKfmSourceSlotPool(bool wait) {
     }
     m_kfmSourceSlotRetired.clear();
     m_kfmSourceSlotFree.clear();
+    m_cleanSlab.reset();
+    m_cleanSlabUsed = 0;
 }
 
 void RGYFilterKfm::trimSourceCache(RGYOpenCLQueue &queue) {
@@ -4668,7 +4670,19 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
         if (cacheClean && slot && !slot->cleanReady() && csp == RGY_CSP_YV12
             && frame.width >= 16 && frame.height >= 16 && !(frame.width & 7) && !(frame.height & 7)
             && src[pair]->sourceIndex == center.sourceIndex - 1 && src[pair + 2]->sourceIndex == center.sourceIndex + 1) {
-            if (!slot->clean) slot->clean = m_cl->createBuffer((size_t)sizeY * 3 / 2 * sizeof(cl_uchar4), CL_MEM_READ_WRITE);
+            // 入力スロットごとに範囲を固定し、サブバッファを作らず8枚分を一括確保する。
+            if (!slot->clean) {
+                const int elements = sizeY * 3 / 2;
+                if (!m_cleanSlab || (size_t)(m_cleanSlabUsed + elements) * sizeof(cl_uchar4) > m_cleanSlab->size()) {
+                    m_cleanSlab = m_cl->createBuffer((size_t)elements * sizeof(cl_uchar4) * 8, CL_MEM_READ_WRITE);
+                    m_cleanSlabUsed = 0;
+                }
+                if (m_cleanSlab) {
+                    slot->clean = m_cleanSlab;
+                    slot->cleanOffset = m_cleanSlabUsed;
+                    m_cleanSlabUsed += elements;
+                }
+            }
             if (slot->clean) clean = slot->clean->mem();
         }
         for (int iplane = 0; iplane < targetPlanes; iplane++) {
@@ -4719,7 +4733,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
                     countParity,
                     pixelStep, pixelOffset,
                     threshMove, threshShima, threshShima * 3, cleanThresh,
-                    clean, iplane ? sizeY + (iplane - 1) * (sizeY / 4) : 0);
+                    clean, (clean ? slot->cleanOffset : 0) + (iplane ? sizeY + (iplane - 1) * (sizeY / 4) : 0));
                 if (sts != RGY_ERR_NONE) {
                     AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_analyze_count_cmflags_clean (pair %d, plane %d): %s.\n"), pair, iplane, get_err_mes(sts));
                     return sts;
@@ -6582,7 +6596,7 @@ RGY_ERR RGYFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int fir
         auto sts = m_programs[KFM_PROG_RENDER].get()->kernel("kernel_kfm_clean_super_cached")
             .config(queue, RGYWorkSize(32, 8), RGYWorkSize(dy.width / 2, dy.height * 3 / 2), waits, &prevEvent)
             .launch((cl_mem)dy.ptr[0], (cl_mem)du.ptr[0], (cl_mem)dv.ptr[0], dy.pitch[0], du.pitch[0], dv.pitch[0],
-                dy.width / 2, dy.height, first->clean->mem(), second, firstSuperField & 1);
+                dy.width / 2, dy.height, first->clean->mem(), first->cleanOffset, second, last->cleanOffset, firstSuperField & 1);
         if (sts != RGY_ERR_NONE) return sts;
     }
     const int remainingPlanes = first && last ? 0 : targetPlanes;
