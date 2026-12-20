@@ -76,3 +76,27 @@ __kernel void kernel_kfm_padv_inplace(
     topDst[0] = topSrc[0];
     bottomDst[0] = bottomSrc[0];
 }
+
+// Yの下にUとVを横並びにした仮想画像として、入力コピーと上下の反転余白をまとめて書き込む。
+__kernel void kernel_kfm_copy_pad(
+    __global uchar *dy, __global uchar *du, __global uchar *dv, int py, int pu, int pv,
+    __global const uchar *sy, __global const uchar *su, __global const uchar *sv, int qy, int qu, int qv,
+    int width16, int height, int vpad) {
+    const int x = get_global_id(0);
+    const int y = get_global_id(1);
+    if (x >= width16 || y >= height + height / 2) return;
+    const int chroma = y >= height;
+    const int isV = chroma && x >= width16 / 2;
+    const int col = isV ? x - width16 / 2 : x;
+    const int row = chroma ? y - height : y;
+    const int rows = height >> chroma;
+    const int margin = vpad >> chroma;
+    const int srcPitch = chroma ? (isV ? qv : qu) : qy;
+    const int dstPitch = chroma ? (isV ? pv : pu) : py;
+    __global const uchar *src = chroma ? (isV ? sv : su) : sy;
+    __global uchar *dst = chroma ? (isV ? dv : du) : dy;
+    const uint4 val = ((__global const uint4 *)(src + row * srcPitch))[col];
+    ((__global uint4 *)(dst + (row + margin) * dstPitch))[col] = val;
+    if (row < margin) ((__global uint4 *)(dst + (margin - 1 - row) * dstPitch))[col] = val;
+    if (row >= rows - margin) ((__global uint4 *)(dst + (margin + 2 * rows - 1 - row) * dstPitch))[col] = val;
+}

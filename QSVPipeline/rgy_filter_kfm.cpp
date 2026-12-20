@@ -1987,7 +1987,21 @@ RGY_ERR RGYFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, RGYOpenCLQueue
     }
     entry.frame = entry.slot->sourceFrame;
     entry.paddedFrame = entry.slot->paddedFrame;
-    auto sts = m_cl->copyFrame(&entry.frame->frame, frame, nullptr, queue, wait_events, &entry.event, RGYFrameCopyMode::FRAME, "kfm.source_cache");
+    auto& padded = entry.paddedFrame->frame;
+    const bool copyPad = frame->csp == RGY_CSP_YV12 && frame->mem_type == RGY_MEM_TYPE_GPU
+        && !frame->singleAlloc && !padded.singleAlloc && frame->height >= KFM_SOURCE_VPAD
+        && !(frame->width & 31) && !(frame->height & 1) && m_programs[KFM_PROG_PAD].get()
+        && !((frame->pitch[0] | frame->pitch[1] | frame->pitch[2] | padded.pitch[0] | padded.pitch[1] | padded.pitch[2]) & 15);
+    auto sts = RGY_ERR_NONE;
+    if (copyPad) {
+        sts = m_programs[KFM_PROG_PAD].get()->kernel("kernel_kfm_copy_pad").config(queue, RGYWorkSize(32, 8),
+            RGYWorkSize(frame->width / 16, frame->height * 3 / 2), wait_events, &entry.event).launch(
+            (cl_mem)padded.ptr[0], (cl_mem)padded.ptr[1], (cl_mem)padded.ptr[2], padded.pitch[0], padded.pitch[1], padded.pitch[2],
+            (cl_mem)frame->ptr[0], (cl_mem)frame->ptr[1], (cl_mem)frame->ptr[2], frame->pitch[0], frame->pitch[1], frame->pitch[2],
+            frame->width / 16, frame->height, KFM_SOURCE_VPAD);
+    } else {
+        sts = m_cl->copyFrame(&entry.frame->frame, frame, nullptr, queue, wait_events, &entry.event, RGYFrameCopyMode::FRAME, "kfm.source_cache");
+    }
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to cache KFM source frame: %s.\n"), get_err_mes(sts));
         return sts;
@@ -2002,14 +2016,20 @@ RGY_ERR RGYFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, RGYOpenCLQueue
         return sts;
     }
 
-    auto padWaitEvents = wait_events;
-    if (cachedEntry.event() != nullptr) {
-        padWaitEvents.push_back(cachedEntry.event);
-    }
-    sts = padSourceFrame(&cachedEntry.paddedFrame->frame, &cachedEntry.frame->frame, queue, padWaitEvents, &cachedEntry.paddedEvent, true);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to pad KFM source frame: %s.\n"), get_err_mes(sts));
-        return sts;
+    if (copyPad) {
+        cachedEntry.paddedEvent = cachedEntry.event;
+        copyFramePropWithoutRes(&padded, &cachedEntry.frame->frame);
+        padded.picstruct = RGY_PICSTRUCT_FRAME;
+    } else {
+        auto padWaitEvents = wait_events;
+        if (cachedEntry.event() != nullptr) {
+            padWaitEvents.push_back(cachedEntry.event);
+        }
+        sts = padSourceFrame(&cachedEntry.paddedFrame->frame, &cachedEntry.frame->frame, queue, padWaitEvents, &cachedEntry.paddedEvent, true);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to pad KFM source frame: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
     }
     writeFrameInfoDump("source-pad", &cachedEntry.paddedFrame->frame);
 
