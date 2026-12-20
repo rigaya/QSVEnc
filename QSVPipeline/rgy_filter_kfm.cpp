@@ -2858,7 +2858,15 @@ RGY_ERR RGYFilterKfm::runUcfNoisePreprocessFromSource(const RGYFrameInfo *pInput
     const bool interleavedUV = kfmCspHasInterleavedUV(pInputFrame->csp);
     const auto chromaFmt = RGY_CSP_CHROMA_FORMAT[pInputFrame->csp];
     const int fieldParity = parity & 1;
+    // 順序付きキューでは最後のプレーンの完了を待てば全プレーンの書き込みが完了している。
+    cl_command_queue_properties properties = 0;
+    const bool inOrder = clGetCommandQueueInfo(queue.get(), CL_QUEUE_PROPERTIES, sizeof(properties), &properties, nullptr) == CL_SUCCESS
+        && !(properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE);
+    int lastPlane = planes - 1;
+    while (lastPlane > 0 && (!getPlane(pInputFrame, (RGY_PLANE)lastPlane).ptr[0]
+        || !getPlane(pGaussFrame, (RGY_PLANE)lastPlane).ptr[0])) lastPlane--;
     RGYOpenCLEvent prevEvent;
+    bool firstPlane = true;
     for (int iplane = 0; iplane < planes; iplane++) {
         const auto planeType = (RGY_PLANE)iplane;
         const auto src = getPlane(pInputFrame, planeType);
@@ -2896,7 +2904,7 @@ RGY_ERR RGYFilterKfm::runUcfNoisePreprocessFromSource(const RGYFrameInfo *pInput
                 return sts;
             }
         }
-        const auto waitHere = (iplane == 0)
+        const auto waitHere = firstPlane
             ? wait_events
             : (prevEvent() != nullptr ? std::vector<RGYOpenCLEvent>{ prevEvent } : std::vector<RGYOpenCLEvent>());
         // 微小なcrop補正を含む既存テーブルとV/H各段の丸めを維持する。
@@ -2906,7 +2914,7 @@ RGY_ERR RGYFilterKfm::runUcfNoisePreprocessFromSource(const RGYFrameInfo *pInput
         }
         RGYOpenCLEvent planeEvent;
         auto err = m_programs[KFM_PROG_UCF].get()->kernel(interleavedUVPlane ? "kernel_kfm_ucf_preprocess_uv" : "kernel_kfm_ucf_preprocess")
-            .config(queue, RGYWorkSize(32, 4), RGYWorkSize(divCeil(dst.width, 4), dst.height), waitHere, &planeEvent)
+            .config(queue, RGYWorkSize(32, 4), RGYWorkSize(divCeil(dst.width, 4), dst.height), waitHere, (!inOrder || iplane == lastPlane) ? &planeEvent : nullptr)
             .launch((cl_mem)dst.ptr[0], dst.pitch[0], (cl_mem)src.ptr[0], src.pitch[0],
                 dst.width, dst.height, srcXOffset, srcYOffset, srcYStep,
                 progV.offset->mem(), progV.coeff->mem(),
@@ -2916,6 +2924,7 @@ RGY_ERR RGYFilterKfm::runUcfNoisePreprocessFromSource(const RGYFrameInfo *pInput
             AddMessage(RGY_LOG_ERROR, _T("UCF融合前処理に失敗 (plane %d): %s.\n"), iplane, get_err_mes(err));
             return err;
         }
+        firstPlane = false;
         prevEvent = planeEvent;
     }
 
