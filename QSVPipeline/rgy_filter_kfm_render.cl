@@ -766,3 +766,33 @@ __kernel void kernel_kfm_remove_combe_binomial(
         kfm_store_pixel(dst, dstPitch, sx, y, v);
     }
 }
+
+// FMCountの判定値から直接スーパー画像を生成する。Yの後ろにU、Vの順で格納し、
+// 直接計算と同じく各面の先頭行と先頭列はゼロにする。
+__kernel void kernel_kfm_clean_super_cached(
+    __global uchar *dstY, __global uchar *dstU, __global uchar *dstV,
+    int pitchY, int pitchU, int pitchV, int widthPairs, int height,
+    __global const uchar4 *first, __global const uchar4 *second, int parity) {
+    const int tx = get_global_id(0);
+    const int ty = get_global_id(1);
+    if (tx >= widthPairs || ty >= height + height / 2) return;
+    const int chroma = ty >= height;
+    const int isV = chroma && tx >= widthPairs / 2;
+    const int x = isV ? tx - widthPairs / 2 : tx;
+    const int y = chroma ? ty - height : ty;
+    const int sizeY = widthPairs * height;
+    const int base = chroma ? sizeY + isV * (sizeY / 4) : 0;
+    uchar2 v = (uchar2)0;
+    if (x && y) {
+        const int pos = base + (y - 1) * (widthPairs >> chroma) + x - 1;
+        const uchar4 a = first[pos];
+        v = parity ? a.zw : a.xy;
+        if (second) {
+            const uchar4 b = second[pos];
+            v = max(v, parity ? b.xy : b.zw);
+        }
+    }
+    __global uchar *dst = chroma ? (isV ? dstV : dstU) : dstY;
+    const int pitch = chroma ? (isV ? pitchV : pitchU) : pitchY;
+    vstore2(v, x, dst + y * pitch);
+}

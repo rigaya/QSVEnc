@@ -994,6 +994,7 @@ std::shared_ptr<RGYFilterKfm::KfmSourceSlot> RGYFilterKfm::acquireKfmSourceSlot(
         auto slot = std::move(*pooled);
         m_kfmSourceSlotFree.erase(pooled);
         slot->readyEvent.reset();
+        slot->cleanReady.reset();
         resetKfmFrameState(slot->sourceFrame->frame);
         resetKfmFrameState(slot->paddedFrame->frame);
         return slot;
@@ -4635,6 +4636,11 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
         return sts;
     }
 
+    const auto prm = std::dynamic_pointer_cast<RGYFilterParamKfm>(m_param);
+    // 入力保持数が無制限のモードでは追加の記憶領域を確保しない。
+    const bool cacheClean = useFusedFMCount && kfmUseFusedCleanSuper() && prm
+        && (prm->kfm.mode == VppKfmMode::VFR || prm->kfm.mode == VppKfmMode::P24)
+        && prm->kfm.timing != VppKfmTiming::Strict;
     std::vector<RGYOpenCLEvent> pairCountEvents;
     pairCountEvents.reserve(KFM_FMCOUNT_PAIRS);
     for (int pair = firstPair; pair < KFM_FMCOUNT_PAIRS; pair++) {
@@ -4644,6 +4650,18 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
         const bool interleavedUV = kfmCspHasInterleavedUV(csp);
         const int targetPlanes = (RGY_CSP_PLANES[csp] >= 3) ? 3 : (interleavedUV ? 3 : 1);
         const int countParity = kfmFrameParity(&src[3]->frame->frame);
+        const auto& center = *src[pair + 1];
+        const auto& frame = center.frame->frame;
+        const int sizeY = (frame.width >> 2) * (frame.height >> 2);
+        auto *slot = center.slot.get();
+        cl_mem clean = nullptr;
+        // 前後がクランプされず、色差も4画素単位で処理できる場合に限り保存する。
+        if (cacheClean && slot && !slot->cleanReady() && csp == RGY_CSP_YV12
+            && frame.width >= 16 && frame.height >= 16 && !(frame.width & 7) && !(frame.height & 7)
+            && src[pair]->sourceIndex == center.sourceIndex - 1 && src[pair + 2]->sourceIndex == center.sourceIndex + 1) {
+            if (!slot->clean) slot->clean = m_cl->createBuffer((size_t)sizeY * 3 / 2 * sizeof(cl_uchar4), CL_MEM_READ_WRITE);
+            if (slot->clean) clean = slot->clean->mem();
+        }
         for (int iplane = 0; iplane < targetPlanes; iplane++) {
             const bool interleavedChroma = interleavedUV && iplane > 0;
             const auto plane = interleavedChroma ? RGY_PLANE_U : (RGY_PLANE)iplane;
@@ -4654,6 +4672,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             const auto curSrc0 = prevSrc1;
             const auto curSrc1 = getPlane(&src[pair + 2]->frame->frame, plane);
             if (!prevSrc0.ptr[0] || !prevSrc1.ptr[0] || !curSrc1.ptr[0]) {
+                clean = nullptr;
                 continue;
             }
             if (prevSrc0.width != prevSrc1.width || prevSrc0.height != prevSrc1.height
@@ -4664,6 +4683,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             const int gridWidth = (prevSrc0.width / pixelStep) >> 2;
             const int gridHeight = prevSrc0.height >> 2;
             if (gridWidth < 2 || gridHeight < 2) {
+                clean = nullptr;
                 continue;
             }
 
@@ -4689,7 +4709,8 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
                     kfmFrameParity(&src[pair + 1]->frame->frame),
                     countParity,
                     pixelStep, pixelOffset,
-                    threshMove, threshShima, threshShima * 3, cleanThresh);
+                    threshMove, threshShima, threshShima * 3, cleanThresh,
+                    clean, iplane ? sizeY + (iplane - 1) * (sizeY / 4) : 0);
                 if (sts != RGY_ERR_NONE) {
                     AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_analyze_count_cmflags_clean (pair %d, plane %d): %s.\n"), pair, iplane, get_err_mes(sts));
                     return sts;
@@ -4765,6 +4786,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
 
         if (prevCountEvent() != nullptr) {
             pairCountEvents.push_back(prevCountEvent);
+            if (clean) slot->cleanReady = prevCountEvent;
         }
     }
     // 非同期readの書き込み先をキュー内に置き、完了イベントを待つまでアドレスを固定する。
@@ -6527,7 +6549,35 @@ RGY_ERR RGYFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int fir
 
     const bool useFusedCleanSuper = kfmUseFusedCleanSuper();
 
-    for (int iplane = 0; iplane < targetPlanes; iplane++) {
+    // 1～2フィールドの全入力が保存済みなら、3プレーンの合成を1回で済ませる。
+    const auto cached = [&](int field) -> const KfmSourceSlot * {
+        const int index = kfmFloorDiv2(field);
+        const auto *cur = sourceAt(index);
+        if (!cur || !cur->slot || !cur->slot->cleanReady() || cur->sourceIndex != index
+            || cur->frame->frame.width != pOutputFrame->width * 2 || cur->frame->frame.height != pOutputFrame->height * 4) return nullptr;
+        const auto *prev = sourceAt(index - 1);
+        const auto *next = sourceAt(index + 1);
+        return (prev && prev->sourceIndex == index - 1 && next && next->sourceIndex == index + 1) ? cur->slot.get() : nullptr;
+    };
+    const auto *first = useFusedCleanSuper && pOutputFrame->csp == RGY_CSP_YV12 && lastSuperField - firstSuperField <= 1
+        ? cached(firstSuperField) : nullptr;
+    const auto *last = first && firstSuperField != lastSuperField ? cached(lastSuperField) : first;
+    if (first && last) {
+        auto waits = wait_events;
+        waits.push_back(first->cleanReady);
+        if (first != last) waits.push_back(last->cleanReady);
+        const auto dy = getPlane(pOutputFrame, RGY_PLANE_Y);
+        const auto du = getPlane(pOutputFrame, RGY_PLANE_U);
+        const auto dv = getPlane(pOutputFrame, RGY_PLANE_V);
+        const cl_mem second = firstSuperField == lastSuperField ? nullptr : last->clean->mem();
+        auto sts = m_programs[KFM_PROG_RENDER].get()->kernel("kernel_kfm_clean_super_cached")
+            .config(queue, RGYWorkSize(32, 8), RGYWorkSize(dy.width / 2, dy.height * 3 / 2), waits, &prevEvent)
+            .launch((cl_mem)dy.ptr[0], (cl_mem)du.ptr[0], (cl_mem)dv.ptr[0], dy.pitch[0], du.pitch[0], dv.pitch[0],
+                dy.width / 2, dy.height, first->clean->mem(), second, firstSuperField & 1);
+        if (sts != RGY_ERR_NONE) return sts;
+    }
+    const int remainingPlanes = first && last ? 0 : targetPlanes;
+    for (int iplane = 0; iplane < remainingPlanes; iplane++) {
         const bool interleavedChroma = interleavedUV && iplane > 0;
         const auto plane = interleavedChroma ? RGY_PLANE_U : (RGY_PLANE)iplane;
         const auto dst = getPlane(pOutputFrame, plane);

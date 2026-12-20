@@ -393,7 +393,9 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean(
     const int threshM,
     const int threshS,
     const int threshLS,
-    const int cleanThresh) {
+    const int cleanThresh,
+    __global uchar4 *clean,
+    const int cleanOffset) {
     (void)prevParity;
     const int x = get_global_id(0);
     const int y = get_global_id(1);
@@ -416,6 +418,10 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean(
         }
         if (curBlock.y <= cleanThresh && v1.y <= cleanThresh) {
             v1.x = 0;
+        }
+
+        if (clean) {
+            clean[cleanOffset + y * (width + 1) + x] = (uchar4)(v0, v1);
         }
 
         // 各カウンタ最大256 (< 1024) なので 10bit x 3 を 1 uint にパックして workgroup 内集計する。

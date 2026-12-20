@@ -411,6 +411,8 @@ protected:
         std::shared_ptr<RGYCLFrame> paddedFrame;
         std::shared_ptr<RGYCLFrame> sourceFrame;
         RGYOpenCLEvent readyEvent;
+        std::unique_ptr<RGYCLBuf> clean;
+        RGYOpenCLEvent cleanReady;
         cl_mem_flags flags;
 
         KfmSourceSlot() : paddedFrame(), sourceFrame(), readyEvent(), flags(0) {};
