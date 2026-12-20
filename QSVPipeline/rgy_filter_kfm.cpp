@@ -4617,18 +4617,27 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
         return RGY_ERR_MEMORY_ALLOC;
     }
 
+    const bool useFusedFMCount = kfmUseFusedFMCount();
+    const int firstPair = pending.reusePrevious ? 4 : 0;
+    // 入力の待機を初期化にまとめる。順不同キューでも各組の先頭が初期化を待つので全プレーンに伝播する。
+    std::vector<RGYOpenCLEvent> sourceEvents;
+    if (useFusedFMCount) {
+        sourceEvents.reserve(KFM_FMCOUNT_SOURCE_FRAMES - firstPair);
+        for (int i = firstPair; i < KFM_FMCOUNT_SOURCE_FRAMES; i++) {
+            if (src[i]->event()) sourceEvents.push_back(src[i]->event);
+        }
+    }
     const cl_int zero = 0;
     RGYOpenCLEvent initEvent;
-    sts = m_cl->setBuf(&zero, sizeof(zero), countBytes, pending.countBuf.get(), queue, {}, &initEvent);
+    sts = m_cl->setBuf(&zero, sizeof(zero), countBytes, pending.countBuf.get(), queue, sourceEvents, &initEvent);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to clear KFM FMCount buffer: %s.\n"), get_err_mes(sts));
         return sts;
     }
 
-    const bool useFusedFMCount = kfmUseFusedFMCount();
     std::vector<RGYOpenCLEvent> pairCountEvents;
     pairCountEvents.reserve(KFM_FMCOUNT_PAIRS);
-    for (int pair = pending.reusePrevious ? 4 : 0; pair < KFM_FMCOUNT_PAIRS; pair++) {
+    for (int pair = firstPair; pair < KFM_FMCOUNT_PAIRS; pair++) {
         RGYOpenCLEvent prevCountEvent = initEvent;
         const int dstOffset = pair * 2;
         const auto csp = src[pair + 1]->frame->frame.csp;
@@ -4666,18 +4675,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             RGYWorkSize countLocal(32, 8);
             RGYWorkSize countGlobal(gridWidth - 1, gridHeight - 1);
             if (useFusedFMCount) {
-                std::vector<RGYOpenCLEvent> countWaitEvents;
-                countWaitEvents.push_back(prevCountEvent);
-                if (src[pair + 0]->event() != nullptr) {
-                    countWaitEvents.push_back(src[pair + 0]->event);
-                }
-                if (src[pair + 1]->event() != nullptr) {
-                    countWaitEvents.push_back(src[pair + 1]->event);
-                }
-                if (src[pair + 2]->event() != nullptr) {
-                    countWaitEvents.push_back(src[pair + 2]->event);
-                }
-                sts = m_programs[KFM_PROG_ANALYZE].get()->kernel("kernel_kfm_analyze_count_cmflags_clean").config(queue, countLocal, countGlobal, countWaitEvents, &countEvent).launch(
+                sts = m_programs[KFM_PROG_ANALYZE].get()->kernel("kernel_kfm_analyze_count_cmflags_clean").config(queue, countLocal, countGlobal, { prevCountEvent }, &countEvent).launch(
                     (cl_mem)pending.countBuf->mem(),
                     dstOffset,
                     (cl_mem)prevSrc0.ptr[0],
