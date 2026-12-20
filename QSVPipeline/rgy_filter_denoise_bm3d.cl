@@ -55,16 +55,12 @@
 // 1D Haar normalization (1/sqrt(2)).
 #define HAAR_INV_SQRT2 0.70710678118654752440084436210485f
 
-// 8x8 Kaiser window (beta=2) for output aggregation; Sampas-port.
-__constant float c_kaiser[BLOCK_SIZE_SQ] = {
-    0.1924f, 0.2989f, 0.3846f, 0.4325f, 0.4325f, 0.3846f, 0.2989f, 0.1924f,
-    0.2989f, 0.4642f, 0.5974f, 0.6717f, 0.6717f, 0.5974f, 0.4642f, 0.2989f,
-    0.3846f, 0.5974f, 0.7688f, 0.8644f, 0.8644f, 0.7688f, 0.5974f, 0.3846f,
-    0.4325f, 0.6717f, 0.8644f, 0.9718f, 0.9718f, 0.8644f, 0.6717f, 0.4325f,
-    0.4325f, 0.6717f, 0.8644f, 0.9718f, 0.9718f, 0.8644f, 0.6717f, 0.4325f,
-    0.3846f, 0.5974f, 0.7688f, 0.8644f, 0.8644f, 0.7688f, 0.5974f, 0.3846f,
-    0.2989f, 0.4642f, 0.5974f, 0.6717f, 0.6717f, 0.5974f, 0.4642f, 0.2989f,
-    0.1924f, 0.2989f, 0.3846f, 0.4325f, 0.4325f, 0.3846f, 0.2989f, 0.1924f
+// 散布用の8×8のKaiser窓（β=2）は対称なため左上の4×4だけを保持する。
+__constant float4 c_kaiser[4] = {
+    (float4)(0.1924f, 0.2989f, 0.3846f, 0.4325f),
+    (float4)(0.2989f, 0.4642f, 0.5974f, 0.6717f),
+    (float4)(0.3846f, 0.5974f, 0.7688f, 0.8644f),
+    (float4)(0.4325f, 0.6717f, 0.8644f, 0.9718f)
 };
 
 static inline float read_pixel(const __global uchar *src, int srcPitch, int x, int y, int W, int H) {
@@ -523,20 +519,25 @@ static inline int tile_index(int n, int y, int x) {
 }
 
 // 行を変換して列に持ち替える。逆変換でも元の行→列の順を保つ。
-static inline void transform_tile(__local float *tile, float v[8], int n, int line, int inverse) {
-    if (inverse) idct8_row(v);
-    else dct8_row(v);
-    #pragma unroll
-    for (int i = 0; i < 8; i++) tile[tile_index(n, line, i)] = v[i];
+static inline void transform_tile(__local float *tile, float v[8], int n, int line, int inverse, int valid) {
+    // 同じブロックの8スレッドでvalidは共通。無効なブロックも同期には参加する。
+    if (valid) {
+        if (inverse) idct8_row(v);
+        else dct8_row(v);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) tile[tile_index(n, line, i)] = v[i];
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    #pragma unroll
-    for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, i, line)];
-    if (inverse) idct8_row(v);
-    else dct8_row(v);
-    #pragma unroll
-    for (int i = 0; i < 8; i++) v[i] *= DCT_NORM_2D;
+    if (valid) {
+        #pragma unroll
+        for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, i, line)];
+        if (inverse) idct8_row(v);
+        else dct8_row(v);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) v[i] *= DCT_NORM_2D;
+    }
     if (!inverse) {
-        // 各列は読み出したスレッド自身が上書きする。Haar方向に持ち替える直前だけ同期する。
+        // 未使用のブロックもHaarの入力になるため、呼び出し側で初期化したゼロを書き込む。
         #pragma unroll
         for (int i = 0; i < 8; i++) tile[tile_index(n, i, line)] = v[i];
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -577,7 +578,8 @@ static inline void filter_group(
         __local float *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
         float noise[8] = { 0 };
         float clean[8] = { 0 };
-        if (offset + n < count) {
+        const int valid = offset + n < count;
+        if (valid) {
             const int idx = base + offset + n;
             const int x = rx + similar_coords[2 * idx];
             const int y = ry + similar_coords[2 * idx + 1] + line;
@@ -596,20 +598,38 @@ static inline void filter_group(
                 }
             }
 #endif
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                noise[i] = read_pixel(input, pitch, x + i, y, W, H);
-                if (wiener) clean[i] = read_pixel_f32(guide, guidePitch, x + i, y, W, H);
+#if bit_depth == 8 && defined(__ENDIAN_LITTLE__)
+            // 読み出し位置を4バイト境界まで戻し、3ワードからDCT用の8画素を取り出す。
+            // 空間方向のみのWienerでは大きいグループで遅くなるため、従来の読み出しを使う。
+            const int left = x & ~3;
+            if ((!wiener || TEMPORAL) && (pitch & 3) == 0 && left >= 0 && left + 11 < W) {
+                const int py = clamp(y, 0, H - 1);
+                const uint3 p = vload3(0, (const __global uint *)(input + py * pitch + left));
+                const int bits = 8 * (x & 3);
+                const uint2 data = bits ? (p.xy >> bits) | (p.yz << (32 - bits)) : p.xy;
+                vstore8(convert_float8(as_uchar8(data)), 0, noise);
+                if (wiener) {
+                    const __global uchar *row = (const __global uchar *)guide + py * guidePitch;
+                    vstore8(vload8(0, (const __global float *)row + x), 0, clean);
+                }
+            } else
+#endif
+            {
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    noise[i] = read_pixel(input, pitch, x + i, y, W, H);
+                    if (wiener) clean[i] = read_pixel_f32(guide, guidePitch, x + i, y, W, H);
+                }
             }
         }
-        transform_tile(tile, noise, n, line, 0);
+        transform_tile(tile, noise, n, line, 0, valid);
         // 各スレッドが同一周波数の係数を8枚分受け持つ。
         #pragma unroll
         for (int i = 0; i < 8; i++) noise[i] = tile[tile_index(i, n, line)];
         if (wiener) {
             // 原画の係数を読み終えてから、同じタイルで推定画像を変換する。
             barrier(CLK_LOCAL_MEM_FENCE);
-            transform_tile(tile, clean, n, line, 0);
+            transform_tile(tile, clean, n, line, 0, valid);
             #pragma unroll
             for (int i = 0; i < 8; i++) clean[i] = tile[tile_index(i, n, line)];
         }
@@ -652,6 +672,8 @@ static inline void filter_group(
     #pragma unroll
     for (int i = 0; i < 8; i++) total += weights[i];
     const float wx = (total > 1e-12f) ? 1.0f / (sigma_sq * total) : 1.0f;
+    // Kaiser窓は上下左右と転置で対称。列ごとの重みは4個で足りる。
+    const float4 window = wx * c_kaiser[min(line, 7 - line)];
 
     for (int offset = 0; offset < count; offset += 8) {
         __local float *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
@@ -664,15 +686,19 @@ static inline void filter_group(
             for (int i = 0; i < 8; i++) tile[tile_index(i, n, line)] = saved[i];
             barrier(CLK_LOCAL_MEM_FENCE);
         }
-        float v[8];
-        #pragma unroll
-        for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, line, i)];
-        transform_tile(tile, v, n, line, 1);
-        if (offset + n >= count) continue;
         const int idx = base + offset + n;
+        int active = offset + n < count;
 #if TEMPORAL
-        if (similar_frame_idx[idx] != 0) continue;
+        // 過去のブロックは係数と重みにだけ寄与し、現在フレームへの散布には使わない。
+        active = active && similar_frame_idx[idx] == 0;
 #endif
+        float v[8];
+        if (active) {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, line, i)];
+        }
+        transform_tile(tile, v, n, line, 1, active);
+        if (!active) continue;
         const int x = rx + similar_coords[2 * idx] + line;
         const int y = ry + similar_coords[2 * idx + 1];
         if (x < 0 || x >= W) continue;
@@ -682,7 +708,7 @@ static inline void filter_group(
             if (py < 0 || py >= H) continue;
             __global float *acc_row = (__global float *)((__global uchar *)accumulator + py * accPitch);
             __global float *wmap_row = (__global float *)((__global uchar *)weight_map + py * wmapPitch);
-            const float pix_w = wx * c_kaiser[i * 8 + line];
+            const float pix_w = window[min(i, 7 - i)];
             atomic_add_global_float(&acc_row[x], v[i] * pix_w);
             atomic_add_global_float(&wmap_row[x], pix_w);
         }
