@@ -659,7 +659,7 @@ static inline void filter_group(
         for (int i = 0; i < 8; i++) {
             if (wiener) {
                 const float b2 = guide_coeff[i] * guide_coeff[i];
-                const float w = b2 / (b2 + sigma_sq);
+                const float w = b2 * (1.0f / (b2 + sigma_sq));
                 sum += w * w;
                 coeff[i] *= w;
             } else if (fabs(coeff[i]) <= tau_1d) {
