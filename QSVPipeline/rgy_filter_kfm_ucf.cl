@@ -645,6 +645,47 @@ __kernel void kernel_kfm_ucf_preprocess(
     const __global int *offsetV, const __global float *coeffV,
     const __global int *offsetH, const __global float *coeffH,
     const int nmin, const int range) {
+#if bit_depth == 8
+    // 4行分の9タップ窓が1行ずつ進む内側では、12画素を読み込んで垂直積和を共有する。
+    // 横の128列に対して両側の参照分を含めた最大136列を作る。
+    __local float4 tile[136];
+    const int y = get_group_id(1) * 4;
+    if (y + 3 < height && width >= 9 && height >= 9 && offsetV[y + 3] == offsetV[y] + 3) {
+        const int lane = get_local_id(1) * 32 + get_local_id(0);
+        const int baseX = get_group_id(0) * 128;
+        const int origin = offsetH[baseX];
+        const int begin = offsetV[y];
+        for (int k = lane; k < 136; k += 128) {
+            const int sx = min(width - 1, origin + k) + srcXOffset;
+            float sample[12];
+            #pragma unroll
+            for (int i = 0; i < 12; i++) sample[i] = src[((begin + i) * srcYStep + srcYOffset) * srcPitch + sx];
+            float4 v = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                #pragma unroll
+                for (int i = 0; i < 9; i++) v[r] += sample[r + i] * coeffV[(y + r) * 9 + i];
+            }
+            tile[k] = convert_float4(convert_int4(clamp(v, 0.0f, 255.0f) + 0.5f));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int x = baseX + lane;
+        if (x < width) {
+            const int start = offsetH[x] - origin;
+            const int stride = (width + 3) & ~3;
+            float4 sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; i++) sum += tile[start + i] * coeffH[i * stride + x];
+            const int4 noise = convert_int4(clamp(sum, 0.0f, 255.0f) + 0.5f);
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const int original = src[((y + r) * srcYStep + srcYOffset) * srcPitch + x + srcXOffset];
+                dst[(y + r) * dstPitch + x] = (uchar)kfm_ucf_limiter((original - noise[r] + 256) >> 1, 128, 255, nmin, range);
+            }
+        }
+        return;
+    }
+#endif
     // UVのhaloとアラインメント調整分（最大147）に余裕を持たせる。
     __local Type vertical[4][152] __attribute__((aligned(16)));
     kfm_ucf_preprocess(dst, dstPitch, src, srcPitch, width, height,
