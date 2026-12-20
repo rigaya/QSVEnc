@@ -37,6 +37,11 @@ static const int BM3D_BLOCK_SIZE = 8;
 static const int BM3D_MAX_GROUP_SIZE_BASIC = 16;
 static const int BM3D_MAX_GROUP_SIZE_WIENER = 32;
 
+// 密な空間探索ではブロックごとに重みを集約する。負の座標を含め、幅と高さに1ブロック分の余白を取る。
+static int bm3dWeightPadding(const VppDenoiseBm3d& prm) {
+    return prm.group_size > BM3D_MAX_GROUP_SIZE_BASIC && prm.block_step <= BM3D_BLOCK_SIZE / 2 ? BM3D_BLOCK_SIZE : 0;
+}
+
 RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     auto prm = std::dynamic_pointer_cast<RGYFilterParamDenoiseBm3d>(m_param);
     if (!prm) {
@@ -48,11 +53,12 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     // so the second pass can overwrite without resizing.
     const int group_size = std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_WIENER);
 
+    const int weightPad = bm3dWeightPadding(prm->bm3d);
     const bool sameLayout = block_step == m_scratchBlockStep && group_size == m_scratchGroupSize;
     if (m_bufSimilarCoords && m_bufBlockCounts && m_bufAccumulator && m_bufWeightMap && m_bufBasicEstimate
         && width <= m_scratchW && height <= m_scratchH && sameLayout) {
         m_accPitch = width * (int)sizeof(float);
-        m_wmapPitch = width * (int)sizeof(float);
+        m_wmapPitch = (width + weightPad) * (int)sizeof(float);
         m_basicPitch = width * (int)sizeof(float);
         return RGY_ERR_NONE;
     }
@@ -71,7 +77,7 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     // accumulator + weight_map + basic_estimate: float32 per pixel.
     const int allocPitch = allocWidth * (int)sizeof(float);
     const size_t acc_bytes   = (size_t)allocPitch * (size_t)allocHeight;
-    const size_t wmap_bytes  = (size_t)allocPitch * (size_t)allocHeight;
+    const size_t wmap_bytes  = (size_t)(allocWidth + weightPad) * (allocHeight + weightPad) * sizeof(float);
     const size_t basic_bytes = (size_t)allocPitch * (size_t)allocHeight;
 
     m_bufSimilarCoords = m_cl->createBuffer(coord_bytes);
@@ -103,7 +109,7 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     m_scratchBlockStep = block_step;
     m_scratchGroupSize = group_size;
     m_accPitch = width * (int)sizeof(float);
-    m_wmapPitch = width * (int)sizeof(float);
+    m_wmapPitch = (width + weightPad) * (int)sizeof(float);
     m_basicPitch = width * (int)sizeof(float);
     return RGY_ERR_NONE;
 }
@@ -339,11 +345,13 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
         return RGY_ERR_NONE;
     };
 
+    const size_t weightBytes = (size_t)m_wmapPitch * (H + bm3dWeightPadding(prm->bm3d));
+
     // === Step 1: Basic estimate (hard-threshold collaborative filter). ===
 
     sts = zeroFloatBuffer(m_bufAccumulator.get(), (size_t)m_accPitch  * (size_t)H, _T("accumulator (basic)"));
     if (sts != RGY_ERR_NONE) return sts;
-    sts = zeroFloatBuffer(m_bufWeightMap.get(),   (size_t)m_wmapPitch * (size_t)H, _T("weight_map (basic)"));
+    sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (basic)"));
     if (sts != RGY_ERR_NONE) return sts;
 
     // Step 1.1: ノイズを含む入力に対するブロックマッチング。
@@ -399,7 +407,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
 
     sts = zeroFloatBuffer(m_bufAccumulator.get(), (size_t)m_accPitch  * (size_t)H, _T("accumulator (final)"));
     if (sts != RGY_ERR_NONE) return sts;
-    sts = zeroFloatBuffer(m_bufWeightMap.get(),   (size_t)m_wmapPitch * (size_t)H, _T("weight_map (final)"));
+    sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (final)"));
     if (sts != RGY_ERR_NONE) return sts;
 
     // Step 2.1: re-match using the basic estimate as the reference clip.
@@ -637,11 +645,15 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         || !prmPrev
         || RGY_CSP_BIT_DEPTH[prmPrev->frameOut.csp] != RGY_CSP_BIT_DEPTH[pParam->frameOut.csp]
         || prmPrev->bm3d.group_size != prm->bm3d.group_size
+        || bm3dWeightPadding(prmPrev->bm3d) != bm3dWeightPadding(prm->bm3d)
         || (prmPrev->bm3d.radius > 0) != temporal_build) {
         std::string options = strsprintf("-D Type=%s -D bit_depth=%d -D TEMPORAL=%d -D GROUP_SIZE=%d -D GROUP_SIZE_BASIC=%d",
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp] > 8 ? "ushort" : "uchar",
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp], temporal_build ? 1 : 0,
             prm->bm3d.group_size, std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_BASIC));
+        if (bm3dWeightPadding(prm->bm3d)) {
+            options += " -D BM3D_BLOCK_WEIGHTS=1";
+        }
         // float加算の対応可否はカーネル側の機能マクロで判定し、未対応ならCASを使う。
         const RGYOpenCLDevice device(m_cl->queue().devid());
         if (device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics")) {

@@ -177,6 +177,24 @@ static inline void ihaar8(float x[8], float y[8]) {
     }
 }
 
+static inline float bm3d_weight(const __global float *map, int pitch, int x, int y) {
+#if BM3D_BLOCK_WEIGHTS
+    // ブロック左上の座標に7を足して保存しているので、画素(x,y)に寄与する
+    // 8×8個の重みは(x,y)から連続して読める。Kaiser窓の対称な位置を先に足す。
+    float w = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const __global float *a = (const __global float *)((const __global uchar *)map + (y + i) * pitch);
+        const __global float *b = (const __global float *)((const __global uchar *)map + (y + 7 - i) * pitch);
+        const float8 v = vload8(0, a + x) + vload8(0, b + x);
+        w += dot(c_kaiser[i], v.lo + v.hi.wzyx);
+    }
+    return w;
+#else
+    return ((const __global float *)((const __global uchar *)map + y * pitch))[x];
+#endif
+}
+
 // kernel_bm3d_normalize: per output pixel, write sat(acc / w). When
 // weight_map is exactly zero (a pixel no reference patch contributed
 // to - only possible at extreme image edges with tight bm_range), the
@@ -194,8 +212,7 @@ __kernel void kernel_bm3d_normalize(
     if (x >= W || y >= H) return;
 
     const __global float *acc_row  = (const __global float *)((const __global char *)accumulator + y * accPitch);
-    const __global float *wmap_row = (const __global float *)((const __global char *)weight_map  + y * wmapPitch);
-    const float w = wmap_row[x];
+    const float w = bm3d_weight(weight_map, wmapPitch, x, y);
 
     __global Type *dst_row = (__global Type *)(dst + y * dstPitch);
     if (w <= 0.0f) {
@@ -224,9 +241,8 @@ __kernel void kernel_bm3d_normalize_f32(
     if (x >= W || y >= H) return;
 
     const __global float *acc_row  = (const __global float *)((const __global char *)accumulator + y * accPitch);
-    const __global float *wmap_row = (const __global float *)((const __global char *)weight_map  + y * wmapPitch);
     __global float *dst_row = (__global float *)((__global char *)dst + y * dstPitch);
-    const float w = wmap_row[x];
+    const float w = bm3d_weight(weight_map, wmapPitch, x, y);
     if (w <= 0.0f) {
         const __global Type *src_row = (const __global Type *)(src + y * srcPitch);
         dst_row[x] = (float)src_row[x];
@@ -401,6 +417,7 @@ static inline void match_group(
                 {
                     // 原画の整数SSDも採用閾値以下ならfloatで厳密に表現できる（12bitで最大640000）。
                     const float limit = fmin(threshold, distances[gcap - 1]);
+                    float nearest = 0.0f;
                     #pragma unroll
                     for (int j = 0; j < 8; j++) {
                         const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
@@ -411,9 +428,11 @@ static inline void match_group(
                             const float4 diff = r[i] - (float4)(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
                             dist.lo += diff * diff;
                         }
-                        if ((j == 0 || j == 3) && all(dist.lo > limit)) break;
+                        // 部分SSDの最小値でも上限を超えたら、4候補の残りの行を読まない。
+                        nearest = fmin(fmin(dist.x, dist.y), fmin(dist.z, dist.w));
+                        if (nearest > limit) break;
                     }
-                    if (all(dist.lo > limit)) continue;
+                    if (nearest > limit) continue;
                 }
                 #pragma unroll
                 for (int c = 0; c < candidates; c++) {
@@ -701,16 +720,26 @@ static inline void filter_group(
         if (!active) continue;
         const int x = rx + similar_coords[2 * idx] + line;
         const int y = ry + similar_coords[2 * idx + 1];
+#if BM3D_BLOCK_WEIGHTS
+        // 同じ座標のブロックは重みだけを先に集約し、窓の適用は正規化時に行う。
+        // 左端の画素が画面外でも、ブロックの一部が画面に入れば集約対象になる。
+        if (line == 0 && x >= -7 && x < W && y >= -7 && y < H) {
+            __global float *row = (__global float *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
+            atomic_add_global_float(&row[x + 7], wx);
+        }
+#endif
         if (x < 0 || x >= W) continue;
         #pragma unroll
         for (int i = 0; i < 8; i++) {
             const int py = y + i;
             if (py < 0 || py >= H) continue;
             __global float *acc_row = (__global float *)((__global uchar *)accumulator + py * accPitch);
-            __global float *wmap_row = (__global float *)((__global uchar *)weight_map + py * wmapPitch);
             const float pix_w = window[min(i, 7 - i)];
             atomic_add_global_float(&acc_row[x], v[i] * pix_w);
+#if !BM3D_BLOCK_WEIGHTS
+            __global float *wmap_row = (__global float *)((__global uchar *)weight_map + py * wmapPitch);
             atomic_add_global_float(&wmap_row[x], pix_w);
+#endif
         }
     }
 }
