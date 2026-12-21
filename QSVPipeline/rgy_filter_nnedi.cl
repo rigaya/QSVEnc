@@ -839,7 +839,8 @@ __kernel void kernel_nnedi_predictor_network(
     const int xbase = blockX * NNEDI_TILE_PIXELS_X;
     const int ybase = blockY * NNEDI_TILE_ROWS;
 
-#define NNEDI_PRED_FAST8X4_SLM (NNEDI_INTEL_SUBGROUP && NNEDI_PRED_SUBGROUP_SIZE == 16 && NNEDI_PRED_XDIA == 8 && NNEDI_PRED_YDIA == 4 && NNEDI_BIT_DEPTH <= 8 && NNEDI_PRED_BODY_FLOAT2_COUNT <= 2048)
+// XMX用の重みは16ビットに圧縮されており、FP32用の要素数で読むと範囲を超える。
+#define NNEDI_PRED_FAST8X4_SLM (!NNEDI_XMX && NNEDI_INTEL_SUBGROUP && NNEDI_PRED_SUBGROUP_SIZE == 16 && NNEDI_PRED_XDIA == 8 && NNEDI_PRED_YDIA == 4 && NNEDI_BIT_DEPTH <= 8 && NNEDI_PRED_BODY_FLOAT2_COUNT <= 2048)
 
 #if NNEDI_PRED_FAST8X4_SLM
     __local float2 weightsCache[NNEDI_PRED_BODY_FLOAT2_COUNT];
