@@ -6465,7 +6465,10 @@ RGY_ERR CQSVPipeline::CreatePipeline(const sInputParams* prm) {
             PrintMes(RGY_LOG_ERROR, _T("Failed to join mfx vpp session: %s.\n"), get_err_mes(err));
             return err;
         }
-        m_pipelineTasks.push_back(std::make_unique<PipelineTaskMFXDecode>(&m_device->mfxSession(), 1, m_mfxDEC->mfxdec(), m_mfxDEC->mfxparams(), m_mfxDEC->skipAV1C(), parallelEncEndPts, m_pFileReader.get(), m_mfxVer, m_pQSVLog));
+        // デコーダの出力キューが1だと1フレームごとにSyncOperationでメインスレッドが停止するため、
+        // m_nAsyncDepthの範囲内(最大6)で先行デコードを保持してOPENCLフィルタと並列化する。
+        const int decOutMaxQueueSize = std::max(1, std::min(m_nAsyncDepth - 1, 6));
+        m_pipelineTasks.push_back(std::make_unique<PipelineTaskMFXDecode>(&m_device->mfxSession(), decOutMaxQueueSize, m_mfxDEC->mfxdec(), m_mfxDEC->mfxparams(), m_mfxDEC->skipAV1C(), parallelEncEndPts, m_pFileReader.get(), m_mfxVer, m_pQSVLog));
     }
     if (m_pFileWriterListAudio.size() > 0 || hasFilterForStreams(m_vpFilters)) {
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskAudio>(m_pFileReader.get(), m_AudioReaders, m_pFileWriterListAudio, m_vpFilters, 0, m_mfxVer, m_pQSVLog));
@@ -6727,8 +6730,11 @@ RGY_ERR CQSVPipeline::RunEncode2() {
     if (err == RGY_ERR_MORE_BITSTREAM) { // 読み込みの完了を示すフラグ
         RGY_PROBE(rgy_probe::event("drain"));
         err = RGY_ERR_NONE;
-        for (auto& task : m_pipelineTasks) {
-            task->setOutputMaxQueueSize(0); //flushのため
+        // 一括で全タスクを0にすると、上流(KFM等の大規模キャッシュフィルタ)のdrain中に
+        // 下流のMFXENCODEまで毎フレーム同期待ち(約22ms/GOP)となりGPUが遊んでしまう。
+        // 各タスクは自身のdrain番(flushedTaskSend)が回ってきた時点で0へ切り替える。
+        if (!m_pipelineTasks.empty()) {
+            m_pipelineTasks[0]->setOutputMaxQueueSize(0);
         }
         auto checkContinue = [&checkAbort](RGY_ERR& err) {
             if (checkAbort()) { err = RGY_ERR_ABORTED; return false; }
@@ -6756,7 +6762,12 @@ RGY_ERR CQSVPipeline::RunEncode2() {
                             break;
                         }
                         // 実フレームのMORE_DATAでは入力をバッファする。排出完了は空入力の応答で判定する。
-                        if (draining && d.task == flushedTaskSend) flushedTaskSend++;
+                        if (draining && d.task == flushedTaskSend) {
+                            flushedTaskSend++;
+                            if (flushedTaskSend < m_pipelineTasks.size()) {
+                                m_pipelineTasks[flushedTaskSend]->setOutputMaxQueueSize(0);
+                            }
+                        }
                         break;
                     }
                     std::vector<std::unique_ptr<PipelineTaskOutput>> output;
