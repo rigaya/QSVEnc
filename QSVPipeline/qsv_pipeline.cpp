@@ -6465,9 +6465,9 @@ RGY_ERR CQSVPipeline::CreatePipeline(const sInputParams* prm) {
             PrintMes(RGY_LOG_ERROR, _T("Failed to join mfx vpp session: %s.\n"), get_err_mes(err));
             return err;
         }
-        // デコーダの出力キューが1だと1フレームごとにSyncOperationでメインスレッドが停止するため、
-        // m_nAsyncDepthの範囲内(最大6)で先行デコードを保持してOPENCLフィルタと並列化する。
-        const int decOutMaxQueueSize = std::max(1, std::min(m_nAsyncDepth - 1, 6));
+        // KFM/RTGMCとの並列化に限って先行デコードを増やし、他の構成では従来の保持数を維持する。
+        const int decOutMaxQueueSize = (prm->vpp.kfm.enable || prm->vpp.rtgmc.enable)
+            ? std::max(1, std::min(m_nAsyncDepth - 1, 6)) : 1;
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskMFXDecode>(&m_device->mfxSession(), decOutMaxQueueSize, m_mfxDEC->mfxdec(), m_mfxDEC->mfxparams(), m_mfxDEC->skipAV1C(), parallelEncEndPts, m_pFileReader.get(), m_mfxVer, m_pQSVLog));
     }
     if (m_pFileWriterListAudio.size() > 0 || hasFilterForStreams(m_vpFilters)) {

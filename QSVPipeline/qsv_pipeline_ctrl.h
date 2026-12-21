@@ -1791,8 +1791,17 @@ protected:
             if (m_stopwatch) m_stopwatch->add(0, 2);
 
             if (MFX_ERR_NONE < dec_sts && !decSyncPoint) {
-                if (MFX_WRN_DEVICE_BUSY == dec_sts)
-                    sleep_hybrid(i);
+                if (MFX_WRN_DEVICE_BUSY == dec_sts) {
+                    // 先行投入でデコーダが埋まったら、出力順を保ったまま最古の未同期出力を進める。
+                    const auto pending = std::find_if(m_outQeueue.begin(), m_outQeueue.end(), [](const auto& output) {
+                        return output->syncpoint() != nullptr;
+                    });
+                    if (pending != m_outQeueue.end()) {
+                        if (const auto err = syncOutput(pending->get()); err != RGY_ERR_NONE) return err;
+                    } else {
+                        sleep_hybrid(i);
+                    }
+                }
                 if (i > 1024 * 1024 * 30) {
                     PrintMes(RGY_LOG_ERROR, _T("device kept on busy for 30s, unknown error occurred.\n"));
                     return RGY_ERR_GPU_HANG;
