@@ -839,7 +839,13 @@ __kernel void kernel_nnedi_predictor_network(
     const int xbase = blockX * NNEDI_TILE_PIXELS_X;
     const int ybase = blockY * NNEDI_TILE_ROWS;
 
+#define NNEDI_PRED_FAST8X4_SLM (NNEDI_INTEL_SUBGROUP && NNEDI_PRED_SUBGROUP_SIZE == 16 && NNEDI_PRED_XDIA == 8 && NNEDI_PRED_YDIA == 4 && NNEDI_BIT_DEPTH <= 8 && NNEDI_PRED_BODY_FLOAT2_COUNT <= 2048)
+
+#if NNEDI_PRED_FAST8X4_SLM
+    __local float2 weightsCache[NNEDI_PRED_BODY_FLOAT2_COUNT];
+#else
     __local Type patchPixels[NNEDI_PRED_LOCAL_Y * NNEDI_PRED_K];
+#endif
     __local ushort candidateQueue[NNEDI_TILE_MAX_CANDIDATES];
 #if NNEDI_INTEL_SUBGROUP
     __local int candidatePrefix[NNEDI_TILE_MASK_COUNT / NNEDI_PRED_SUBGROUP_SIZE];
@@ -866,6 +872,13 @@ __kernel void kernel_nnedi_predictor_network(
     }
     const __global float2 *weightsBody = (const __global float2 *)weights;
     const __global float2 *weightsBias = weightsBody + NNEDI_PRED_BODY_FLOAT2_COUNT;
+
+#if NNEDI_PRED_FAST8X4_SLM
+    // 重みをworkgroup全体でSLMへ1度だけキャッシュする (後続のexpand_tile_masks末尾のbarrierで同期)。
+    for (int i = tid; i < NNEDI_PRED_BODY_FLOAT2_COUNT; i += NNEDI_PRED_LOCAL_X * NNEDI_PRED_LOCAL_Y) {
+        weightsCache[i] = weightsBody[i];
+    }
+#endif
 
     // OpenCL kernel uses tile-local candidate masks to avoid running the expensive
     // predictor on pixels rejected by prescreening. That keeps most lanes within
@@ -961,6 +974,221 @@ __kernel void kernel_nnedi_predictor_network(
             }
         }
     }
+#else
+#if NNEDI_PRED_FAST8X4_SLM
+    // 8x4(32画素)・8bit・SIMD16専用高速経路:
+    // byte-SLMとsub_group_barrierを廃止し、各レーンがパッチの2画素(row0/row1)をレジスタに保持。
+    // 定数インデックスのsub_group_broadcastはXe ISAでmad命令のスカラブロードキャストオペランドに畳み込まれる。
+    // 4候補をバッチ処理してSLMからの重みロード回数を1/4に削減しつつ、FMA加算順(k=0..31)を完全維持(ビット一致)。
+    const int laneRow0 = tx >> 3;
+    const int laneCol = tx & 7;
+    const int laneRow1 = laneRow0 + 2;
+    const int laneOff0 = laneRow0 * refPitch + laneCol;
+    const int laneOff1 = laneRow1 * refPitch + laneCol;
+    const __global uchar *refBase = pRef + refOffset;
+
+#define NNEDI_LOAD_PATCH_STATS(CAND_IDX, OUT_X, OUT_Y, OUT_F0, OUT_F1, OUT_AVG, OUT_SD, OUT_INV) \
+    do { \
+        int _lx = 0, _ly = 0; \
+        nnedi_unpack_tile_xy(candidateQueue[(CAND_IDX)], &_lx, &_ly); \
+        (OUT_X) = xbase + _lx; \
+        (OUT_Y) = ybase + _ly; \
+        const int _baseOff = (OUT_Y) * refPitch + (OUT_X); \
+        const int _v0 = (int)refBase[_baseOff + laneOff0]; \
+        const int _v1 = (int)refBase[_baseOff + laneOff1]; \
+        (OUT_F0) = (float)_v0; \
+        (OUT_F1) = (float)_v1; \
+        const int _sumAll = sub_group_reduce_add(_v0 + _v1); \
+        const int _sumsqAll = sub_group_reduce_add(_v0 * _v0 + _v1 * _v1); \
+        float _avg = 0.0f, _sd = 0.0f, _inv = 0.0f; \
+        if (tx == 0) { \
+            const float _scale = 1.0f / 32.0f; \
+            _avg = (float)_sumAll * _scale; \
+            _sd = (float)_sumsqAll * _scale - _avg * _avg; \
+            if (_sd <= RGY_FLT_EPS) { \
+                _sd = 0.0f; \
+                _inv = 0.0f; \
+            } else { \
+                _sd = sqrt(_sd); \
+                _inv = 1.0f / _sd; \
+            } \
+        } \
+        (OUT_AVG) = sub_group_broadcast(_avg, 0u); \
+        (OUT_SD) = sub_group_broadcast(_sd, 0u); \
+        (OUT_INV) = sub_group_broadcast(_inv, 0u); \
+    } while (0)
+
+#define NNEDI_DOT4_STEP(WBASE, K_OFF, B_LANE, F0, F1, F2, F3, A0, A1, A2, A3) \
+    do { \
+        const float2 _w = (WBASE)[(K_OFF) * 16 + tx]; \
+        (A0) = fma(sub_group_broadcast((F0), (B_LANE)), _w, (A0)); \
+        (A1) = fma(sub_group_broadcast((F1), (B_LANE)), _w, (A1)); \
+        (A2) = fma(sub_group_broadcast((F2), (B_LANE)), _w, (A2)); \
+        (A3) = fma(sub_group_broadcast((F3), (B_LANE)), _w, (A3)); \
+    } while (0)
+
+#define NNEDI_DOT1_STEP(WBASE, K_OFF, B_LANE, F0, A0) \
+    do { \
+        const float2 _w = (WBASE)[(K_OFF) * 16 + tx]; \
+        (A0) = fma(sub_group_broadcast((F0), (B_LANE)), _w, (A0)); \
+    } while (0)
+
+    int b = ty;
+    for (; b + 3 * NNEDI_PRED_LOCAL_Y < nb; b += 4 * NNEDI_PRED_LOCAL_Y) {
+        int x0, y0, x1, y1, x2, y2, x3, y3;
+        float p0_0, p1_0, p0_1, p1_1, p0_2, p1_2, p0_3, p1_3;
+        float avg0, sd0, inv0, avg1, sd1, inv1, avg2, sd2, inv2, avg3, sd3, inv3;
+        NNEDI_LOAD_PATCH_STATS(b + 0 * NNEDI_PRED_LOCAL_Y, x0, y0, p0_0, p1_0, avg0, sd0, inv0);
+        NNEDI_LOAD_PATCH_STATS(b + 1 * NNEDI_PRED_LOCAL_Y, x1, y1, p0_1, p1_1, avg1, sd1, inv1);
+        NNEDI_LOAD_PATCH_STATS(b + 2 * NNEDI_PRED_LOCAL_Y, x2, y2, p0_2, p1_2, avg2, sd2, inv2);
+        NNEDI_LOAD_PATCH_STATS(b + 3 * NNEDI_PRED_LOCAL_Y, x3, y3, p0_3, p1_3, avg3, sd3, inv3);
+
+        float res0 = 0.0f, res1 = 0.0f, res2 = 0.0f, res3 = 0.0f;
+        for (int q = 0; q < NNEDI_PRED_QUAL; q++) {
+            float we0 = 0.0f, sw0 = 0.0f;
+            float we1 = 0.0f, sw1 = 0.0f;
+            float we2 = 0.0f, sw2 = 0.0f;
+            float we3 = 0.0f, sw3 = 0.0f;
+            const __local float2 *wBase = weightsCache + q * NNEDI_PRED_QUAL_BODY_FLOAT2_COUNT;
+            const __global float2 *biasPtr = weightsBias + q * NNEDI_PRED_NNS + tx;
+            for (int g = 0; g < NNEDI_PRED_GROUPS; g++) {
+                float2 acc0 = (float2)(0.0f, 0.0f);
+                float2 acc1 = (float2)(0.0f, 0.0f);
+                float2 acc2 = (float2)(0.0f, 0.0f);
+                float2 acc3 = (float2)(0.0f, 0.0f);
+                NNEDI_DOT4_STEP(wBase,  0,  0u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  1,  1u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  2,  2u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  3,  3u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  4,  4u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  5,  5u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  6,  6u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  7,  7u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  8,  8u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase,  9,  9u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 10, 10u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 11, 11u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 12, 12u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 13, 13u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 14, 14u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 15, 15u, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 16,  0u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 17,  1u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 18,  2u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 19,  3u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 20,  4u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 21,  5u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 22,  6u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 23,  7u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 24,  8u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 25,  9u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 26, 10u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 27, 11u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 28, 12u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 29, 13u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 30, 14u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                NNEDI_DOT4_STEP(wBase, 31, 15u, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+
+                const float2 nbBias = *biasPtr;
+                {
+                    const float sm = nnedi_expf(fma(acc0.x, inv0, nbBias.x));
+                    const float el = fma(acc0.y, inv0, nbBias.y);
+                    we0 += sm * (el / (1.0f + fabs(el)));
+                    sw0 += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc1.x, inv1, nbBias.x));
+                    const float el = fma(acc1.y, inv1, nbBias.y);
+                    we1 += sm * (el / (1.0f + fabs(el)));
+                    sw1 += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc2.x, inv2, nbBias.x));
+                    const float el = fma(acc2.y, inv2, nbBias.y);
+                    we2 += sm * (el / (1.0f + fabs(el)));
+                    sw2 += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc3.x, inv3, nbBias.x));
+                    const float el = fma(acc3.y, inv3, nbBias.y);
+                    we3 += sm * (el / (1.0f + fabs(el)));
+                    sw3 += sm;
+                }
+                wBase += NNEDI_PRED_BLOCK_FLOAT2_COUNT;
+                biasPtr += NNEDI_PRED_LOCAL_X;
+            }
+            res0 = nnedi_predictor_merge_vote_sums(sub_group_reduce_add(we0), sub_group_reduce_add(sw0), avg0, sd0, res0);
+            res1 = nnedi_predictor_merge_vote_sums(sub_group_reduce_add(we1), sub_group_reduce_add(sw1), avg1, sd1, res1);
+            res2 = nnedi_predictor_merge_vote_sums(sub_group_reduce_add(we2), sub_group_reduce_add(sw2), avg2, sd2, res2);
+            res3 = nnedi_predictor_merge_vote_sums(sub_group_reduce_add(we3), sub_group_reduce_add(sw3), avg3, sd3, res3);
+        }
+        if (tx == 0) {
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x0, y0, res0, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x1, y1, res1, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x2, y2, res2, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x3, y3, res3, valMin, valMax);
+        }
+    }
+    for (; b < nb; b += NNEDI_PRED_LOCAL_Y) {
+        int x0, y0;
+        float p0_0, p1_0, avg0, sd0, inv0;
+        NNEDI_LOAD_PATCH_STATS(b, x0, y0, p0_0, p1_0, avg0, sd0, inv0);
+        float res0 = 0.0f;
+        for (int q = 0; q < NNEDI_PRED_QUAL; q++) {
+            float we0 = 0.0f, sw0 = 0.0f;
+            const __local float2 *wBase = weightsCache + q * NNEDI_PRED_QUAL_BODY_FLOAT2_COUNT;
+            const __global float2 *biasPtr = weightsBias + q * NNEDI_PRED_NNS + tx;
+            for (int g = 0; g < NNEDI_PRED_GROUPS; g++) {
+                float2 acc0 = (float2)(0.0f, 0.0f);
+                NNEDI_DOT1_STEP(wBase,  0,  0u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  1,  1u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  2,  2u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  3,  3u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  4,  4u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  5,  5u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  6,  6u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  7,  7u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  8,  8u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase,  9,  9u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 10, 10u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 11, 11u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 12, 12u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 13, 13u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 14, 14u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 15, 15u, p0_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 16,  0u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 17,  1u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 18,  2u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 19,  3u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 20,  4u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 21,  5u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 22,  6u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 23,  7u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 24,  8u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 25,  9u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 26, 10u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 27, 11u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 28, 12u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 29, 13u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 30, 14u, p1_0, acc0);
+                NNEDI_DOT1_STEP(wBase, 31, 15u, p1_0, acc0);
+                const float2 nbBias = *biasPtr;
+                const float sm = nnedi_expf(fma(acc0.x, inv0, nbBias.x));
+                const float el = fma(acc0.y, inv0, nbBias.y);
+                we0 += sm * (el / (1.0f + fabs(el)));
+                sw0 += sm;
+                wBase += NNEDI_PRED_BLOCK_FLOAT2_COUNT;
+                biasPtr += NNEDI_PRED_LOCAL_X;
+            }
+            res0 = nnedi_predictor_merge_vote_sums(sub_group_reduce_add(we0), sub_group_reduce_add(sw0), avg0, sd0, res0);
+        }
+        if (tx == 0) {
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x0, y0, res0, valMin, valMax);
+        }
+    }
+#undef NNEDI_LOAD_PATCH_STATS
+#undef NNEDI_DOT4_STEP
+#undef NNEDI_DOT1_STEP
 #else
 #if NNEDI_INTEL_SUBGROUP && NNEDI_PRED_SUBGROUP_SIZE == 16
     // 各subgroup(16 lane)は専有のpatch領域のみを扱うため、workgroup全体のbarrierは不要で、
@@ -1125,5 +1353,6 @@ __kernel void kernel_nnedi_predictor_network(
         barrier(CLK_LOCAL_MEM_FENCE);
 #endif
     }
+#endif
 #endif
 }
