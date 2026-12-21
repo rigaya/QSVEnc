@@ -99,12 +99,15 @@ std::unique_ptr<RGYCLBuf> RGYDegrainBufferPool::acquire(size_t size, cl_mem_flag
     auto pooled = std::find_if(m_buffers.begin(), m_buffers.end(), matchesBuffer);
     if (pooled != m_buffers.end()) {
         if (pooled->readyEvent() != nullptr) {
-            const bool inOrder = queue && (queue->getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) == 0;
-            if (!inOrder) {
-                const auto readyEvent = pooled->readyEvent;
-                const auto err = queue ? queue->enqueueWait(readyEvent) : RGY_ERR_NULL_PTR;
-                if (err != RGY_ERR_NONE) {
-                    readyEvent.wait();
+            cl_command_queue producer = nullptr;
+            const bool sameQueue = queue && queue->get()
+                && clGetEventInfo(pooled->readyEvent(), CL_EVENT_COMMAND_QUEUE, sizeof(producer), &producer, nullptr) == CL_SUCCESS
+                && producer == queue->get();
+            // 別キューでは発行元のflushを仮定できないため、ホストでイベントを待つ。
+            if (!sameQueue || (!queue->isInOrder() && queue->enqueueWait(pooled->readyEvent) != RGY_ERR_NONE)) {
+                if (pooled->readyEvent.wait() != RGY_ERR_NONE) {
+                    m_buffers.erase(pooled);
+                    return m_cl->createBuffer(size, flags);
                 }
             }
             pooled->readyEvent.reset();

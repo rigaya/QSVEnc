@@ -84,6 +84,22 @@ RGY_ERR RGYFilter::AllocFrameBuf(const RGYFrameInfo &frame, int frames) {
     return RGY_ERR_NONE;
 }
 
+// 履歴画像の貸出から最後の参照までを既定キューに揃える。
+// 別キューから呼ばれた場合だけ、呼び出し前後の依存を両方向に渡す。
+RGY_ERR RGYFilter::runFilterOnDefaultQueue(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
+    auto& mainQueue = m_cl->queue();
+    auto connect = [](RGYOpenCLQueue &from, RGYOpenCLQueue &to) {
+        RGYOpenCLEvent marker;
+        if (auto err = from.getmarker(marker); err != RGY_ERR_NONE) return err;
+        if (auto err = from.flush(); err != RGY_ERR_NONE) return err;
+        return to.enqueueWait(marker);
+    };
+    if (auto err = connect(queue, mainQueue); err != RGY_ERR_NONE) return err;
+    const auto sts = run_filter(pInputFrame, ppOutputFrames, pOutputFrameNum, mainQueue, wait_events, event);
+    const auto sync = connect(mainQueue, queue);
+    return sync != RGY_ERR_NONE ? sync : sts;
+}
+
 RGY_ERR RGYFilter::filter(RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum) {
     return filter(pInputFrame, ppOutputFrames, pOutputFrameNum, m_cl->queue());
 }

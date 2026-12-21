@@ -2349,7 +2349,6 @@ std::shared_ptr<RGYCLFrame> RGYCLSharedFramePool::acquire(const RGYFrameInfo *fr
     if (!m_cl || !frame || !frame->ptr[0]) {
         return nullptr;
     }
-    const bool inOrder = (m_cl->queue().getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) == 0;
     std::unique_ptr<RGYCLFrame> buffer;
     for (auto it = m_frames.begin(); it != m_frames.end(); ++it) {
         auto& candidate = *it;
@@ -2359,14 +2358,10 @@ std::shared_ptr<RGYCLFrame> RGYCLSharedFramePool::acquire(const RGYFrameInfo *fr
             || candidate.frame->clflags != flags) {
             continue;
         }
-        // in-order queue上では、recycleより前に投入された全readerは後続のwriterより必ず先に完了する。
-        // CL_COMPLETE待ちでスキップするとin-flight中に新規createFrameBufferが大量発生するため、
-        // in-order queue時は即座に再利用する。
-        if (!inOrder && candidate.readyEvent() != nullptr && candidate.readyEvent.getInfo().status != CL_COMPLETE) {
+        // 返却時に記録したイベントは、現在のキュー属性にかかわらず完了を確認する。
+        bool complete = false;
+        if (candidate.readyEvent.isComplete(complete) != RGY_ERR_NONE || !complete) {
             continue;
-        }
-        if (candidate.readyEvent() != nullptr) {
-            candidate.readyEvent.reset();
         }
         buffer = std::move(candidate.frame);
         m_frames.erase(it);
@@ -2392,8 +2387,9 @@ void RGYCLSharedFramePool::recycle(RGYCLFrame *frame) {
         frame->frame.dataList.clear();
         Entry entry;
         entry.frame.reset(frame);
-        if (m_cl && (m_cl->queue().getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) != 0) {
-            m_cl->queue().getmarker(entry.readyEvent);
+        // KFMとRTGMCはプールを使う処理を既定キューに集約する。
+        if (!m_cl || (!m_cl->queue().isInOrder() && m_cl->queue().getmarker(entry.readyEvent) != RGY_ERR_NONE)) {
+            return; // 完了を確認できない画像は再利用しない。
         }
         m_frames.emplace_back(std::move(entry));
     }
@@ -2448,7 +2444,12 @@ tstring RGYOpenCLQueueInfo::print() const {
 
 RGYOpenCLQueue::RGYOpenCLQueue() : m_queue(nullptr, clReleaseCommandQueue), m_devid(0) {};
 
-RGYOpenCLQueue::RGYOpenCLQueue(cl_command_queue queue, cl_device_id devid) : m_queue(queue, clReleaseCommandQueue), m_devid(devid) {};
+RGYOpenCLQueue::RGYOpenCLQueue(cl_command_queue queue, cl_device_id devid) : m_queue(queue, clReleaseCommandQueue), m_devid(devid) {
+    // 属性の取得に失敗したキューでは依存イベントを省略しない。
+    cl_command_queue_properties properties = 0;
+    m_inOrder = queue && clGetCommandQueueInfo(queue, CL_QUEUE_PROPERTIES, sizeof(properties), &properties, nullptr) == CL_SUCCESS
+        && !(properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE);
+}
 
 RGYOpenCLQueue::~RGYOpenCLQueue() {
     m_queue.reset();

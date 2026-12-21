@@ -1077,14 +1077,15 @@ void RGYFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slot, RG
     slot->paddedFrame->frame.dataList.clear();
     slot->readyEvent.reset();
     // in-order queue上では、retire前に投入された全readerは次回このスロットへ書き込む前に完了が保証される。
-    if ((queue.getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) == 0) {
+    if (queue.get() == m_cl->queue().get() && queue.isInOrder()) {
         m_kfmSourceSlotFree.emplace_back(std::move(slot));
         return;
     }
     if (queue.getmarker(slot->readyEvent) != RGY_ERR_NONE) {
         slot->readyEvent.reset();
-        queue.finish();
-        m_kfmSourceSlotFree.emplace_back(std::move(slot));
+        if (queue.finish() == RGY_ERR_NONE) {
+            m_kfmSourceSlotFree.emplace_back(std::move(slot));
+        }
     } else {
         m_kfmSourceSlotRetired.emplace_back(std::move(slot));
     }
@@ -1093,7 +1094,8 @@ void RGYFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slot, RG
 void RGYFilterKfm::collectRetiredKfmSourceSlots() {
     for (auto it = m_kfmSourceSlotRetired.begin(); it != m_kfmSourceSlotRetired.end();) {
         auto& slot = *it;
-        if (!slot || slot->readyEvent() == nullptr || slot->readyEvent.getInfo().status == CL_COMPLETE) {
+        bool complete = false;
+        if (!slot || (slot->readyEvent.isComplete(complete) == RGY_ERR_NONE && complete)) {
             if (slot) {
                 slot->readyEvent.reset();
                 m_kfmSourceSlotFree.emplace_back(std::move(slot));
@@ -7640,6 +7642,9 @@ RGY_ERR RGYFilterKfm::drainMainRtgmcBranch(const RGYFilterParamKfm& prm, RGYFram
 }
 
 RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
+    if (queue.get() != m_cl->queue().get()) {
+        return runFilterOnDefaultQueue(pInputFrame, ppOutputFrames, pOutputFrameNum, queue, wait_events, event);
+    }
     const auto prm = std::dynamic_pointer_cast<RGYFilterParamKfm>(m_param);
     if (!prm) {
         return RGY_ERR_INVALID_CALL;

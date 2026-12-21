@@ -2532,6 +2532,9 @@ RGY_ERR RGYFilterRtgmc::returnPendingFrames(RGYFrameInfo **ppOutputFrames, int *
 
 RGY_ERR RGYFilterRtgmc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
     RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
+    if (queue.get() != m_cl->queue().get()) {
+        return runFilterOnDefaultQueue(pInputFrame, ppOutputFrames, pOutputFrameNum, queue, wait_events, event);
+    }
     *pOutputFrameNum = 0;
     if (pInputFrame == nullptr || pInputFrame->ptr[0] == nullptr) {
         m_draining = true;

@@ -1174,6 +1174,7 @@ public:
         if (this != &rhs) {
             m_queue = std::move(rhs.m_queue);
             m_devid = rhs.m_devid;
+            m_inOrder = rhs.m_inOrder;
         }
         return *this;
     }
@@ -1189,6 +1190,7 @@ public:
     }
     RGYOpenCLQueueInfo getInfo() const;
     cl_command_queue_properties getProperties() const;
+    bool isInOrder() const { return m_queue && m_inOrder; }
     // wait(): このキューの後続コマンドを、eventの完了まで実行させない (clEnqueueWaitForEvents)。
     //   仕様上はデバイス側の待ちを積むだけのAPIだが、Intel NEOドライバ (Arc A310, 26.31で確認) では
     //   eventの完了までホスト側でもブロックする。そのため次の性質を持つ。
@@ -1219,6 +1221,7 @@ protected:
     void operator =(const RGYOpenCLQueue &) = delete;
     unique_queue m_queue;
     cl_device_id m_devid;
+    bool m_inOrder = false;
 };
 
 enum class RGYFrameCopyMode {
