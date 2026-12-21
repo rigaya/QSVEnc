@@ -2349,6 +2349,7 @@ std::shared_ptr<RGYCLFrame> RGYCLSharedFramePool::acquire(const RGYFrameInfo *fr
     if (!m_cl || !frame || !frame->ptr[0]) {
         return nullptr;
     }
+    const bool inOrder = (m_cl->queue().getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) == 0;
     std::unique_ptr<RGYCLFrame> buffer;
     for (auto it = m_frames.begin(); it != m_frames.end(); ++it) {
         auto& candidate = *it;
@@ -2358,7 +2359,10 @@ std::shared_ptr<RGYCLFrame> RGYCLSharedFramePool::acquire(const RGYFrameInfo *fr
             || candidate.frame->clflags != flags) {
             continue;
         }
-        if (candidate.readyEvent() != nullptr && candidate.readyEvent.getInfo().status != CL_COMPLETE) {
+        // in-order queue上では、recycleより前に投入された全readerは後続のwriterより必ず先に完了する。
+        // CL_COMPLETE待ちでスキップするとin-flight中に新規createFrameBufferが大量発生するため、
+        // in-order queue時は即座に再利用する。
+        if (!inOrder && candidate.readyEvent() != nullptr && candidate.readyEvent.getInfo().status != CL_COMPLETE) {
             continue;
         }
         if (candidate.readyEvent() != nullptr) {
@@ -2388,7 +2392,7 @@ void RGYCLSharedFramePool::recycle(RGYCLFrame *frame) {
         frame->frame.dataList.clear();
         Entry entry;
         entry.frame.reset(frame);
-        if (m_cl) {
+        if (m_cl && (m_cl->queue().getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) != 0) {
             m_cl->queue().getmarker(entry.readyEvent);
         }
         m_frames.emplace_back(std::move(entry));

@@ -99,10 +99,13 @@ std::unique_ptr<RGYCLBuf> RGYDegrainBufferPool::acquire(size_t size, cl_mem_flag
     auto pooled = std::find_if(m_buffers.begin(), m_buffers.end(), matchesBuffer);
     if (pooled != m_buffers.end()) {
         if (pooled->readyEvent() != nullptr) {
-            const auto readyEvent = pooled->readyEvent;
-            const auto err = queue ? queue->enqueueWait(readyEvent) : RGY_ERR_NULL_PTR;
-            if (err != RGY_ERR_NONE) {
-                readyEvent.wait();
+            const bool inOrder = queue && (queue->getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) == 0;
+            if (!inOrder) {
+                const auto readyEvent = pooled->readyEvent;
+                const auto err = queue ? queue->enqueueWait(readyEvent) : RGY_ERR_NULL_PTR;
+                if (err != RGY_ERR_NONE) {
+                    readyEvent.wait();
+                }
             }
             pooled->readyEvent.reset();
         }

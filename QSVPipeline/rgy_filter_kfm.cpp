@@ -1076,6 +1076,11 @@ void RGYFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slot, RG
     slot->sourceFrame->frame.dataList.clear();
     slot->paddedFrame->frame.dataList.clear();
     slot->readyEvent.reset();
+    // in-order queue上では、retire前に投入された全readerは次回このスロットへ書き込む前に完了が保証される。
+    if ((queue.getProperties() & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) == 0) {
+        m_kfmSourceSlotFree.emplace_back(std::move(slot));
+        return;
+    }
     if (queue.getmarker(slot->readyEvent) != RGY_ERR_NONE) {
         slot->readyEvent.reset();
         queue.finish();
@@ -1604,10 +1609,9 @@ RGY_ERR RGYFilterKfm::initRtgmc(const std::shared_ptr<RGYFilterParamKfm>& prm, s
     rtgmcParam->timebase = prm->timebase;
     rtgmcParam->bOutOverwrite = false;
     rtgmcParam->sharedAnalysisMode = sharedAnalysisMode;
-    // test2のdeint60 EDIで初期充填/終了を除く37 reset間を計数。再確保16枚以下は旧30/NR候補32区間。
-    // 9枚は旧6/NR5回、16枚は2/4回、18枚は4/2回。観測分布から保持上限を16枚とする。
-    // 需要総量やready枚数の保証ではない。新NRだけ保持し、再確保と余剰保持の両方を抑える。
-    rtgmcParam->ediPoolResetRetainFrames = branchNrEnabled(*prm) ? 16 : 0;
+    // reset ごとの EDI フレームプール全破棄による clCreateBuffer 再確保 Churn を防ぐため、
+    // NVEnc と同様に十分な枚数を保持する。
+    rtgmcParam->ediPoolResetRetainFrames = 64;
 
     rtgmc = std::make_unique<RGYFilterRtgmc>(m_cl);
     auto sts = rtgmc->init(rtgmcParam, m_pLog);
