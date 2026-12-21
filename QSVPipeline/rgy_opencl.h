@@ -68,6 +68,7 @@
 #include <va/va.h>
 #endif //ENABLE_RGY_OPENCL_VA
 #include <unordered_map>
+#include <thread>
 #include <vector>
 #include <array>
 #include <deque>
@@ -1115,7 +1116,8 @@ public:
 protected:
     cl_program m_program;
     shared_ptr<RGYLog> m_log;
-    std::vector<std::unique_ptr<RGYOpenCLKernel>> m_kernels;
+    std::mutex m_kernelMutex;
+    std::unordered_map<std::thread::id, std::vector<std::unique_ptr<RGYOpenCLKernel>>> m_kernels;
     uint64_t m_program_id;
 };
 
@@ -1357,6 +1359,8 @@ protected:
     std::vector<RGYOpenCLQueue> m_queue;
     std::recursive_mutex m_interopMutex;
     std::shared_ptr<RGYLog> m_log;
+    RGYOpenCLProgramAsync& requestCspCopyLocked(const std::string& options);
+    std::mutex m_copyMutex;
     std::unordered_map<std::string, RGYOpenCLProgramAsync> m_copy;
     std::atomic<bool> m_frameCopyKernelFailed{ false };
     std::unique_ptr<RGYThreadPool> m_threadPool;

@@ -1656,7 +1656,10 @@ RGYOpenCLKernelLauncher RGYOpenCLKernelHolder::config(RGYOpenCLQueue &queue, con
 RGYOpenCLKernelHolder::RGYOpenCLKernelHolder(RGYOpenCLKernel *kernel, shared_ptr<RGYLog> pLog) : m_kernel(kernel), m_log(pLog) {};
 
 RGYOpenCLKernelHolder RGYOpenCLProgram::kernel(const char *kernelName) {
-    for (auto& kernel : m_kernels) {
+    // 引数設定から投入まで別スレッドに上書きされないよう、プログラムだけを共有する。
+    std::lock_guard<std::mutex> lock(m_kernelMutex);
+    auto& kernels = m_kernels[std::this_thread::get_id()];
+    for (auto& kernel : kernels) {
         if (strcmp(kernel->name().c_str(), kernelName) == 0) {
             return RGYOpenCLKernelHolder(kernel.get(), m_log);
         }
@@ -1666,8 +1669,8 @@ RGYOpenCLKernelHolder RGYOpenCLProgram::kernel(const char *kernelName) {
     if (err != CL_SUCCESS) {
         CL_LOG(RGY_LOG_ERROR, _T("Failed to get kernel %s: %s\n"), char_to_tstring(kernelName).c_str(), cl_errmes(err));
     }
-    m_kernels.push_back(std::make_unique<RGYOpenCLKernel>(kernel, kernelName, m_log, m_program_id));
-    return RGYOpenCLKernelHolder(m_kernels.back().get(), m_log);
+    kernels.push_back(std::make_unique<RGYOpenCLKernel>(kernel, kernelName, m_log, m_program_id));
+    return RGYOpenCLKernelHolder(kernels.back().get(), m_log);
 }
 
 std::vector<uint8_t> RGYOpenCLProgram::getBinary() {
@@ -2558,19 +2561,25 @@ std::string RGYOpenCLContext::cspCopyOptions(const RGYFrameInfo& dst, const RGYF
     return options;
 }
 
+RGYOpenCLProgramAsync& RGYOpenCLContext::requestCspCopyLocked(const std::string& options) {
+    auto entry = m_copy.try_emplace(options);
+    if (entry.second) {
+        entry.first->second.set(buildResourceAsync(_T("RGY_FILTER_CL"), _T("EXE_DATA"), options.c_str()));
+    }
+    return entry.first->second;
+}
+
 void RGYOpenCLContext::requestCSPCopy(const RGYFrameInfo& dst, const RGYFrameInfo& src) {
     const auto options = cspCopyOptions(dst, src);
-    if (m_copy.count(options) == 0) {
-        m_copy[options].set(buildResourceAsync(_T("RGY_FILTER_CL"), _T("EXE_DATA"), options.c_str()));
-    }
+    std::lock_guard<std::mutex> lock(m_copyMutex);
+    requestCspCopyLocked(options);
 }
 
 RGYOpenCLProgram *RGYOpenCLContext::getCspCopyProgram(const RGYFrameInfo& dst, const RGYFrameInfo& src) {
     const auto options = cspCopyOptions(dst, src);
-    if (m_copy.count(options) == 0) {
-        requestCSPCopy(dst, src);
-    }
-    return (m_copy.count(options) != 0) ? m_copy[options].get() : nullptr;
+    // 初回のgetで非同期ビルド結果の所有権が移るため、取得まで保護する。
+    std::lock_guard<std::mutex> lock(m_copyMutex);
+    return requestCspCopyLocked(options).get();
 }
 
 RGY_ERR RGYOpenCLContext::copyPlane(RGYFrameInfo *dst, const RGYFrameInfo *src) {
