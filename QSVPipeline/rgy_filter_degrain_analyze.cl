@@ -469,7 +469,7 @@ __kernel void kernel_degrain_temporal_smooth_luma(
 }
 
 #if DEGRAIN_PIXEL_MAX <= 255
-#ifdef cl_intel_subgroups
+#ifdef DEGRAIN_TEMPORAL_SHUFFLE16
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #endif
 
@@ -490,7 +490,7 @@ static inline void degrain_temporal_smooth_luma_u4_load_row(
     const uchar4 c = as_uchar4(*(const __global uint *)(cur  + rowOff + safeX));
     const uchar4 n = as_uchar4(*(const __global uint *)(next + rowOff + safeX));
     const short4 t = (convert_short4(p) + (short4)2 * convert_short4(c) + convert_short4(n) + (short4)2) >> (short4)2;
-#ifdef cl_intel_subgroups
+#ifdef DEGRAIN_TEMPORAL_SHUFFLE16
     int tL = intel_sub_group_shuffle_up((int)t.w, (int)t.w, 1);
     if (lx == 0) {
         const int xL = max(safeX - 1, 0);
@@ -519,7 +519,7 @@ static inline void degrain_temporal_smooth_luma_u4_load_row(
 // 1スレッドが横4画素×縦4行(計16出力画素)を3行レジスタスライディングウィンドウで処理し、
 // 横境界1画素はsubgroup shuffleで隣接レーンから受け渡すことでSLM・barrierを完全に撤去する。
 __attribute__((reqd_work_group_size(16, 8, 1)))
-#ifdef cl_intel_subgroups
+#ifdef DEGRAIN_TEMPORAL_SHUFFLE16
 __attribute__((intel_reqd_sub_group_size(16)))
 #endif
 __kernel void kernel_degrain_temporal_smooth_luma_u4(

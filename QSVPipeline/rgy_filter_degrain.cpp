@@ -477,7 +477,19 @@ RGY_ERR RGYFilterDegrain::buildKernels(const std::shared_ptr<RGYFilterParamDegra
     const bool buildChromaProgram = chromaScaleX != 1 || chromaScaleY != 1;
 
     const auto options = makeOptions(prm->degrain.pel, 1, 1);
-    m_degrain.set(m_cl->threadPool()->enqueue([cl = m_cl, log = m_pLog, options]() {
+    const bool tryShuffle = bitdepth <= 8 && prm->degrain.tr0 == 1 && prm->degrain.searchRefine >= 1 && prm->degrain.rep0 == 0;
+    m_degrain.set(m_cl->threadPool()->enqueue([cl = m_cl, log = m_pLog, options, tryShuffle]() {
+        if (tryShuffle) {
+            // 横16スレッドを1群として隣接画素を渡す。実幅を確認できなければ明示ロードに戻す。
+            RGYOpenCLDevice device(cl->queue().devid());
+            if (device.checkExtension("cl_intel_subgroups") && device.checkExtension("cl_intel_required_subgroup_size")) {
+                auto program = buildDegrainCLProgram(cl, log, options + " -D DEGRAIN_TEMPORAL_SHUFFLE16=1");
+                const RGYWorkSize local(16, 8);
+                if (program && program->kernel("kernel_degrain_temporal_smooth_luma_u4").config(cl->queue(), local, local).subGroupSize() == 16) {
+                    return program;
+                }
+            }
+        }
         return buildDegrainCLProgram(cl, log, options);
     }));
     if (buildChromaProgram) {
