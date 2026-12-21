@@ -993,6 +993,27 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
         const auto refPlane = getPlane(refLimitFrame, (RGY_PLANE)iplane);
         const auto motionBackPlane = getPlane(motionBackLimitFrame, (RGY_PLANE)iplane);
         const auto motionForwPlane = getPlane(motionForwLimitFrame, (RGY_PLANE)iplane);
+        const int bitdepth = RGY_CSP_BIT_DEPTH[dstFrame->csp];
+        if (bitdepth <= 8
+            && hasTemporalLimitFrames
+            && (prm.rtgmc_retouch.slmode == 2 || prm.rtgmc_retouch.slmode == 4)
+            && (((dstPlane.pitch[0] | srcPlane.pitch[0] | refPlane.pitch[0] | motionBackPlane.pitch[0] | motionForwPlane.pitch[0]) & 3) == 0)) {
+            RGYWorkSize local(RTGMC_RETOUCH_BLOCK_X, RTGMC_RETOUCH_BLOCK_Y);
+            RGYWorkSize global(divCeil(dstPlane.width, 4), dstPlane.height);
+            auto err = m_retouch.get()->kernel("kernel_rtgmc_retouch_limit_temporal_u8x4").config(queue, local, global, {}, nullptr).launch(
+                (cl_mem)dstPlane.ptr[0], dstPlane.pitch[0],
+                (cl_mem)srcPlane.ptr[0], srcPlane.pitch[0],
+                (cl_mem)refPlane.ptr[0], refPlane.pitch[0],
+                (cl_mem)motionBackPlane.ptr[0], motionBackPlane.pitch[0],
+                (cl_mem)motionForwPlane.ptr[0], motionForwPlane.pitch[0],
+                dstPlane.width, dstPlane.height,
+                scaledSovs);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at %s (plane %d): %s.\n"),
+                    _T("kernel_rtgmc_retouch_limit_temporal_u8x4"), iplane, get_err_mes(err));
+            }
+            return err;
+        }
         RGYWorkSize local(RTGMC_RETOUCH_BLOCK_X, RTGMC_RETOUCH_BLOCK_Y);
         RGYWorkSize global(dstPlane.width, dstPlane.height);
         auto err = m_retouch.get()->kernel("kernel_rtgmc_retouch_limit").config(queue, local, global, {}, nullptr).launch(
@@ -1034,6 +1055,46 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             specProgram = m_retouchInlineCompPrograms.emplace(specOptions, std::move(program)).first;
         }
         auto inlineCompProgram = specProgram->second ? specProgram->second.get() : m_retouch.get();
+        const bool useInlineCompU8x4 = specProgram->second
+            && (RGY_CSP_BIT_DEPTH[dstPlane.csp] <= 8)
+            && (compParams.blockSize == 32)
+            && (compParams.overlap == 16)
+            && (compParams.step == 16)
+            && (compParams.planeScaleX == 1)
+            && (compParams.planeScaleY == 1)
+            && (compParams.pel <= 1)
+            && (((dstPlane.pitch[0] | srcPlane.pitch[0] | refPlane.pitch[0] | compParams.cur_pitch) & 3) == 0);
+        if (useInlineCompU8x4) {
+            RGYWorkSize local(4, 16);
+            RGYWorkSize global(divCeil(dstPlane.width, 4), dstPlane.height);
+            auto err = inlineCompProgram->kernel("kernel_rtgmc_retouch_limit_inline_comp_u8x4").config(queue, local, global, {}, nullptr).launch(
+                (cl_mem)dstPlane.ptr[0], dstPlane.pitch[0],
+                (cl_mem)srcPlane.ptr[0], srcPlane.pitch[0],
+                (cl_mem)refPlane.ptr[0], refPlane.pitch[0],
+                (cl_mem)compParams.cur, compParams.cur_pitch,
+                (cl_mem)compParams.refBack,
+                (cl_mem)compParams.refForw,
+                compParams.refDirBack,
+                compParams.refDirForw,
+                (cl_mem)compParams.mv,
+                (cl_mem)compParams.sad,
+                compParams.blocksX,
+                compParams.blocksY,
+                compParams.coveredWidth,
+                compParams.coveredHeight,
+                compParams.thsad,
+                compParams.disableMask,
+                (cl_mem)compParams.windowRamp,
+                compParams.width,
+                compParams.height,
+                dstPlane.width, dstPlane.height,
+                scaledSovs);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at %s (plane %d): %s.\n"),
+                    _T("kernel_rtgmc_retouch_limit_inline_comp_u8x4"), iplane, get_err_mes(err));
+            }
+            return err;
+        }
         // planeStepX==16 && planeStepY==16 のときは workgroup (16,16) が1ブロックに一致するため、
         // mv/sad 参照が workgroup 内で完全に一様 (スカラーロード) になる。
         const bool uniformBlock16 = specProgram->second
