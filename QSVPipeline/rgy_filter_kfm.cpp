@@ -3297,7 +3297,7 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    pending.asyncRead = true;
+    pending.hostResults = std::make_unique<RGYKFM::NoiseResult[]>(2);
     m_pendingUcfNoiseResults.push_back(std::move(pending));
     auto &submitted = m_pendingUcfNoiseResults.back();
     const cl_event waitReduced = reduced();
@@ -3306,7 +3306,7 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
     const bool perfEnabled = perf.isEnabled();
     const auto hostStart = perfEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     sts = err_cl_to_rgy(clEnqueueReadBuffer(queue.get(), submitted.resultBuf->mem(), CL_FALSE, 0, readBytes,
-        submitted.hostResults.data(), waitReduced ? 1u : 0u, waitReduced ? &waitReduced : nullptr,
+        submitted.hostResults.get(), waitReduced ? 1u : 0u, waitReduced ? &waitReduced : nullptr,
         submitted.readEvent.reset_ptr()));
     if (perfEnabled && sts == RGY_ERR_NONE) {
         const auto hostEnd = std::chrono::steady_clock::now();
@@ -3327,7 +3327,7 @@ RGY_ERR RGYFilterKfm::resolveUcfNoiseResult(KfmPendingUcfNoiseResult& pending, R
         return RGY_ERR_NULL_PTR;
     }
     RGYKFM::NoiseResult results[2] = {};
-    if (pending.asyncRead) {
+    if (pending.hostResults) {
         auto sts = pending.readEvent.wait();
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM UCF noise result read event: %s.\n"), get_err_mes(sts));
@@ -3336,6 +3336,8 @@ RGY_ERR RGYFilterKfm::resolveUcfNoiseResult(KfmPendingUcfNoiseResult& pending, R
         results[0] = pending.hostResults[0];
         results[1] = pending.hostResults[1];
     } else {
+        // unmap失敗後に終了処理から再度呼ばれても、破棄済みのマップを参照しない。
+        if (!pending.resultBuf->isMapped()) return RGY_ERR_INVALID_CALL;
         auto sts = pending.resultBuf->mapEvent().wait();
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM UCF noise result map event: %s.\n"), get_err_mes(sts));
@@ -3440,6 +3442,18 @@ void RGYFilterKfm::releaseUcfNoiseResultBuf(std::unique_ptr<RGYCLBuf>&& buf) {
     }
 }
 
+// イベント待機の失敗だけでは、非同期転送がホストへの書き込みを終えたとは限らない。
+// 負の実行状態も終了を示す。状態が不明な場合は読み戻しを発行したキューで待つ。
+static bool kfmReadbackStopped(const RGYOpenCLEvent& event) {
+    cl_int status = CL_QUEUED;
+    if (clGetEventInfo(event(), CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, nullptr) == CL_SUCCESS && status <= CL_COMPLETE) {
+        return true;
+    }
+    cl_command_queue queue = nullptr;
+    return clGetEventInfo(event(), CL_EVENT_COMMAND_QUEUE, sizeof(queue), &queue, nullptr) == CL_SUCCESS
+        && queue && clFinish(queue) == CL_SUCCESS;
+}
+
 RGY_ERR RGYFilterKfm::clearPendingFMCounts() {
     m_previousFMCounts = {};
     m_previousFMCountCycle = -1;
@@ -3452,8 +3466,13 @@ RGY_ERR RGYFilterKfm::clearPendingFMCounts() {
         const auto waitSts = pending.readEvent.wait();
         if (waitSts == RGY_ERR_NONE) {
             releaseFMCountBuf(std::move(pending.countBuf));
-        } else if (sts == RGY_ERR_NONE) {
-            sts = waitSts;
+        } else {
+            if (sts == RGY_ERR_NONE) sts = waitSts;
+            if (!kfmReadbackStopped(pending.readEvent)) {
+                // ドライバ障害で終了を確認できない場合だけ、書き込み先の解放を諦める。
+                pending.hostCounts.release();
+                AddMessage(RGY_LOG_ERROR, _T("FMCountの転送終了を確認できないため読み戻し先を保持します。\n"));
+            }
         }
     }
     m_pendingFMCounts.clear();
@@ -4625,7 +4644,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
     auto sts = RGY_ERR_NONE;
 
     KfmPendingFMCount pending;
-    const size_t countBytes = sizeof(pending.hostCounts);
+    const size_t countBytes = sizeof(RGYKFM::FMCount) * KFM_FMCOUNT_COUNT;
     pending.cycle = cycle;
     pending.countParity = kfmFrameParity(&src[3]->frame->frame);
     pending.completeWindow = !drain;
@@ -4832,7 +4851,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             if (clean) slot->cleanReady = prevCountEvent;
         }
     }
-    // 非同期readの書き込み先をキュー内に置き、完了イベントを待つまでアドレスを固定する。
+    pending.hostCounts = std::make_unique<RGYKFM::FMCount[]>(KFM_FMCOUNT_COUNT);
     m_pendingFMCounts.push_back(std::move(pending));
     auto &submitted = m_pendingFMCounts.back();
     std::array<cl_event, KFM_FMCOUNT_PAIRS> waitList;
@@ -4841,7 +4860,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
     const bool perfEnabled = perf.isEnabled();
     const auto hostStart = perfEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     sts = err_cl_to_rgy(clEnqueueReadBuffer(queue.get(), submitted.countBuf->mem(), CL_FALSE, 0, countBytes,
-        submitted.hostCounts.data(), (cl_uint)pairCountEvents.size(), pairCountEvents.empty() ? nullptr : waitList.data(),
+        submitted.hostCounts.get(), (cl_uint)pairCountEvents.size(), pairCountEvents.empty() ? nullptr : waitList.data(),
         submitted.readEvent.reset_ptr()));
     if (perfEnabled && sts == RGY_ERR_NONE) {
         const auto hostEnd = std::chrono::steady_clock::now();
@@ -9394,6 +9413,13 @@ void RGYFilterKfm::close() {
         auto sts = resolveAllUcfNoiseResults(m_cl->queue());
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_WARN, _T("failed to resolve pending KFM UCF noise results on close: %s.\n"), get_err_mes(sts));
+            // 解析が途中で失敗しても、後続の読み戻し先を破棄する前に全件の転送終了を確認する。
+            for (auto& pending : m_pendingUcfNoiseResults) {
+                if (pending.hostResults && pending.readEvent.wait() != RGY_ERR_NONE && !kfmReadbackStopped(pending.readEvent)) {
+                    pending.hostResults.release();
+                    AddMessage(RGY_LOG_ERROR, _T("UCFの転送終了を確認できないため読み戻し先を保持します。\n"));
+                }
+            }
             m_pendingUcfNoiseResults.clear();
         }
     }

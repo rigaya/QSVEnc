@@ -462,11 +462,10 @@ protected:
         std::unique_ptr<RGYCLBuf> partialBuf;
         std::vector<Segment> segments;
         RGYKFM::UCFNoiseMeta meta;
-        bool asyncRead;
-        std::array<RGYKFM::NoiseResult, 2> hostResults;
+        std::unique_ptr<RGYKFM::NoiseResult[]> hostResults;
         RGYOpenCLEvent readEvent;
 
-        KfmPendingUcfNoiseResult() : sourceIndex(-1), resultBuf(), partialBuf(), segments(), meta(), asyncRead(false), hostResults(), readEvent() {};
+        KfmPendingUcfNoiseResult() : sourceIndex(-1), resultBuf(), partialBuf(), segments(), meta(), hostResults(), readEvent() {};
     };
 
     struct KfmUcfGaussProgram {
@@ -488,7 +487,7 @@ protected:
         std::array<int, 6> tailSourceIndices;
         std::unique_ptr<RGYCLBuf> countBuf;
 
-        std::array<RGYKFM::FMCount, 18> hostCounts;
+        std::unique_ptr<RGYKFM::FMCount[]> hostCounts;
         RGYOpenCLEvent readEvent;
 
         KfmPendingFMCount() : cycle(-1), countParity(0), completeWindow(false), reusePrevious(false), tailSourceIndices(), countBuf(), hostCounts(), readEvent() {};
