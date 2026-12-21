@@ -2590,6 +2590,15 @@ RGY_ERR RGYOpenCLContext::copyPlane(RGYFrameInfo *planeDstOrg, const RGYFrameInf
     return copyPlaneField(planeDstOrg, planeSrcOrg, copyMode, copyMode, planeCrop, queue, wait_events, event, perfLabel);
 }
 
+// 別ハンドルのサブバッファでも親が同じなら領域が重なる可能性がある。
+static cl_mem copyBufferRoot(cl_mem buffer) {
+    cl_mem parent = nullptr;
+    if (!buffer || clGetMemObjectInfo(buffer, CL_MEM_ASSOCIATED_MEMOBJECT, sizeof(parent), &parent, nullptr) != CL_SUCCESS) {
+        return nullptr;
+    }
+    return parent ? parent : buffer;
+}
+
 // 独自カーネルでは転送APIの範囲検査が働かないため、最終行の末尾まで実容量に収まるか確認する。
 static bool copyBufferFits(const RGYFrameInfo& plane, uint64_t offset, size_t rowBytes, size_t rows) {
     size_t bytes = 0;
@@ -2665,8 +2674,10 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                 bool copiedByKernel = false;
                 // Intel OpenCLのclEnqueueCopyBufferRectは実効帯域が極めて低い(Arc A380で約20GB/s)ため、
                 // 非重複GPUバッファ間の2Dコピーはuint4整列コピーカーネルを優先使用する。
+                const auto srcRoot = copyBufferRoot((cl_mem)planeSrc.ptr[0]);
+                const auto dstRoot = copyBufferRoot((cl_mem)planeDst.ptr[0]);
                 if (!m_frameCopyKernelFailed.load(std::memory_order_relaxed)
-                    && (cl_mem)planeSrc.ptr[0] != (cl_mem)planeDst.ptr[0]
+                    && srcRoot && dstRoot && srcRoot != dstRoot
                     && copyBufferFits(planeDst, dst_origin[0], region[0], region[1])
                     && copyBufferFits(planeSrc, src_origin[0] + (uint64_t)src_origin[1] * planeSrc.pitch[0], region[0], region[1])) {
                     auto copyProgram = getCspCopyProgram(planeDst, planeSrc);
@@ -2898,12 +2909,12 @@ bool RGYOpenCLContext::copyFrameKernel(RGYFrameInfo *dst, const RGYFrameInfo *sr
         if (!copyBufferFits(source[i], 0, rowBytes[i], rows[i]) || !copyBufferFits(target[i], 0, rowBytes[i], rows[i])) return false;
         maxBytes = std::max(maxBytes, rowBytes[i]);
         totalRows += rows[i];
-        buffers[i * 2] = (cl_mem)source[i].ptr[0];
-        buffers[i * 2 + 1] = (cl_mem)target[i].ptr[0];
+        buffers[i * 2] = copyBufferRoot((cl_mem)source[i].ptr[0]);
+        buffers[i * 2 + 1] = copyBufferRoot((cl_mem)target[i].ptr[0]);
+        if (!buffers[i * 2] || !buffers[i * 2 + 1]) return false;
     }
     if (totalRows > (size_t)std::numeric_limits<int>::max()) return false;
     // 同じbufferをplane間で並列に書かず、alias時は旧コピーの順序を維持する。
-    // 別handleが指す重複領域は記述子だけでは判定できないため、呼出側は非重複を保証する。
     for (int i = 0; i < planes * 2; i++) {
         for (int j = 0; j < i; j++) if (buffers[i] == buffers[j]) return false;
     }
