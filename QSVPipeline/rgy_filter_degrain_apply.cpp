@@ -1358,6 +1358,32 @@ RGY_ERR RGYFilterDegrain::emitDegrainFrame(const RGYFilterDegrainFrameSet &frame
                 AddMessage(RGY_LOG_ERROR, _T("failed to build degrain mix plan: %s.\n"), get_err_mes(planErr));
                 return planErr;
             }
+            const bool useFastU8x4 = (RGY_CSP_BIT_DEPTH[planeDst.csp] <= 8)
+                && (analysisLayout().temporalDirections == 2)
+                && (prm->degrain.pel <= 1)
+                && (analysisLayout().blockSize == 32)
+                && (analysisLayout().overlap == 16)
+                && (analysisLayout().step == 16)
+                && (planeScaleX == 1)
+                && (planeScaleY == 1)
+                && ((planeDst.pitch[0] & 3) == 0)
+                && ((planePitch & 3) == 0);
+            if (useFastU8x4) {
+                return program->kernel("kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4").config(
+                    queue, RGYWorkSize(4, 16), RGYWorkSize(divCeil(planeDst.width, 4), planeDst.height), { planEvent }, planeEvent).launch(
+                    (cl_mem)planeDst.ptr[0], planeDst.pitch[0],
+                    (cl_mem)planeCur.ptr[0], planePitch,
+                    (cl_mem)refPlanes[0].ptr[0],
+                    (cl_mem)refPlanes[1].ptr[0],
+                    planeDst.width, planeDst.height,
+                    mv->mem(),
+                    analysisLayout().blocksX,
+                    analysisLayout().blocksY,
+                    degrainScaleCovered(analysisLayout().coveredWidth, planeScaleX),
+                    degrainScaleCovered(analysisLayout().coveredHeight, planeScaleY),
+                    windowRamp->mem(),
+                    planState.plan->mem());
+            }
             return program->kernel("kernel_degrain_degrain_overlap_plane_ramp_plan").config(
                 queue, local, global, { planEvent }, planeEvent).launch(
                 (cl_mem)planeDst.ptr[0], planeDst.pitch[0],

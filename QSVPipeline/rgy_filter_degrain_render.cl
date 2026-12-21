@@ -1118,6 +1118,266 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp(
         0, 0, 0, 0, (__global const float *)0);
 }
 
+// 8bit / refs==2 / pel<=1 / blockSize==32 / overlap==16 / step==16 / scale==1 向け高速パス:
+// local=(4,16) で16x16重複タイルを64スレッド(1スレッド横4画素)で処理し、
+// 4重複ブロックの MV/mixPlan/windowRamp を SLM へ1回だけキャッシュしつつ、
+// 同一MVを持つ参照画素ロードを最大4ブロック間で共有する (演算・丸め順序は従来版と完全一致)。
+#if DEGRAIN_REFS == 2 && DEGRAIN_PEL <= 1
+static inline uchar4 degrain_load_u8x4_mirror(
+    __global const uchar *ref,
+    const int pitch,
+    const int width,
+    const int height,
+    const int x,
+    const int y) {
+    const int ry = degrain_mirror_coord(y, height);
+    __global const uchar *row = ref + ry * pitch;
+    if (x >= 0 && x <= width - 4) {
+        return vload4(0, row + x);
+    }
+    return (uchar4)(
+        row[degrain_mirror_coord(x + 0, width)],
+        row[degrain_mirror_coord(x + 1, width)],
+        row[degrain_mirror_coord(x + 2, width)],
+        row[degrain_mirror_coord(x + 3, width)]);
+}
+#endif
+
+__attribute__((reqd_work_group_size(4, 16, 1)))
+__kernel void kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4(
+    __global uchar *dst,
+    const int dst_pitch,
+    __global const uchar *cur,
+    const int cur_pitch,
+    __global const uchar *refBackward1,
+    __global const uchar *refForward1,
+    const int width,
+    const int height,
+    __global const degrain_mv_t *mv,
+    const int blocksX,
+    const int blocksY,
+    const int coveredWidth,
+    const int coveredHeight,
+    __global const float *windowRamp,
+    __global const float *mixPlan) {
+#if DEGRAIN_REFS == 2 && DEGRAIN_PEL <= 1
+    __local float lSrcW[4];
+    __local float lRefW[4][2];
+    __local short lDx[4][2];
+    __local short lDy[4][2];
+    __local float lRampX[16];
+    __local float lRampY[16];
+
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int lid = ly * 4 + lx;
+    const int gx = (int)get_group_id(0);
+    const int gy = (int)get_group_id(1);
+    const int renderBlocksX = degrain_render_const_blocks_x(blocksX);
+    const int renderBlocksY = degrain_render_const_blocks_y(blocksY);
+    const int renderCoveredWidth = degrain_render_const_covered_width(coveredWidth, 1);
+    const int renderCoveredHeight = degrain_render_const_covered_height(coveredHeight, 1);
+
+    const bool fastUniform = (gx < renderBlocksX) && (gy < renderBlocksY)
+        && ((gx * 16 + 16) <= min(width, renderCoveredWidth))
+        && ((gy * 16 + 16) <= min(height, renderCoveredHeight));
+    if (fastUniform) {
+        const int usePrevX = (gx > 0);
+        const int usePrevY = (gy > 0);
+        const int blockCountX = usePrevX ? 2 : 1;
+        const int blockCountY = usePrevY ? 2 : 1;
+        const int primaryBlock = gy * renderBlocksX + gx;
+
+        if (lid < 4) {
+            const int bx = lid & 1;
+            const int by = lid >> 1;
+            float sw = 1.0f, rw0 = 0.0f, rw1 = 0.0f;
+            short dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
+            if (bx < blockCountX && by < blockCountY) {
+                const int blk = primaryBlock - by * renderBlocksX - bx;
+                const int pOff = blk * 3;
+                sw = mixPlan[pOff + 0];
+                rw0 = mixPlan[pOff + 1];
+                rw1 = mixPlan[pOff + 2];
+                if (rw0 > 0.0f) {
+                    const degrain_mv_t m0 = mv[blk * 2 + 0];
+                    dx0 = m0.dx;
+                    dy0 = m0.dy;
+                }
+                if (rw1 > 0.0f) {
+                    const degrain_mv_t m1 = mv[blk * 2 + 1];
+                    dx1 = m1.dx;
+                    dy1 = m1.dy;
+                }
+            }
+            lSrcW[lid] = sw;
+            lRefW[lid][0] = rw0;
+            lRefW[lid][1] = rw1;
+            lDx[lid][0] = dx0;
+            lDy[lid][0] = dy0;
+            lDx[lid][1] = dx1;
+            lDy[lid][1] = dy1;
+        }
+        if (lid < 16) {
+            lRampX[lid] = windowRamp[lid];
+            lRampY[lid] = windowRamp[16 + lid];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 各参照方向でアクティブな全ブロックの (dx, dy) が一致するか判定し、一致時はロードを1回に統合する。
+        int anyRef0 = 0, sameMV0 = 1, sharedDx0 = 0, sharedDy0 = 0;
+        int anyRef1 = 0, sameMV1 = 1, sharedDx1 = 0, sharedDy1 = 0;
+        for (int by = 0; by < blockCountY; by++) {
+            for (int bx = 0; bx < blockCountX; bx++) {
+                const int k = by * 2 + bx;
+                if (lRefW[k][0] > 0.0f) {
+                    const int dx = (int)lDx[k][0];
+                    const int dy = (int)lDy[k][0];
+                    if (!anyRef0) {
+                        anyRef0 = 1;
+                        sharedDx0 = dx;
+                        sharedDy0 = dy;
+                    } else if (dx != sharedDx0 || dy != sharedDy0) {
+                        sameMV0 = 0;
+                    }
+                }
+                if (lRefW[k][1] > 0.0f) {
+                    const int dx = (int)lDx[k][1];
+                    const int dy = (int)lDy[k][1];
+                    if (!anyRef1) {
+                        anyRef1 = 1;
+                        sharedDx1 = dx;
+                        sharedDy1 = dy;
+                    } else if (dx != sharedDx1 || dy != sharedDy1) {
+                        sameMV1 = 0;
+                    }
+                }
+            }
+        }
+
+        const int x = gx * 16 + lx * 4;
+        const int y = gy * 16 + ly;
+        const uchar4 curU = as_uchar4(*((__global const uint *)(cur + y * cur_pitch + x)));
+        const float4 curF = convert_float4(curU);
+
+        float4 sharedR0 = (float4)0.0f;
+        if (anyRef0 && sameMV0) {
+            sharedR0 = convert_float4(degrain_load_u8x4_mirror(refBackward1, cur_pitch, width, height, x + sharedDx0, y + sharedDy0));
+        }
+        float4 sharedR1 = (float4)0.0f;
+        if (anyRef1 && sameMV1) {
+            sharedR1 = convert_float4(degrain_load_u8x4_mirror(refForward1, cur_pitch, width, height, x + sharedDx1, y + sharedDy1));
+        }
+
+        const float4 wxPrev = usePrevX
+            ? (float4)(lRampX[lx * 4 + 0], lRampX[lx * 4 + 1], lRampX[lx * 4 + 2], lRampX[lx * 4 + 3])
+            : (float4)0.0f;
+        const float4 wx0 = (float4)1.0f - wxPrev;
+        const float wyPrev = usePrevY ? lRampY[ly] : 0.0f;
+        const float wy[2] = { 1.0f - wyPrev, wyPrev };
+
+        float4 sampleSum = (float4)0.0f;
+        float4 weightSum = (float4)0.0f;
+        for (int by = 0; by < blockCountY; by++) {
+            const float wyVal = wy[by];
+            for (int bx = 0; bx < blockCountX; bx++) {
+                const int k = by * 2 + bx;
+                float4 mixed = curF * lSrcW[k];
+                const float rw0 = lRefW[k][0];
+                if (rw0 > 0.0f) {
+                    const float4 r0 = sameMV0 ? sharedR0
+                        : convert_float4(degrain_load_u8x4_mirror(refBackward1, cur_pitch, width, height, x + (int)lDx[k][0], y + (int)lDy[k][0]));
+                    mixed = fma(r0, (float4)rw0, mixed);
+                }
+                const float rw1 = lRefW[k][1];
+                if (rw1 > 0.0f) {
+                    const float4 r1 = sameMV1 ? sharedR1
+                        : convert_float4(degrain_load_u8x4_mirror(refForward1, cur_pitch, width, height, x + (int)lDx[k][1], y + (int)lDy[k][1]));
+                    mixed = fma(r1, (float4)rw1, mixed);
+                }
+                const int4 sampleI = clamp(convert_int4_rte(mixed), (int4)0, (int4)255);
+                const float4 w = ((bx == 0) ? wx0 : wxPrev) * wyVal;
+                const int4 wPos = isgreater(w, (float4)0.0f);
+                sampleSum = select(sampleSum, fma(convert_float4(sampleI), w, sampleSum), wPos);
+                weightSum = select(weightSum, weightSum + w, wPos);
+            }
+        }
+
+        const int4 finalI = select(convert_int4(curU), convert_int4_rte(sampleSum / weightSum), isgreater(weightSum, (float4)0.0f));
+        const uchar4 outU = convert_uchar4(clamp(finalI, (int4)0, (int4)255));
+        *((__global uint *)(dst + y * dst_pitch + x)) = as_uint(outU);
+        return;
+    }
+
+    // 右端・下端など非一様タイルのみ画素単位で厳密フォールバック
+    const int baseX = gx * 16 + lx * 4;
+    const int y = gy * 16 + ly;
+    if (y >= height) {
+        return;
+    }
+    for (int px = 0; px < 4; px++) {
+        const int x = baseX + px;
+        if (x >= width) {
+            break;
+        }
+        const int fallback = (int)cur[y * cur_pitch + x];
+        if (!degrain_is_covered_pixel(x, y, renderCoveredWidth, renderCoveredHeight)) {
+            dst[y * dst_pitch + x] = (uchar)fallback;
+            continue;
+        }
+        const int primaryBlockX = min(x >> 4, renderBlocksX - 1);
+        const int primaryBlockY = min(y >> 4, renderBlocksY - 1);
+        const int primaryLocalX = x - (primaryBlockX << 4);
+        const int primaryLocalY = y - (primaryBlockY << 4);
+        const int primaryBlock = primaryBlockY * renderBlocksX + primaryBlockX;
+        const int usePrevBlockX = (primaryBlockX > 0 && primaryLocalX < 16);
+        const int usePrevBlockY = (primaryBlockY > 0 && primaryLocalY < 16);
+        const float wxPrev = usePrevBlockX ? windowRamp[primaryLocalX] : 0.0f;
+        const float wyPrev = usePrevBlockY ? windowRamp[16 + primaryLocalY] : 0.0f;
+        const float wxArr[2] = { 1.0f - wxPrev, wxPrev };
+        const float wyArr[2] = { 1.0f - wyPrev, wyPrev };
+        const int blockCountX = usePrevBlockX ? 2 : 1;
+        const int blockCountY = usePrevBlockY ? 2 : 1;
+        float sampleSum = 0.0f;
+        float weightSum = 0.0f;
+        for (int byIndex = 0; byIndex < blockCountY; byIndex++) {
+            const int localY = primaryLocalY + byIndex * 16;
+            const int blockY = primaryBlockY - byIndex;
+            const int blockRow = primaryBlock - byIndex * renderBlocksX;
+            for (int bxIndex = 0; bxIndex < blockCountX; bxIndex++) {
+                const int localX = primaryLocalX + bxIndex * 16;
+                const int blockX = primaryBlockX - bxIndex;
+                if (localX < 0 || localX >= 32 || localY < 0 || localY >= 32
+                    || blockX < 0 || blockX >= renderBlocksX || blockY < 0 || blockY >= renderBlocksY) {
+                    continue;
+                }
+                const int block = blockRow - bxIndex;
+                const int pOff = block * 3;
+                float mixedValue = (float)fallback * mixPlan[pOff];
+                const float rw0 = mixPlan[pOff + 1];
+                if (rw0 > 0.0f) {
+                    const degrain_mv_t m0 = mv[block * 2 + 0];
+                    const int rx = degrain_mirror_coord(x + (int)m0.dx, width);
+                    const int ry = degrain_mirror_coord(y + (int)m0.dy, height);
+                    mixedValue = fma((float)refBackward1[ry * cur_pitch + rx], rw0, mixedValue);
+                }
+                const float rw1 = mixPlan[pOff + 2];
+                if (rw1 > 0.0f) {
+                    const degrain_mv_t m1 = mv[block * 2 + 1];
+                    const int rx = degrain_mirror_coord(x + (int)m1.dx, width);
+                    const int ry = degrain_mirror_coord(y + (int)m1.dy, height);
+                    mixedValue = fma((float)refForward1[ry * cur_pitch + rx], rw1, mixedValue);
+                }
+                const int sample = clamp(convert_int_rte(mixedValue), 0, 255);
+                degrain_accumulate_weighted_sample_fp32(&sampleSum, &weightSum, sample, wxArr[bxIndex] * wyArr[byIndex]);
+            }
+        }
+        const int result = degrain_finalize_weighted_sample_fp32(sampleSum, weightSum, fallback);
+        dst[y * dst_pitch + x] = (uchar)clamp(result, 0, 255);
+    }
+#endif
+}
+
 // 混合重みを前計算 (kernel_degrain_build_mix_plan_exact) して使う版。引数は末尾のmixPlan以外同じ。
 __attribute__((reqd_work_group_size(16, 16, 1)))
 __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan(
