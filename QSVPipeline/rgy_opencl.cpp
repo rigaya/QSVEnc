@@ -2395,9 +2395,23 @@ void RGYCLSharedFramePool::recycle(RGYCLFrame *frame) {
     }
 }
 
-void RGYCLSharedFramePool::trim(size_t maxFreeFrames) {
+void RGYCLSharedFramePool::trim(size_t maxFreeFrames, size_t maxFreeBytes) {
+    // createFrameBufferと同じく、各プレーンのピッチに含まれる余白も数える。
+    size_t keep = 0;
+    for (const auto& entry : m_frames) {
+        if (keep >= maxFreeFrames) break;
+        const auto& frame = entry.frame->frame;
+        size_t bytes = 0;
+        for (int i = 0; i < RGY_CSP_PLANES[frame.csp]; i++) {
+            const auto plane = getPlane(&frame, (RGY_PLANE)i);
+            bytes += (size_t)plane.pitch[0] * plane.height;
+        }
+        if (bytes > maxFreeBytes) break;
+        maxFreeBytes -= bytes;
+        keep++;
+    }
     // 古い返却画像を残し、余剰の新しい画像だけを安全に解放する。貸出中の画像には触れない。
-    while (m_frames.size() > maxFreeFrames) {
+    while (m_frames.size() > keep) {
         auto& entry = m_frames.back();
         if (entry.readyEvent() != nullptr) {
             entry.readyEvent.wait();

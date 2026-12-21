@@ -1611,8 +1611,7 @@ RGY_ERR RGYFilterKfm::initRtgmc(const std::shared_ptr<RGYFilterParamKfm>& prm, s
     rtgmcParam->timebase = prm->timebase;
     rtgmcParam->bOutOverwrite = false;
     rtgmcParam->sharedAnalysisMode = sharedAnalysisMode;
-    // reset ごとの EDI フレームプール全破棄による clCreateBuffer 再確保 Churn を防ぐため、
-    // NVEnc と同様に十分な枚数を保持する。
+    // リセット後の再確保を抑える。保持量はRTGMC側でバイト数でも制限する。
     rtgmcParam->ediPoolResetRetainFrames = 64;
 
     rtgmc = std::make_unique<RGYFilterRtgmc>(m_cl);

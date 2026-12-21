@@ -2700,8 +2700,9 @@ void RGYFilterRtgmc::resetTemporalState() {
     if (m_ediSideDataFramePool) {
         const auto prm = std::dynamic_pointer_cast<RGYFilterParamRtgmc>(m_param);
         if (prm && prm->ediPoolResetRetainFrames > 0) {
-            // 窓の巻き戻し後に使う分だけ残し、高水位の余剰を持ち越さない。
-            m_ediSideDataFramePool->trim(prm->ediPoolResetRetainFrames);
+            // 1440x1080の8bit YUV420は64枚分を目安にし、高解像度や高ビット深度での持ち越しを抑える。
+            constexpr size_t maxEdiPoolBytes = 160ULL * 1024 * 1024;
+            m_ediSideDataFramePool->trim(prm->ediPoolResetRetainFrames, maxEdiPoolBytes);
         } else {
             m_ediSideDataFramePool->clear();
         }
