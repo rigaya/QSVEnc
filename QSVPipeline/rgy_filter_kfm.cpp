@@ -2915,13 +2915,28 @@ RGY_ERR RGYFilterKfm::runUcfNoisePreprocessFromSource(const RGYFrameInfo *pInput
             return RGY_ERR_UNSUPPORTED;
         }
         RGYOpenCLEvent planeEvent;
-        auto err = m_programs[KFM_PROG_UCF].get()->kernel(interleavedUVPlane ? "kernel_kfm_ucf_preprocess_uv" : "kernel_kfm_ucf_preprocess")
-            .config(queue, RGYWorkSize(32, 4), RGYWorkSize(divCeil(dst.width, 4), dst.height), waitHere, (!inOrder || iplane == lastPlane) ? &planeEvent : nullptr)
-            .launch((cl_mem)dst.ptr[0], dst.pitch[0], (cl_mem)src.ptr[0], src.pitch[0],
-                dst.width, dst.height, srcXOffset, srcYOffset, srcYStep,
-                progV.offset->mem(), progV.coeff->mem(),
-                progH.offset->mem(), progH.coeffVec4->mem(),
-                KFM_UCF_NOISE_LIMIT_NMIN, KFM_UCF_NOISE_LIMIT_RANGE);
+        const bool useFast8 = (RGY_CSP_BIT_DEPTH[dst.csp] == 8) && !interleavedUVPlane
+            && dst.width >= 9 && dst.height >= 9
+            && progH.sourceSize == progH.targetSize;
+        RGY_ERR err = RGY_ERR_NONE;
+        if (useFast8) {
+            err = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_preprocess_fast8")
+                .config(queue, RGYWorkSize(128, 1), RGYWorkSize(divCeil(dst.width, 120) * 128, divCeil(dst.height, 4)),
+                    waitHere, (!inOrder || iplane == lastPlane) ? &planeEvent : nullptr)
+                .launch((cl_mem)dst.ptr[0], dst.pitch[0], (cl_mem)src.ptr[0], src.pitch[0],
+                    dst.width, dst.height, srcXOffset, srcYOffset, srcYStep,
+                    progV.offset->mem(), progV.coeff->mem(),
+                    progH.offset->mem(), progH.coeffVec4->mem(),
+                    KFM_UCF_NOISE_LIMIT_NMIN, KFM_UCF_NOISE_LIMIT_RANGE);
+        } else {
+            err = m_programs[KFM_PROG_UCF].get()->kernel(interleavedUVPlane ? "kernel_kfm_ucf_preprocess_uv" : "kernel_kfm_ucf_preprocess")
+                .config(queue, RGYWorkSize(32, 4), RGYWorkSize(divCeil(dst.width, 4), dst.height), waitHere, (!inOrder || iplane == lastPlane) ? &planeEvent : nullptr)
+                .launch((cl_mem)dst.ptr[0], dst.pitch[0], (cl_mem)src.ptr[0], src.pitch[0],
+                    dst.width, dst.height, srcXOffset, srcYOffset, srcYStep,
+                    progV.offset->mem(), progV.coeff->mem(),
+                    progH.offset->mem(), progH.coeffVec4->mem(),
+                    KFM_UCF_NOISE_LIMIT_NMIN, KFM_UCF_NOISE_LIMIT_RANGE);
+        }
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("UCF融合前処理に失敗 (plane %d): %s.\n"), iplane, get_err_mes(err));
             return err;

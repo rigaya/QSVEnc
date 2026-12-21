@@ -635,6 +635,97 @@ static inline void kfm_ucf_preprocess(
     }
 }
 
+// 8bit 平面向け分離高速パス:
+// 1) フォールバック経路を別カーネル化して命令数とレジスタ負荷を大幅削減
+// 2) 出力120列 + 左右halo 8列 = 128列を128レーン1パスで処理 (2周目の遊休レーン排除)
+// 3) V段の整数丸め結果を float4(16B) ではなく uchar4 packed uint(4B) で SLM 保持し、SLM 読出しを1/4化
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__kernel void kernel_kfm_ucf_preprocess_fast8(
+    __global uchar *dst, const int dstPitch,
+    const __global uchar *src, const int srcPitch,
+    const int width, const int height,
+    const int srcXOffset, const int srcYOffset, const int srcYStep,
+    const __global int *offsetV, const __global float *coeffV,
+    const __global int *offsetH, const __global float *coeffH,
+    const int nmin, const int range) {
+#if bit_depth == 8
+    __local uint tile[128];
+    __local uint origTile[128];
+    const int lane = get_local_id(0);
+    const int baseX = get_group_id(0) * 120;
+    const int y = get_group_id(1) * 4;
+    if (y >= height || baseX >= width) {
+        return;
+    }
+    const int origin = offsetH[baseX];
+    const int sx = min(width - 1, origin + lane) + srcXOffset;
+    const int begin0 = offsetV[y];
+    const int fastV = (y + 3 < height && offsetV[y + 3] == begin0 + 3);
+    const int origOff = baseX - origin;
+    const int canUseOrigTile = fastV && (begin0 + 4 == y) && (origOff >= 0) && (origOff + 119 < 128) && (origin + origOff + 119 < width);
+    float4 v = 0.0f;
+    if (fastV) {
+        uchar raw[12];
+        float sample[12];
+        #pragma unroll
+        for (int i = 0; i < 12; i++) {
+            const uchar px = src[((begin0 + i) * srcYStep + srcYOffset) * srcPitch + sx];
+            raw[i] = px;
+            sample[i] = (float)px;
+        }
+        if (canUseOrigTile) {
+            origTile[lane] = as_uint((uchar4)(raw[4], raw[5], raw[6], raw[7]));
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; i++) {
+                sum = fma(sample[r + i], coeffV[(y + r) * 9 + i], sum);
+            }
+            v[r] = sum;
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int row = min(y + r, height - 1);
+            const int beginR = offsetV[row];
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; i++) {
+                const int iy = min(beginR + i, height - 1);
+                sum = fma((float)src[(iy * srcYStep + srcYOffset) * srcPitch + sx], coeffV[row * 9 + i], sum);
+            }
+            v[r] = sum;
+        }
+    }
+    tile[lane] = as_uint(convert_uchar4(convert_int4(clamp(v, 0.0f, 255.0f) + 0.5f)));
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int x = baseX + lane;
+    if (lane < 120 && x < width) {
+        const int start = offsetH[x] - origin;
+        const int stride = (width + 3) & ~3;
+        float4 sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 9; i++) {
+            sum = fma(convert_float4(as_uchar4(tile[start + i])), (float4)coeffH[i * stride + x], sum);
+        }
+        const int4 noise = convert_int4(clamp(sum, 0.0f, 255.0f) + 0.5f);
+        const uchar4 orig4 = canUseOrigTile ? as_uchar4(origTile[origOff + lane]) : (uchar4)0;
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            if (y + r < height) {
+                const int original = canUseOrigTile
+                    ? (int)orig4[r]
+                    : (int)src[((y + r) * srcYStep + srcYOffset) * srcPitch + x + srcXOffset];
+                dst[(y + r) * dstPitch + x] = (uchar)kfm_ucf_limiter((original - noise[r] + 256) >> 1, 128, 255, nmin, range);
+            }
+        }
+    }
+#endif
+}
+
 // plane形式ごとにchannelsを定数化し、共通本体の分岐とアドレス計算を減らす。
 __attribute__((reqd_work_group_size(32, 4, 1)))
 __kernel void kernel_kfm_ucf_preprocess(
