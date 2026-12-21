@@ -2265,7 +2265,6 @@ RGY_ERR RGYFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame, 
         const bool ediDirectWritten = (filterIdx == RTGMC_FILTER_EDI && ediDirectBuf && childOutFrames[i] == &ediDirectBuf->frame);
         if (ediDirectWritten) {
             ediDirectOutInfo = ediDirectBuf->frame;
-            ediDirectOutInfo.dataList.clear();
             ediDirectBuf->frame.dataList.clear();
             childOutFrames[i] = &ediDirectOutInfo;
         }
