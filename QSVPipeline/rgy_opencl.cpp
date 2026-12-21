@@ -2590,6 +2590,15 @@ RGY_ERR RGYOpenCLContext::copyPlane(RGYFrameInfo *planeDstOrg, const RGYFrameInf
     return copyPlaneField(planeDstOrg, planeSrcOrg, copyMode, copyMode, planeCrop, queue, wait_events, event, perfLabel);
 }
 
+// 独自カーネルでは転送APIの範囲検査が働かないため、最終行の末尾まで実容量に収まるか確認する。
+static bool copyBufferFits(const RGYFrameInfo& plane, uint64_t offset, size_t rowBytes, size_t rows) {
+    size_t bytes = 0;
+    return plane.ptr[0] && plane.pitch[0] > 0 && rows > 0 && rowBytes > 0
+        && clGetMemObjectInfo((cl_mem)plane.ptr[0], CL_MEM_SIZE, sizeof(bytes), &bytes, nullptr) == CL_SUCCESS
+        && offset <= bytes && rowBytes <= bytes - offset
+        && rows - 1 <= (bytes - offset - rowBytes) / plane.pitch[0];
+}
+
 //src/dstで独立にフィールドモードを指定できるコピー。copyPlane()は両者に同じモードを渡すだけの薄いラッパ。
 //フィールド分離/合成(FIELD_TOP/BOTTOM <-> FRAME)では、コピー元とコピー先で1行おき/連続が食い違うため、src/dstを分ける必要がある。
 RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFrameInfo *planeSrcOrg, RGYFrameCopyMode srcMode, RGYFrameCopyMode dstMode, const sInputCrop *planeCrop, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event, const char *perfLabel) {
@@ -2626,7 +2635,10 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
     const int dstLineStep = (dstImage && dstMode != RGYFrameCopyMode::FRAME) ? 2 : 1;
     const int srcLineStep = (srcImage && srcMode != RGYFrameCopyMode::FRAME) ? 2 : 1;
     if (planeCrop) {
-        src_origin[0] += planeCrop->e.left * pixel_size;
+        if (planeCrop->e.left < 0 || planeCrop->e.right < 0 || planeCrop->e.up < 0 || planeCrop->e.bottom < 0) {
+            return RGY_ERR_INVALID_PARAM;
+        }
+        src_origin[0] += (size_t)planeCrop->e.left * pixel_size;
         src_origin[1] += planeCrop->e.up;
     }
     //src/dstでモードが異なると高さも異なりうる(例: フィールド分離ではsrcはフレーム高さの半分、dstは分離先の全高)。小さい方に合わせないとはみ出す
@@ -2639,14 +2651,24 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                     && planeDst.width == planeSrc.width
                     && planeDst.height == planeSrc.height);
             if (canCopyBufferRect) {
+                // フィールド分離時も横幅の上限は元の1行分。倍化したピッチは行送りにだけ使う。
+                const auto crop = planeCrop ? *planeCrop : initCrop();
+                const int64_t width = (int64_t)planeSrc.width - crop.e.left - crop.e.right;
+                const int64_t height = (int64_t)planeSrc.height - crop.e.up - crop.e.bottom;
+                if (width <= 0 || width > planeDst.width || height <= 0 || planeDst.height <= 0
+                    || width + crop.e.left > planeSrcOrg->pitch[0] / pixel_size
+                    || width > planeDstOrg->pitch[0] / pixel_size) {
+                    return RGY_ERR_INVALID_PARAM;
+                }
+                region[0] = (size_t)width * pixel_size;
+                region[1] = (size_t)std::min<int64_t>(height, planeDst.height);
                 bool copiedByKernel = false;
                 // Intel OpenCLのclEnqueueCopyBufferRectは実効帯域が極めて低い(Arc A380で約20GB/s)ため、
                 // 非重複GPUバッファ間の2Dコピーはuint4整列コピーカーネルを優先使用する。
                 if (!m_frameCopyKernelFailed.load(std::memory_order_relaxed)
                     && (cl_mem)planeSrc.ptr[0] != (cl_mem)planeDst.ptr[0]
-                    && region[0] > 0 && region[1] > 0
-                    && region[0] <= (size_t)std::numeric_limits<int>::max()
-                    && region[1] <= (size_t)std::numeric_limits<int>::max()) {
+                    && copyBufferFits(planeDst, dst_origin[0], region[0], region[1])
+                    && copyBufferFits(planeSrc, src_origin[0] + (uint64_t)src_origin[1] * planeSrc.pitch[0], region[0], region[1])) {
                     auto copyProgram = getCspCopyProgram(planeDst, planeSrc);
                     if (copyProgram) {
                         auto kernel = copyProgram->kernel("kernel_copy_buffer_rect");
@@ -2873,6 +2895,7 @@ bool RGYOpenCLContext::copyFrameKernel(RGYFrameInfo *dst, const RGYFrameInfo *sr
             || source[i].width > source[i].pitch[0] / pixelBytes || source[i].width > target[i].pitch[0] / pixelBytes) return false;
         rowBytes[i] = source[i].width * pixelBytes;
         rows[i] = source[i].height;
+        if (!copyBufferFits(source[i], 0, rowBytes[i], rows[i]) || !copyBufferFits(target[i], 0, rowBytes[i], rows[i])) return false;
         maxBytes = std::max(maxBytes, rowBytes[i]);
         totalRows += rows[i];
         buffers[i * 2] = (cl_mem)source[i].ptr[0];
