@@ -529,10 +529,13 @@ void RGYFilterDegrain::requestDegrainMotionSearchProgram(const std::string &norm
         const auto specializedOptions = buildOptions
             + strsprintf(" -D DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE=%d", (int)subgroupSizeSearchParallel);
         auto specializedProgram = buildDegrainCLProgram(cl, log, specializedOptions);
-        if (!specializedProgram) {
+        // 再ビルドで実行幅が変わると固定幅のリダクションが成立しない。
+        if (!specializedProgram
+            || specializedProgram->kernel("kernel_degrain_mv_search_parallel").config(cl->queue(), local, global).subGroupSize() != subgroupSizeSearchParallel
+            || specializedProgram->kernel("kernel_degrain_mv_spatial_refine").config(cl->queue(), local, global).subGroupSize() != subgroupSizeSpatialRefine) {
             if (log) {
                 log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP,
-                    _T("degrain motion search %s subgroup size specialization build failed; using generic subgroup build.\n"), level.c_str());
+                    _T("degrain動き探索%sの固定幅版を使用できないため汎用版を使用します。\n"), level.c_str());
             }
             return program;
         }
@@ -560,16 +563,21 @@ void RGYFilterDegrain::requestDegrainMotionSearchProgram(const std::string &norm
             auto kernel = program->kernel("kernel_degrain_mv_search_sgblock").config(cl->queue(), sgblockLocal, sgblockLocal);
             const int subgroupSize = (int)kernel.subGroupSize();
             const int subgroupCount = (int)kernel.subGroupCount();
+            // 探索と空間補正は同じ起動グループ数を使う。補正側の群数が少ないと末尾のブロックが未更新になる。
+            auto refine = program->kernel("kernel_degrain_mv_spatial_refine_sgblock").config(cl->queue(), sgblockLocal, sgblockLocal);
+            const int refineSize = (int)refine.subGroupSize();
+            const int refineCount = (int)refine.subGroupCount();
             const auto reqdPos = normalizedBuildOptions.find(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION);
             const int minSubgroupSize = (reqdPos != std::string::npos)
                 ? std::atoi(normalizedBuildOptions.c_str() + reqdPos + strlen(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION)) : 8;
-            const bool usable = subgroupSize >= minSubgroupSize && subgroupCount >= 1
+            const bool usable = subgroupSize == refineSize && subgroupCount == refineCount
+                && subgroupSize >= minSubgroupSize && subgroupCount >= 1
                 && subgroupSize * subgroupCount == DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE
                 && subgroupCount <= DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE / minSubgroupSize;
             sgblockBlocksPerGroup->store(usable ? subgroupCount : 0);
             if (log) {
-                log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP, _T("degrain motion search %s sgblock: subgroup size %d, count %d (%s).\n"),
-                    level.c_str(), subgroupSize, subgroupCount, usable ? _T("used") : _T("not used"));
+                log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP, _T("degrain動き探索%sのsgblockは探索が幅%d・%d群、空間補正が幅%d・%d群(%s)。\n"),
+                    level.c_str(), subgroupSize, subgroupCount, refineSize, refineCount, usable ? _T("used") : _T("not used"));
             }
         }
     }
