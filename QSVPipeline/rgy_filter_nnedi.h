@@ -72,6 +72,7 @@ public:
     RGYNnediParam nnedi;
     HMODULE hModule;
     rgy_rational<int> timebase;
+    bool skipUnprocessedChromaCopy;
 
     RGYFilterParamNnedi();
     virtual ~RGYFilterParamNnedi() {};

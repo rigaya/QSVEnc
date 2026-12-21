@@ -1269,6 +1269,38 @@ RGY_ERR RGYFilterDegrain::emitSourceFrame(const RGYFrameInfo *pCurrentFrame, RGY
 
     *pOutputFrameNum = 1;
     if (ppOutputFrames[0] == nullptr) {
+        std::shared_ptr<RGYCLFrame> cacheOwner;
+        for (const auto &owner : m_cacheFrameOwners) {
+            if (owner && owner->frame.ptr[0] == pCurrentFrame->ptr[0]
+                && !cmpFrameInfoCspResolution(&owner->frame, pCurrentFrame)
+                && owner->frame.bitdepth == pCurrentFrame->bitdepth) {
+                cacheOwner = owner;
+                break;
+            }
+        }
+        if (cacheOwner) {
+            // Analyzeモード等の無加工出力では、zero-copyキャッシュ所有バッファをそのまま返してコピーを省略する。
+            for (const auto &we : wait_events) {
+                if (we() != nullptr) {
+                    auto err = queue.enqueueWait(we);
+                    if (err != RGY_ERR_NONE) return err;
+                }
+            }
+            if (event) {
+                auto err = queue.getmarker(*event);
+                if (err != RGY_ERR_NONE) return err;
+            }
+            m_sourceOutputFrameOwner = std::move(cacheOwner);
+            m_sourceOutputFrameInfo = *pCurrentFrame;
+            // SourceTwinはキャッシュ登録時に消費済みなので外し、上流プールの長期保持を防ぐ。
+            m_sourceOutputFrameInfo.dataList.erase(std::remove_if(m_sourceOutputFrameInfo.dataList.begin(), m_sourceOutputFrameInfo.dataList.end(),
+                [](const std::shared_ptr<RGYFrameData> &data) {
+                    return std::dynamic_pointer_cast<RGYFrameDataRtgmcSourceTwin>(data) != nullptr;
+                }), m_sourceOutputFrameInfo.dataList.end());
+            ppOutputFrames[0] = &m_sourceOutputFrameInfo;
+            return RGY_ERR_NONE;
+        }
+        m_sourceOutputFrameOwner.reset();
         ppOutputFrames[0] = &m_frameBuf[0]->frame;
     }
 
@@ -1482,6 +1514,8 @@ void RGYFilterDegrain::resetTemporalState() {
     for (auto &owner : m_cacheFrameOwners) {
         owner.reset();
     }
+    m_sourceOutputFrameOwner.reset();
+    m_sourceOutputFrameInfo = RGYFrameInfo();
     m_inputCount = 0;
     m_drainCount = 0;
     m_lastAnalysisUsedSearchLuma = false;
@@ -1556,6 +1590,8 @@ void RGYFilterDegrain::close() {
     for (auto &owner : m_cacheFrameOwners) {
         owner.reset();
     }
+    m_sourceOutputFrameOwner.reset();
+    m_sourceOutputFrameInfo = RGYFrameInfo();
     for (auto &frame : m_cacheFrames) {
         frame.reset();
     }

@@ -623,6 +623,7 @@ RGY_ERR RGYFilterRtgmcEdi::initNnediAdapterState(NnediAdapterState &state, const
     nnedi->nnedi.errortype = VPP_NNEDI_ETYPE_ABS;
     nnedi->nnedi.clamp = 1;
     nnedi->nnedi.doubleHeight = false;
+    nnedi->skipUnprocessedChromaCopy = !chroma;
     nnedi->hModule = prm->hModule ? prm->hModule : m_cl->getModuleHandle();
     nnedi->frameIn = prm->sourceFrameIn;
     nnedi->frameOut = prm->sourceFrameIn;
@@ -922,7 +923,7 @@ RGY_ERR RGYFilterRtgmcEdi::runTemporalYadif(const RGYFrameInfo *pBobInputFrame, 
 }
 
 RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
-    RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
+    RGYFrameInfo *pDirectOutputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
     RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event,
     const RGYFilterParamRtgmcEdi &prm) {
     *pOutputFrameNum = 0;
@@ -948,7 +949,10 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
             pBobInputFrame->inputFrameId);
         return RGY_ERR_INVALID_CALL;
     }
-    auto pOutFrame = m_frameBuf[0].get();
+    const bool useDirectOutput = pDirectOutputFrame && pDirectOutputFrame->ptr[0]
+        && !cmpFrameInfoCspResolution(pDirectOutputFrame, pBobInputFrame)
+        && pDirectOutputFrame->bitdepth == pBobInputFrame->bitdepth;
+    RGYFrameInfo *pOutFrameInfo = useDirectOutput ? pDirectOutputFrame : &m_frameBuf[0]->frame;
     RGYFrameInfo *mainFrame = nullptr;
     const RGYFrameInfo *mainSelected = nullptr;
     RGYOpenCLEvent mainEvent;
@@ -968,7 +972,7 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
     }
 
     RGYOpenCLEvent copyEvent;
-    auto dstY = getPlane(&pOutFrame->frame, RGY_PLANE_Y);
+    auto dstY = getPlane(pOutFrameInfo, RGY_PLANE_Y);
     const auto srcY = getPlane(mainFrame, RGY_PLANE_Y);
     auto err = m_cl->copyPlane(&dstY, &srcY, nullptr, queue,
         (mainEvent() != nullptr) ? std::vector<RGYOpenCLEvent>{ mainEvent } : std::vector<RGYOpenCLEvent>(), &copyEvent);
@@ -979,9 +983,9 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
 
     RGYOpenCLEvent finalCopyEvent = copyEvent;
     if (useChroma) {
-        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrame->frame.csp]);
+        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrameInfo->csp]);
         for (int iplane = 1; iplane < chromaPlanes; iplane++) {
-            auto dstPlane = getPlane(&pOutFrame->frame, (RGY_PLANE)iplane);
+            auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
             const auto srcPlane = getPlane(chromaFrame, (RGY_PLANE)iplane);
             if (dstPlane.ptr[0] == nullptr || srcPlane.ptr[0] == nullptr) {
                 continue;
@@ -1002,9 +1006,9 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
             finalCopyEvent = planeEvent;
         }
     } else {
-        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrame->frame.csp]);
+        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrameInfo->csp]);
         for (int iplane = 1; iplane < chromaPlanes; iplane++) {
-            auto dstPlane = getPlane(&pOutFrame->frame, (RGY_PLANE)iplane);
+            auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
             const auto srcPlane = getPlane(pBobInputFrame, (RGY_PLANE)iplane);
             if (dstPlane.ptr[0] == nullptr || srcPlane.ptr[0] == nullptr) {
                 continue;
@@ -1024,8 +1028,8 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
     if (event) {
         *event = finalCopyEvent;
     }
-    copyFramePropWithoutRes(&pOutFrame->frame, pBobInputFrame);
-    pOutFrame->frame.picstruct = RGY_PICSTRUCT_FRAME;
+    copyFramePropWithoutRes(pOutFrameInfo, pBobInputFrame);
+    pOutFrameInfo->picstruct = RGY_PICSTRUCT_FRAME;
     if (dumpRequested(m_nFrame)) {
         auto dumpWaitEvents = wait_events;
         if (mainEvent() != nullptr) {
@@ -1040,14 +1044,14 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
         const int target = targetField(pBobInputFrame, pSourceInputFrame);
         const auto *dumpSrc = (mainSelected != nullptr) ? mainSelected : mainFrame;
         auto dumpErr = rtgmcEdiDumpTrace(m_dumpDir, m_dumpJsonl, m_nFrame, target,
-            pBobInputFrame, pSourceInputFrame, pSourceInputFrame, dumpSrc, &pOutFrame->frame, m_cl, queue, dumpWaitEvents);
+            pBobInputFrame, pSourceInputFrame, pSourceInputFrame, dumpSrc, pOutFrameInfo, m_cl, queue, dumpWaitEvents);
         if (dumpErr != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to dump rtgmc-edi NNEDI adapter diagnostic frames: %s.\n"), get_err_mes(dumpErr));
             return dumpErr;
         }
     }
     m_nFrame++;
-    ppOutputFrames[0] = &pOutFrame->frame;
+    ppOutputFrames[0] = pOutFrameInfo;
     *pOutputFrameNum = 1;
     return RGY_ERR_NONE;
 }
@@ -1055,6 +1059,7 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
 RGY_ERR RGYFilterRtgmcEdi::run_filter_impl(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pEdiInputFrame, const RGYFrameInfo *pSourceInputFrame, RGYFrameInfo **ppOutputFrames,
     int *pOutputFrameNum, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events,
     RGYOpenCLEvent *event) {
+    RGYFrameInfo *directOutput = ppOutputFrames ? ppOutputFrames[0] : nullptr;
     *pOutputFrameNum = 0;
     ppOutputFrames[0] = nullptr;
 
@@ -1064,7 +1069,7 @@ RGY_ERR RGYFilterRtgmcEdi::run_filter_impl(const RGYFrameInfo *pBobInputFrame, c
         return RGY_ERR_INVALID_PARAM;
     }
     if (prm->mode == VppRtgmcEdiMode::NNEDI3) {
-        return runNnediAdapter(pBobInputFrame, pSourceInputFrame, ppOutputFrames, pOutputFrameNum, queue, wait_events, event, *prm);
+        return runNnediAdapter(pBobInputFrame, pSourceInputFrame, directOutput, ppOutputFrames, pOutputFrameNum, queue, wait_events, event, *prm);
     }
 
     if (!pBobInputFrame || !pBobInputFrame->ptr[0] || !pEdiInputFrame || !pEdiInputFrame->ptr[0]) {

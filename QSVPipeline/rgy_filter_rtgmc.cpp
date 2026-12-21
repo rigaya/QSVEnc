@@ -2240,9 +2240,16 @@ RGY_ERR RGYFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame, 
         && m_pendingOutputFrames.size() < m_frameBuf.size()
         && (storePending || *pOutputFrameNum < RGY_RTGMC_MAX_OUT_FRAMES)
         ? &m_frameBuf[m_outputBufferIndex]->frame : nullptr;
+    std::shared_ptr<RGYCLFrame> ediDirectBuf;
+    if (filterIdx == RTGMC_FILTER_EDI && pInputFrame && pInputFrame->ptr[0] && m_ediSideDataFramePool) {
+        ediDirectBuf = m_ediSideDataFramePool->acquire(pInputFrame);
+        if (ediDirectBuf) {
+            resetRtgmcFrameState(ediDirectBuf->frame);
+        }
+    }
     int childOutFrameNum = 0;
     RGYFrameInfo *childOutFrames[RGY_RTGMC_MAX_OUT_FRAMES] = { 0 };
-    childOutFrames[0] = directOutput;
+    childOutFrames[0] = directOutput ? directOutput : (ediDirectBuf ? &ediDirectBuf->frame : nullptr);
     RGYOpenCLEvent childEvent;
     auto sts = runNestedFilter(filterIdx, pInputFrame, childOutFrames, &childOutFrameNum, queue, wait_events, &childEvent);
     if (sts != RGY_ERR_NONE) {
@@ -2251,7 +2258,17 @@ RGY_ERR RGYFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame, 
     const bool directWritten = directOutput && childOutFrameNum == 1 && childOutFrames[0] == directOutput;
     if (directWritten && event) *event = childEvent;
     auto childWaitEvents = rtgmcPropagateWaitEvents(wait_events, childEvent);
+    // ediDirectBuf->frame.dataListに自身へのshared_ptrを入れると自己参照になるため、
+    // 下流に渡す付帯情報だけを別RGYFrameInfoに分離して持つ。
+    RGYFrameInfo ediDirectOutInfo;
     for (int i = 0; i < childOutFrameNum; i++) {
+        const bool ediDirectWritten = (filterIdx == RTGMC_FILTER_EDI && ediDirectBuf && childOutFrames[i] == &ediDirectBuf->frame);
+        if (ediDirectWritten) {
+            ediDirectOutInfo = ediDirectBuf->frame;
+            ediDirectOutInfo.dataList.clear();
+            ediDirectBuf->frame.dataList.clear();
+            childOutFrames[i] = &ediDirectOutInfo;
+        }
         propagateRtgmcInternalFrameData(childOutFrames[i], pInputFrame);
         if (filterIdx == RTGMC_FILTER_ANALYZE) {
             eraseAnalyzeOutputUnusedFrameData(childOutFrames[i]);
@@ -2272,13 +2289,19 @@ RGY_ERR RGYFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame, 
             // Rep1/Rep2 and retouch do not yet expose a stable explicit ref-input API.
             // Keep the edi reference on the frame itself so those workers can switch to it
             // (or to a future direct API) without touching the nested chain again.
-            RGYOpenCLEvent ediRefEvent;
-            sts = attachEdiReference(childOutFrames[i], queue, childWaitEvents, &ediRefEvent);
-            if (sts != RGY_ERR_NONE) {
-                return sts;
-            }
-            if (ediRefEvent() != nullptr) {
-                nextWaitEvents.push_back(ediRefEvent);
+            if (ediDirectWritten) {
+                auto frameData = std::make_shared<RGYFrameDataRtgmcEdi>(ediDirectBuf, childOutFrames[i]->ptr[0]);
+                childOutFrames[i]->dataList.push_back(frameData);
+                storeEdiReference(childOutFrames[i], frameData, childEvent);
+            } else {
+                RGYOpenCLEvent ediRefEvent;
+                sts = attachEdiReference(childOutFrames[i], queue, childWaitEvents, &ediRefEvent);
+                if (sts != RGY_ERR_NONE) {
+                    return sts;
+                }
+                if (ediRefEvent() != nullptr) {
+                    nextWaitEvents.push_back(ediRefEvent);
+                }
             }
             sts = updateCompReferenceStore(childOutFrames[i], queue, childWaitEvents);
             if (sts != RGY_ERR_NONE) {
@@ -2297,19 +2320,39 @@ RGY_ERR RGYFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame, 
             if (filterIdx != RTGMC_FILTER_INPUTTYPE_BLEND || !m_captureIntermediate || !frame || !frame->ptr[0]) {
                 return RGY_ERR_NONE;
             }
-            auto buf = getSharedFrameBuffer(frame);
-            if (buf) {
-                RGYOpenCLEvent captureEvent;
+            std::shared_ptr<RGYCLFrame> buf;
+            RGYOpenCLEvent captureEvent;
+            const auto edi = rtgmcGetAttachedEdi(frame);
+            if (edi && edi->sourcePtr0() == frame->ptr[0] && edi->frame() && edi->frame()->ptr[0]
+                && !cmpFrameInfoCspResolution(edi->frame(), frame) && edi->frame()->bitdepth == frame->bitdepth
+                && edi->frame()->inputFrameId == frame->inputFrameId && edi->frame()->timestamp == frame->timestamp) {
+                // EDI出力と同じ画素を保持するバッファをUCFの中間画像にもそのまま再利用する (zero-copy)。
+                buf = edi->frameRef();
+                for (const auto &we : captureWaitEvents) {
+                    if (we() != nullptr) {
+                        auto err = queue.enqueueWait(we);
+                        if (err != RGY_ERR_NONE) return err;
+                    }
+                }
+                auto err = queue.getmarker(captureEvent);
+                if (err != RGY_ERR_NONE) return err;
+            } else {
+                buf = getSharedFrameBuffer(frame);
+                if (!buf) {
+                    return RGY_ERR_MEMORY_ALLOC;
+                }
                 auto err = m_cl->copyFrame(&buf->frame, frame, nullptr, queue, captureWaitEvents, &captureEvent, RGYFrameCopyMode::FRAME, "rtgmc.intermediate_capture");
                 if (err != RGY_ERR_NONE) {
                     AddMessage(RGY_LOG_ERROR, _T("failed to copy RTGMC intermediate capture frame: %s.\n"), get_err_mes(err));
                     return err;
                 }
                 copyFramePropWithoutRes(&buf->frame, frame);
-                auto frameInfo = buf->frame;
-                frameInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(buf));
-                m_capturedIntermediates.push_back({ buf, frameInfo, captureEvent });
             }
+            // EDIの実体へ参照を戻すと自己参照になるため、捕捉時の付帯情報は別RGYFrameInfoに持つ。
+            auto frameInfo = buf->frame;
+            copyFramePropWithoutRes(&frameInfo, frame);
+            frameInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(buf));
+            m_capturedIntermediates.push_back({ buf, std::move(frameInfo), captureEvent });
             return RGY_ERR_NONE;
         };
         const auto rtgmcParam = std::dynamic_pointer_cast<RGYFilterParamRtgmc>(m_param);

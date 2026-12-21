@@ -247,4 +247,6 @@ protected:
     int m_inputCount;
     int m_drainCount;
     size_t m_outputFrameIdx;
+    std::vector<std::shared_ptr<RGYCLFrame>> m_outputFrameOwners;
+    std::vector<RGYFrameInfo> m_outputFrameInfos;
 };

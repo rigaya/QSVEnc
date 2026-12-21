@@ -1193,16 +1193,35 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
 
     std::shared_ptr<RGYCLFrame> searchLumaFrame;
     const bool useSeparateSearchLuma = prm->attachSearchLuma || m_searchLumaDumpEnabled;
-    auto outFrameBuf = m_frameBuf[m_outputFrameIdx].get();
-    auto pOut = &outFrameBuf->frame;
-    m_outputFrameIdx = (m_outputFrameIdx + 1) % m_frameBuf.size();
-    RGYOpenCLEvent copyEvent;
-    auto err = m_cl->copyFrame(pOut, cur, nullptr, queue, wait_events, &copyEvent, RGYFrameCopyMode::FRAME, "rtgmc_search_prefilter.output_copy");
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-search-prefilter base frame: %s.\n"), get_err_mes(err));
-        return err;
-    }
+    const bool processChroma = prm->chromaMotion && RGY_CSP_PLANES[cur->csp] > 1;
     const bool attachSearchChroma = prm->attachSearchLuma && prm->chromaMotion && RGY_CSP_PLANES[cur->csp] > 1;
+    const bool zeroCopyOutput = prm->attachSearchLuma && !(processChroma && !attachSearchChroma);
+    const size_t outSlot = m_outputFrameIdx;
+    m_outputFrameIdx = (m_outputFrameIdx + 1) % m_frameBuf.size();
+    RGYFrameInfo *pOut = nullptr;
+    RGYOpenCLEvent copyEvent;
+    RGY_ERR err = RGY_ERR_NONE;
+    if (zeroCopyOutput) {
+        // attachSearchLuma有効時はprefilter結果がsearchLumaFrameへ書かれ、pOut画素はcurと同一のまま。
+        // pending.refs[2]をそのまま参照してoutput_copyを省く。
+        if (m_outputFrameOwners.size() != m_frameBuf.size()) {
+            m_outputFrameOwners.resize(m_frameBuf.size());
+            m_outputFrameInfos.resize(m_frameBuf.size());
+        }
+        m_outputFrameOwners[outSlot] = pending.refs[2];
+        m_outputFrameInfos[outSlot] = pending.refs[2]->frame;
+        pOut = &m_outputFrameInfos[outSlot];
+    } else {
+        if (outSlot < m_outputFrameOwners.size()) {
+            m_outputFrameOwners[outSlot].reset();
+        }
+        pOut = &m_frameBuf[outSlot]->frame;
+        err = m_cl->copyFrame(pOut, cur, nullptr, queue, wait_events, &copyEvent, RGYFrameCopyMode::FRAME, "rtgmc_search_prefilter.output_copy");
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-search-prefilter base frame: %s.\n"), get_err_mes(err));
+            return err;
+        }
+    }
     if (useSeparateSearchLuma) {
         searchLumaFrame = createSearchLumaFrame(*cur, attachSearchChroma);
         if (!searchLumaFrame) {
@@ -1227,7 +1246,6 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
         return RGY_ERR_INVALID_CALL;
     }
 
-    const bool processChroma = prm->chromaMotion && RGY_CSP_PLANES[pOut->csp] > 1;
     const bool useSearchRefine1Chain = RTGMC_SEARCH_PREFILTER_USE_SEARCH_REFINE1_CHAIN && prm->searchRefine == 1;
     const bool useSearchRefine2Chain = rtgmcSearchPrefilterUseSearchRefine2Chain(*prm);
     const bool mergeSearchRefine = rtgmcSearchPrefilterMergeSearchRefineEnabled();
@@ -1501,7 +1519,7 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
     }
     const auto *lumaScene = sceneChangeForPlane(pending, RGY_PLANE_Y);
     const cl_mem lumaSceneFlags = (lumaScene && lumaScene->partial) ? lumaScene->partial->mem() : nullptr;
-    std::vector<RGYOpenCLEvent> lumaWaitEvents = { copyEvent };
+    std::vector<RGYOpenCLEvent> lumaWaitEvents = zeroCopyOutput ? wait_events : std::vector<RGYOpenCLEvent>{ copyEvent };
     if (lumaScene && lumaScene->readyEvent() != nullptr) lumaWaitEvents.push_back(lumaScene->readyEvent);
     RGYOpenCLEvent lumaEvent;
     if (useSearchRefine1Chain) {
@@ -1524,7 +1542,7 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
         if (err != RGY_ERR_NONE) return err;
     }
 
-    RGYCLFrame *dumpFrame = searchLumaFrame ? searchLumaFrame.get() : outFrameBuf;
+    RGYCLFrame *dumpFrame = searchLumaFrame ? searchLumaFrame.get() : (zeroCopyOutput ? pending.refs[2].get() : m_frameBuf[outSlot].get());
     RGYOpenCLEvent dumpEvent = lumaEvent;
     std::unique_ptr<RGYCLFrame> debugDumpFrame;
     if (m_searchLumaDumpEnabled && (m_searchLumaDumpStage == "half_search_base" || m_searchLumaDumpStage == "half_search_smoothed")) {
@@ -1921,6 +1939,12 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::run_filter(const RGYFrameInfo *pInputFram
 
 void RGYFilterRtgmcSearchPrefilter::resetTemporalState() {
     clearPendingSearchPrefilterFrames();
+    for (auto &owner : m_outputFrameOwners) {
+        owner.reset();
+    }
+    for (auto &info : m_outputFrameInfos) {
+        info = RGYFrameInfo();
+    }
     m_inputCount = 0;
     m_drainCount = 0;
     m_outputFrameIdx = 0;
@@ -1928,6 +1952,8 @@ void RGYFilterRtgmcSearchPrefilter::resetTemporalState() {
 
 void RGYFilterRtgmcSearchPrefilter::close() {
     clearPendingSearchPrefilterFrames();
+    m_outputFrameOwners.clear();
+    m_outputFrameInfos.clear();
     if (m_searchLumaDump.is_open()) {
         m_searchLumaDump.close();
     }

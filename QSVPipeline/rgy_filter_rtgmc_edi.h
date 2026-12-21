@@ -147,7 +147,7 @@ protected:
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event,
         const RGYFilterParamRtgmcEdi &prm, const bool chroma);
     RGY_ERR runNnediAdapter(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
-        RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
+        RGYFrameInfo *pDirectOutputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event,
         const RGYFilterParamRtgmcEdi &prm);
     int targetField(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pParityFrame = nullptr);

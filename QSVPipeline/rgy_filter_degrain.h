@@ -277,6 +277,8 @@ protected:
     std::vector<std::unique_ptr<RGYCLFrame>> m_cacheFrames;
     std::array<RGYFrameInfo, DEGRAIN_CACHE_SIZE> m_cacheFrameRefs;
     std::array<std::shared_ptr<RGYCLFrame>, DEGRAIN_CACHE_SIZE> m_cacheFrameOwners;
+    std::shared_ptr<RGYCLFrame> m_sourceOutputFrameOwner;
+    RGYFrameInfo m_sourceOutputFrameInfo;
     RGYOpenCLProgramAsync m_degrain;
     RGYOpenCLProgramAsync m_degrainChroma;
     std::unordered_map<std::string, RGYOpenCLProgramAsync> m_degrainMotionSearchPrograms;

@@ -289,7 +289,8 @@ int rgy_nnedi_nns_index(const int nns) {
 RGYFilterParamNnedi::RGYFilterParamNnedi() :
     nnedi(),
     hModule(NULL),
-    timebase() {
+    timebase(),
+    skipUnprocessedChromaCopy(false) {
 }
 
 RGYFilterNnedi::RGYFilterNnedi(shared_ptr<RGYOpenCLContext> context) :
@@ -957,25 +958,29 @@ RGY_ERR RGYFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         if (err != RGY_ERR_NONE) {
             return err;
         }
+        bool initCopyRan = false;
         if (!doubleHeight) {
-            // 処理するplaneの生成側フィールドは、prescreen(cubic)とpredictorで全画素が書かれる。
-            // そのため出力の初期化は、処理するplaneでは残す側(copyField)のフィールドだけをコピーすればよい
-            // (コピー量が半分になる)。処理しないplaneはソースのまま残すため全体をコピーする。
-            const auto fieldCopyMode = (frameMap.copyField == RGYNnediField::Top) ? RGYFrameCopyMode::FIELD_TOP : RGYFrameCopyMode::FIELD_BOTTOM;
+            // 処理するplaneの残すフィールドはprepareFieldReferenceでコピーする。
+            // 生成側は全画素が書かれるため、ここでは処理しないplaneだけを初期化する。
             auto pOutInit = &m_frameBuf[i]->frame;
             for (int iplane = 0; iplane < RGY_CSP_PLANES[pInputFrame->csp]; iplane++) {
+                // 内部アダプターで採用しないUVだけを省き、単独使用時は従来どおり保持する。
+                if (nnediPlaneEnabled(prm->nnedi, iplane)
+                    || (prm->skipUnprocessedChromaCopy && (iplane == (int)RGY_PLANE_U || iplane == (int)RGY_PLANE_V))) {
+                    continue;
+                }
                 auto dstPlane = getPlane(pOutInit, (RGY_PLANE)iplane);
                 const auto srcPlane = getPlane(pInputFrame, (RGY_PLANE)iplane);
-                const auto initCopyMode = nnediPlaneEnabled(prm->nnedi, iplane) ? fieldCopyMode : RGYFrameCopyMode::FRAME;
                 // 同一in-orderキューなので入力待ちは最初のコピーだけに付ければよい
-                err = m_cl->copyPlane(&dstPlane, &srcPlane, nullptr, queue, (i == 0 && iplane == 0) ? wait_events : std::vector<RGYOpenCLEvent>(), nullptr, initCopyMode, "nnedi.output_init_copy");
+                err = m_cl->copyPlane(&dstPlane, &srcPlane, nullptr, queue, (i == 0 && !initCopyRan) ? wait_events : std::vector<RGYOpenCLEvent>(), nullptr, RGYFrameCopyMode::FRAME, "nnedi.output_init_copy");
                 if (err != RGY_ERR_NONE) {
                     AddMessage(RGY_LOG_ERROR, _T("failed to initialize NNEDI output frame %d plane %d: %s.\n"), i, iplane, get_err_mes(err));
                     return err;
                 }
+                initCopyRan = true;
             }
         }
-        err = prepareFieldReference(pInputFrame, i, frameMap, queue, (doubleHeight && i == 0) ? wait_events : std::vector<RGYOpenCLEvent>(), nullptr);
+        err = prepareFieldReference(pInputFrame, i, frameMap, queue, (!initCopyRan && i == 0) ? wait_events : std::vector<RGYOpenCLEvent>(), nullptr);
         if (err != RGY_ERR_NONE) {
             return err;
         }
