@@ -232,7 +232,9 @@ static inline int rtgmc_repair_pos_vertical_restore(
     const int x, const int y,
     const int width, const int height
 ) {
-    int value = rtgmc_repair_pos_rank_limit(input, inputPitch, reference, referencePitch, x, y, width, height);
+    int value = 0;
+    // 5段×3x3×5段の完全展開によるI-cache溢れ(10K命令超)を抑止しつつ、dy==0の二重計算も省く。
+    __attribute__((opencl_unroll_hint(1)))
     for (int dy = -2; dy <= 2; dy++) {
         value = max(value, rtgmc_repair_pos_rank_limit(input, inputPitch, reference, referencePitch, x, y + dy, width, height));
     }
@@ -245,7 +247,8 @@ static inline int rtgmc_repair_neg_vertical_restore(
     const int x, const int y,
     const int width, const int height
 ) {
-    int value = rtgmc_repair_neg_rank_limit(input, inputPitch, reference, referencePitch, x, y, width, height);
+    int value = max_val;
+    __attribute__((opencl_unroll_hint(1)))
     for (int dy = -2; dy <= 2; dy++) {
         value = min(value, rtgmc_repair_neg_rank_limit(input, inputPitch, reference, referencePitch, x, y + dy, width, height));
     }
@@ -631,10 +634,93 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile(
 #if bit_depth <= 8
     // 8bit時はpositive/negativeを1つのuint ((neg<<16)|pos) にパックし、
     // さらにdeltaをSLMに置かず列方向5行スライディング窓で直接verticalPNを生成する。
-    // これによりSLMを28.7KB -> 10.9KBへ削減してXe-core占有率を2.5倍に高め、
-    // barrier回数(3->2)とSLMアクセス回数、3x3加算命令数も半減する。
+    // 内側タイルではStage 1+2で読んだ(input, diff)を32bit uint SLM(origInDiff)に保持して
+    // Stage 4のグローバル再読込を排除し、Stage 4も縦5tapスライディング窓でSLM読込を削減する。
+    // 注意: Intel Arcでは__local ushort書込が32bit語衝突を起こすため必ず__local uintを使用する。
     __local uint verticalPN[RTGMC_SHIMMER_REPAIR_TILE_V_H][RTGMC_SHIMMER_REPAIR_TILE_DELTA_W];
     __local uint localPN[RTGMC_SHIMMER_REPAIR_TILE_L_H][RTGMC_SHIMMER_REPAIR_TILE_W];
+    __local uint origInDiff[RTGMC_SHIMMER_REPAIR_TILE_H][RTGMC_SHIMMER_REPAIR_TILE_W];
+
+    const int fastInterior = (x0 >= 1) && (x0 + RTGMC_SHIMMER_REPAIR_TILE_W < width)
+        && (y0 >= 5) && (y0 + RTGMC_SHIMMER_REPAIR_TILE_H + 5 <= height);
+    if (fastInterior) {
+        const int vRowsPerItem = (RTGMC_SHIMMER_REPAIR_TILE_V_H + RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y - 1) / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
+        const int vRowBegin = ly * vRowsPerItem;
+        const int vRowEnd = min(vRowBegin + vRowsPerItem, RTGMC_SHIMMER_REPAIR_TILE_V_H);
+        for (int ix = lx; ix < RTGMC_SHIMMER_REPAIR_TILE_DELTA_W; ix += RTGMC_SHIMMER_REPAIR_TILE_W) {
+            const int px = x0 - 1 + ix;
+            const __global uchar *inCol = input + px;
+            const __global uchar *refCol = reference + px;
+            const int baseY = y0 - 5 + vRowBegin;
+            int d0 = clamp((int)refCol[(baseY + 0) * referencePitch] - (int)inCol[(baseY + 0) * inputPitch] + range_half, 0, max_val);
+            int d1 = clamp((int)refCol[(baseY + 1) * referencePitch] - (int)inCol[(baseY + 1) * inputPitch] + range_half, 0, max_val);
+            int d2 = clamp((int)refCol[(baseY + 2) * referencePitch] - (int)inCol[(baseY + 2) * inputPitch] + range_half, 0, max_val);
+            int d3 = clamp((int)refCol[(baseY + 3) * referencePitch] - (int)inCol[(baseY + 3) * inputPitch] + range_half, 0, max_val);
+            const int saveCol = (ix >= 1 && ix <= RTGMC_SHIMMER_REPAIR_TILE_W);
+            for (int iy = vRowBegin; iy < vRowEnd; iy++) {
+                const int curY = y0 - 1 + iy;
+                const int inVal = (int)inCol[curY * inputPitch];
+                const int refVal = (int)refCol[curY * referencePitch];
+                const int d4 = clamp(refVal - inVal + range_half, 0, max_val);
+                if (saveCol) {
+                    const int oy = iy - 1;
+                    if ((uint)oy < (uint)RTGMC_SHIMMER_REPAIR_TILE_H) {
+                        origInDiff[oy][ix - 1] = ((uint)inVal << 8) | (uint)d4;
+                    }
+                }
+                const int positive = min(min(min(d0, d1), min(d2, d3)), d4);
+                const int negative = max(max(max(d0, d1), max(d2, d3)), d4);
+                verticalPN[iy][ix] = ((uint)negative << 16) | (uint)positive;
+                d0 = d1; d1 = d2; d2 = d3; d3 = d4;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int rowsPerItem = RTGMC_SHIMMER_REPAIR_TILE_L_H / RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y;
+        const int rowBegin = ly * rowsPerItem;
+        const int rowEnd = rowBegin + rowsPerItem;
+        uint hPN0 = verticalPN[rowBegin][lx] + verticalPN[rowBegin][lx + 1] + verticalPN[rowBegin][lx + 2];
+        uint hPN1 = verticalPN[rowBegin + 1][lx] + verticalPN[rowBegin + 1][lx + 1] + verticalPN[rowBegin + 1][lx + 2];
+        for (int iy = rowBegin; iy < rowEnd; iy++) {
+            const uint hPN2 = verticalPN[iy + 2][lx] + verticalPN[iy + 2][lx + 1] + verticalPN[iy + 2][lx + 2];
+            const uint centerPN = verticalPN[iy + 1][lx + 1];
+            const uint sumPN = hPN0 + hPN1 + hPN2;
+            const uint meanPos = (((sumPN & 0xFFFFu) + 4u) * 7282u) >> 16;
+            const uint meanNeg = (((sumPN >> 16) + 4u) * 7282u) >> 16;
+            const uint positive = min(centerPN & 0xFFFFu, meanPos);
+            const uint negative = max(centerPN >> 16, meanNeg);
+            localPN[iy][lx] = (negative << 16) | positive;
+            hPN0 = hPN1;
+            hPN1 = hPN2;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int x = x0 + lx;
+        const int iyBase = ly * 4;
+        uint w0 = localPN[iyBase + 0][lx];
+        uint w1 = localPN[iyBase + 1][lx];
+        uint w2 = localPN[iyBase + 2][lx];
+        uint w3 = localPN[iyBase + 3][lx];
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int iy = iyBase + k;
+            const uint w4 = localPN[iy + 4][lx];
+            const uint packed = origInDiff[iy][lx];
+            const int inputValue = (int)(packed >> 8);
+            int diff = (int)(packed & 0xFFu);
+            if (diff >= range_half + 1) {
+                const uint upper = max(max(w0 & 0xFFFFu, w1 & 0xFFFFu), max(max(w2 & 0xFFFFu, w3 & 0xFFFFu), w4 & 0xFFFFu));
+                diff = max((int)upper, range_half);
+            } else if (diff <= range_half - 1) {
+                const uint lower = min(min(w0 >> 16, w1 >> 16), min(min(w2 >> 16, w3 >> 16), w4 >> 16));
+                diff = min((int)lower, range_half);
+            }
+            diff = clamp(diff, 0, max_val);
+            *((__global uchar *)pDst + (y0 + iy) * dstPitch + x) = (uchar)clamp(inputValue + diff - range_half, 0, max_val);
+            w0 = w1; w1 = w2; w2 = w3; w3 = w4;
+        }
+        return;
+    }
 
     // Stage 1+2: 縦5tap min/max (verticalPN): logical行 y0-3+iy、delta行 y0-5+iy..y0-1+iy
     {

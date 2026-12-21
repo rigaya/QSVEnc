@@ -670,6 +670,8 @@ RGY_ERR RGYFilterRtgmcShimmerRepair::processFrame(RGYFrameInfo *pOutputFrame, co
         RGYFrameInfo *positiveCorrectionGate = &m_frameBuf[2]->frame;
         RGYFrameInfo *negativeCorrectionGate = &m_frameBuf[3]->frame;
 
+        // 色差プレーンは diff==range_half の早期スキップ率が高く、無条件に全画素を計算するタイル経路より
+        // 元の apply カーネルの方が高速なため(A380実測: apply 91ms vs tile +205ms)、タイル経路は輝度のみとする。
         const auto planeEvent = (iplane == planes - 1) ? event : nullptr;
         auto err = m_useStagedThin4Pad0 && iplane == 0
             ? launchRtgmcShimmerRepairStaged(
