@@ -28,6 +28,7 @@
 #ifndef __API_HOOK_H__
 #define __API_HOOK_H__
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <tchar.h>
@@ -46,21 +47,20 @@ struct hookData {
     std::string sTargetFunctionName;
     void *pNewFunc;
     void *pOrigFunc;
-    void **pOrigFuncSetAdr;
 };
 
 class apihook {
 public:
     apihook();
     ~apihook();
-    int hook(const TCHAR *pTargetModuleName, const char *pTargetFunctionName, void *pNewFunc, void **pOrigFuncSetAdr);
+    int hook(const TCHAR *pTargetModuleName, const char *pTargetFunctionName, void *pNewFunc, std::atomic<void *> *pOrigFuncSetAdr);
     static void print_all_func();
     void fin();
     void fin(const TCHAR *pTargetModuleName, const char *pTargetFunctionName);
     void fin(void *pOrigFuc);
     void *get_orig(const TCHAR *pTargetModuleName, const char *pTargetFunctionName);
 private:
-    static void *hook_function(const TCHAR *pTargetModuleName, const char *pTargetFunctionName, void *pNewFunc);
+    static void *hook_function(const TCHAR *pTargetModuleName, const char *pTargetFunctionName, void *pNewFunc, std::atomic<void *> *pOrigFuncSetAdr = nullptr);
     std::vector<hookData> hookList;
 };
 

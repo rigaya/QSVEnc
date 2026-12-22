@@ -74,14 +74,15 @@ RGY_ERR MFXVideoSession2::InitSessionInitParam() {
 
 #if defined(_WIN32) || defined(_WIN64)
 typedef decltype(GetSystemInfo)* funcGetSystemInfo;
-static int nGetSystemInfoHookThreads = -1;
+static std::atomic<int> nGetSystemInfoHookThreads{ -1 };
 static std::mutex mtxGetSystemInfoHook;
-static funcGetSystemInfo origGetSystemInfoFunc = nullptr;
+static std::atomic<void *> origGetSystemInfoFunc{ nullptr };
 void __stdcall GetSystemInfoHook(LPSYSTEM_INFO lpSystemInfo) {
-    origGetSystemInfoFunc(lpSystemInfo);
-    if (lpSystemInfo && nGetSystemInfoHookThreads > 0) {
+    const int threads = nGetSystemInfoHookThreads.load();
+    reinterpret_cast<funcGetSystemInfo>(origGetSystemInfoFunc.load())(lpSystemInfo);
+    if (lpSystemInfo && threads > 0) {
         decltype(lpSystemInfo->dwActiveProcessorMask) mask = 0;
-        const int nThreads = std::max(1, std::min(nGetSystemInfoHookThreads, (int)sizeof(lpSystemInfo->dwActiveProcessorMask) * 8));
+        const int nThreads = std::max(1, std::min(threads, (int)sizeof(lpSystemInfo->dwActiveProcessorMask) * 8));
         for (int i = 0; i < nThreads; i++) {
             mask |= ((size_t)1 << i);
         }
@@ -263,7 +264,7 @@ mfxStatus MFXVideoSession2::initHW(mfxIMPL& impl, const QSVDeviceNum dev) {
     std::lock_guard<std::mutex> lock(mtxGetSystemInfoHook);
     nGetSystemInfoHookThreads = m_prm.threads;
     apihook api_hook;
-    api_hook.hook(_T("kernel32.dll"), "GetSystemInfo", GetSystemInfoHook, (void **)&origGetSystemInfoFunc);
+    api_hook.hook(_T("kernel32.dll"), "GetSystemInfo", GetSystemInfoHook, &origGetSystemInfoFunc);
 #endif
 #if USE_ONEVPL
     mfxAccelerationMode accelerationMode = MFX_ACCEL_MODE_NA;

@@ -31,7 +31,7 @@ void apihook::print_all_func() {
     hook_function(nullptr, nullptr, nullptr);
 }
 
-void *apihook::hook_function(const TCHAR *pTargetModuleName, const char *pTargetFunctionName, void *pNewFunc) {
+void *apihook::hook_function(const TCHAR *pTargetModuleName, const char *pTargetFunctionName, void *pNewFunc, std::atomic<void *> *pOrigFuncSetAdr) {
     for (int i = 0; i < 2; i++) {
         if (void *pModuleBase = GetModuleHandle((i == 0 && pTargetModuleName) ? pTargetModuleName : NULL)) {
             ULONG nSize = 0;
@@ -52,8 +52,12 @@ void *apihook::hook_function(const TCHAR *pTargetModuleName, const char *pTarget
                                     return nullptr;
 
                                 void *pOrigFunc = (void*)pFirstThunk->u1.Function;
-                                WriteProcessMemory(GetCurrentProcess(), &pFirstThunk->u1.Function, &pNewFunc, sizeof(pFirstThunk->u1.Function), NULL);
-                                pFirstThunk->u1.Function = (size_t)pNewFunc;
+                                // 別スレッドが切り替え直後に呼び出せるよう、先に元関数を公開する。
+                                // 解除時も実行中のフックが参照するため、元関数は消さない。
+                                if (pOrigFuncSetAdr) {
+                                    pOrigFuncSetAdr->store(pOrigFunc);
+                                }
+                                InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&pFirstThunk->u1.Function), pNewFunc);
 
                                 VirtualProtect(&pFirstThunk->u1.Function, sizeof(pFirstThunk->u1.Function), dwOldProtect, &dwOldProtect);
                                 return pOrigFunc;
@@ -77,18 +81,14 @@ apihook::~apihook() {
     fin();
 }
 
-int apihook::hook(const TCHAR *pTargetModuleName, const char *pTargetFunctionName, void *pNewFunc, void **pOrigFuncSetAdr) {
+int apihook::hook(const TCHAR *pTargetModuleName, const char *pTargetFunctionName, void *pNewFunc, std::atomic<void *> *pOrigFuncSetAdr) {
     hookData hook;
     hook.sTargetModuleName = pTargetModuleName;
     hook.sTargetFunctionName = pTargetFunctionName;
     hook.pNewFunc = pNewFunc;
-    hook.pOrigFunc = hook_function(hook.sTargetModuleName.c_str(), hook.sTargetFunctionName.c_str(), hook.pNewFunc);
+    hook.pOrigFunc = hook_function(hook.sTargetModuleName.c_str(), hook.sTargetFunctionName.c_str(), hook.pNewFunc, pOrigFuncSetAdr);
     if (!hook.pOrigFunc) {
         return 1;
-    }
-    if (pOrigFuncSetAdr) {
-        hook.pOrigFuncSetAdr = pOrigFuncSetAdr;
-        *hook.pOrigFuncSetAdr = hook.pOrigFunc;
     }
     hookList.push_back(hook);
     return 0;
@@ -98,9 +98,6 @@ void apihook::fin() {
     for (const auto& hook : hookList) {
         if (hook.pOrigFunc) {
             hook_function(hook.sTargetModuleName.c_str(), hook.sTargetFunctionName.c_str(), hook.pOrigFunc);
-            if (hook.pOrigFuncSetAdr) {
-                *hook.pOrigFuncSetAdr = nullptr;
-            }
         }
     }
     hookList.clear();
@@ -112,9 +109,6 @@ void apihook::fin(const TCHAR *pTargetModuleName, const char *pTargetFunctionNam
     if (hook != hookList.end()) {
         if (hook->pOrigFunc) {
             hook_function(hook->sTargetModuleName.c_str(), hook->sTargetFunctionName.c_str(), hook->pOrigFunc);
-            if (hook->pOrigFuncSetAdr) {
-                *(hook->pOrigFuncSetAdr) = nullptr;
-            }
             hookList.erase(hook);
         }
     }
@@ -126,9 +120,6 @@ void apihook::fin(void *pOrigFuc) {
         });
         if (hook != hookList.end()) {
             hook_function(hook->sTargetModuleName.c_str(), hook->sTargetFunctionName.c_str(), hook->pOrigFunc);
-            if (hook->pOrigFuncSetAdr) {
-                *(hook->pOrigFuncSetAdr) = nullptr;
-            }
             hookList.erase(hook);
         }
     }
