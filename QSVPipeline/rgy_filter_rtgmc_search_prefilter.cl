@@ -1178,6 +1178,149 @@ __kernel void kernel_rtgmc_search_prefilter_refine2_tile(
     }
 }
 
+#if RTGMC_SEARCH_PREFILTER_PIXEL_MAX <= 255
+static inline int4 rtgmc_search_prefilter_to_full_range4(const int4 value, const int planeMode) {
+    if (planeMode == 1) {
+        const float lumaScale = (float)RTGMC_SEARCH_PREFILTER_PIXEL_MAX / (float)RTGMC_SEARCH_PREFILTER_LIMITED_Y_RANGE;
+        const float lumaOffset = -(float)RTGMC_SEARCH_PREFILTER_LIMITED_Y_MIN * lumaScale;
+        return clamp(convert_int4_rte(fma(convert_float4(value), (float4)lumaScale, (float4)lumaOffset)), (int4)0, (int4)RTGMC_SEARCH_PREFILTER_PIXEL_MAX);
+    }
+    if (planeMode == 2) {
+        const float rangeHalfF = (float)((RTGMC_SEARCH_PREFILTER_PIXEL_MAX + 1) >> 1);
+        const float4 converted = (convert_float4(value) - (float4)RTGMC_SEARCH_PREFILTER_LIMITED_C_OFFSET)
+            * (rangeHalfF / (float)RTGMC_SEARCH_PREFILTER_LIMITED_C_RANGE)
+            + (float4)rangeHalfF;
+        return clamp(convert_int4(converted + (float4)0.5f), (int4)0, (int4)RTGMC_SEARCH_PREFILTER_PIXEL_MAX);
+    }
+    return value;
+}
+
+// 8bit向け4画素並列 refine2_tile (出力120x16, work-group 32x4 = 128スレッド):
+// 1) Stage 1: 32レーンx4画素=128画素を縦スライディング窓で3x3スムージングしuchar4パックuint SLMへ格納 (重複ロードを1/2.25化)
+// 2) Stage 2: 3回のSLM uintロードで4画素分の9-tap水平ガウスをfloat4並列計算
+// 3) Stage 3: 縦スライディング窓で4行分の9-tap垂直ガウス・motionGuide 4B整列ロード・4B一括ストアを実行
+__attribute__((reqd_work_group_size(32, 4, 1)))
+__kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4(
+    __global const uchar *motionGuide,
+    const int pitch,
+    __global uchar *dst,
+    const int width,
+    const int height,
+    const int fullRangeMode) {
+    __local uint smoothTile[24][32];
+    __local float4 gaussHTile[24][30];
+
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x0 = (int)get_group_id(0) * 120;
+    const int y0 = (int)get_group_id(1) * 16;
+
+    const int fastInterior = (x0 >= 5) && (x0 + 125 <= width)
+        && (y0 >= 5) && (y0 + 21 <= height) && ((pitch & 3) == 0);
+    const int tyBegin = ly * 6;
+    if (fastInterior) {
+        const int sx = x0 - 4 + lx * 4;
+        int4 h0 = rtgmc_search_prefilter_refine2_h121_4(motionGuide + (y0 - 4 + tyBegin - 1) * pitch, sx);
+        int4 h1 = rtgmc_search_prefilter_refine2_h121_4(motionGuide + (y0 - 4 + tyBegin + 0) * pitch, sx);
+        for (int k = 0; k < 6; k++) {
+            const int ty = tyBegin + k;
+            const int4 h2 = rtgmc_search_prefilter_refine2_h121_4(motionGuide + (y0 - 4 + ty + 1) * pitch, sx);
+            const int4 sm = (h0 + (h1 << 1) + h2 + (int4)8) >> (int4)4;
+            smoothTile[ty][lx] = as_uint(convert_uchar4(sm));
+            h0 = h1;
+            h1 = h2;
+        }
+    } else {
+        const int sxBase = x0 - 4 + lx * 4;
+        for (int k = 0; k < 6; k++) {
+            const int ty = tyBegin + k;
+            const int sy = clamp(y0 - 4 + ty, 0, height - 1);
+            const uchar4 sm = (uchar4)(
+                (uchar)rtgmc_search_prefilter_search_smoothed3x3_value(motionGuide, pitch, width, height, clamp(sxBase + 0, 0, width - 1), sy),
+                (uchar)rtgmc_search_prefilter_search_smoothed3x3_value(motionGuide, pitch, width, height, clamp(sxBase + 1, 0, width - 1), sy),
+                (uchar)rtgmc_search_prefilter_search_smoothed3x3_value(motionGuide, pitch, width, height, clamp(sxBase + 2, 0, width - 1), sy),
+                (uchar)rtgmc_search_prefilter_search_smoothed3x3_value(motionGuide, pitch, width, height, clamp(sxBase + 3, 0, width - 1), sy));
+            smoothTile[ty][lx] = as_uint(sm);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lx >= 1 && lx <= 30) {
+        const int col = lx - 1;
+        for (int k = 0; k < 6; k++) {
+            const int hy = tyBegin + k;
+            const float4 pL = convert_float4(as_uchar4(smoothTile[hy][lx - 1]));
+            const float4 pC = convert_float4(as_uchar4(smoothTile[hy][lx    ]));
+            const float4 pR = convert_float4(as_uchar4(smoothTile[hy][lx + 1]));
+            const float4 val =
+                (float4)(pL.x, pL.y, pL.z, pL.w) * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
+                (float4)(pL.y, pL.z, pL.w, pC.x) * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                (float4)(pL.z, pL.w, pC.x, pC.y) * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                (float4)(pL.w, pC.x, pC.y, pC.z) * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                (float4)(pC.x, pC.y, pC.z, pC.w) * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
+                (float4)(pC.y, pC.z, pC.w, pR.x) * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                (float4)(pC.z, pC.w, pR.x, pR.y) * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                (float4)(pC.w, pR.x, pR.y, pR.z) * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                (float4)(pR.x, pR.y, pR.z, pR.w) * RTGMC_SEARCH_REFINE2_GAUSS_W4;
+            gaussHTile[hy][col] = val;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lx >= 30) {
+        return;
+    }
+    const int x = x0 + lx * 4;
+    if (x >= width) {
+        return;
+    }
+    const int iyBase = ly * 4;
+    float4 g0 = gaussHTile[iyBase + 0][lx];
+    float4 g1 = gaussHTile[iyBase + 1][lx];
+    float4 g2 = gaussHTile[iyBase + 2][lx];
+    float4 g3 = gaussHTile[iyBase + 3][lx];
+    float4 g4 = gaussHTile[iyBase + 4][lx];
+    float4 g5 = gaussHTile[iyBase + 5][lx];
+    float4 g6 = gaussHTile[iyBase + 6][lx];
+    float4 g7 = gaussHTile[iyBase + 7][lx];
+    const int aligned4 = (x + 3 < width) && ((pitch & 3) == 0);
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int iy = iyBase + k;
+        const int y = y0 + iy;
+        const float4 g8 = gaussHTile[iy + 8][lx];
+        if (y < height) {
+            const float4 blur =
+                g0 * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
+                g1 * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                g2 * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                g3 * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                g4 * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
+                g5 * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                g6 * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                g7 * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                g8 * RTGMC_SEARCH_REFINE2_GAUSS_W4;
+            const int4 sg = convert_int4(clamp(blur, (float4)0.0f, (float4)255.0f) + (float4)0.5f);
+            if (aligned4) {
+                const int4 mg = convert_int4(as_uchar4(*(const __global uint *)(motionGuide + y * pitch + x)));
+                const int4 blended = clamp(convert_int4_rte(mix(convert_float4(sg), convert_float4(mg), (float4)0.10f)), (int4)0, (int4)255);
+                const int4 out = rtgmc_search_prefilter_to_full_range4(blended, fullRangeMode);
+                *((__global uint *)(dst + y * pitch + x)) = as_uint(convert_uchar4(out));
+            } else {
+                const int sgArr[4] = { sg.x, sg.y, sg.z, sg.w };
+                for (int c = 0; c < 4 && x + c < width; c++) {
+                    const int mg = (int)motionGuide[y * pitch + x + c];
+                    const int v = rtgmc_search_prefilter_to_full_range(
+                        rtgmc_search_prefilter_motion_guide_blend_value(sgArr[c], mg), fullRangeMode);
+                    dst[y * pitch + x + c] = (uchar)clamp(v, 0, 255);
+                }
+            }
+        }
+        g0 = g1; g1 = g2; g2 = g3; g3 = g4; g4 = g5; g5 = g6; g6 = g7; g7 = g8;
+    }
+}
+#endif
+
 __attribute__((reqd_work_group_size(rtgmc_search_prefilter_block_x, rtgmc_search_prefilter_block_y, 1)))
 __kernel void kernel_rtgmc_search_prefilter_softened_search_blend(
     __global const uchar *spatialGuide,

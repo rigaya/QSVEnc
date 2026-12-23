@@ -1374,6 +1374,24 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
             if (sts != RGY_ERR_NONE) {
                 return sts;
             }
+            if (RGY_CSP_BIT_DEPTH[planeDstSrc.csp] <= 8) {
+                sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_refine2_tile_u8x4").config(
+                    queue,
+                    RGYWorkSize(32, 4),
+                    RGYWorkSize((size_t)divCeil(planeDstSrc.width, 120) * 32, (size_t)divCeil(planeDstSrc.height, 16) * 4),
+                    { motionGuideEvent },
+                    planeEvent).launch(
+                        (cl_mem)planeMotionGuide.ptr[0], planeMotionGuide.pitch[0],
+                        (cl_mem)planeDstSrc.ptr[0],
+                        planeDstSrc.width, planeDstSrc.height,
+                        fullRangeMode);
+                if (sts != RGY_ERR_NONE) {
+                    AddMessage(RGY_LOG_ERROR, _T("error at %s plane %d: %s.\n"),
+                        _T("kernel_rtgmc_search_prefilter_refine2_tile_u8x4"), planeIndex, get_err_mes(sts));
+                    return sts;
+                }
+                return RGY_ERR_NONE;
+            }
             sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_refine2_tile").config(
                 queue,
                 RGYWorkSize(32, 8),
