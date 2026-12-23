@@ -748,6 +748,11 @@ __kernel void kernel_nnedi_prescreen_cubic(
     const int ybase = ty + get_group_id(1) * NNEDI_TILE_ROWS;
 
     __local float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
+#if NNEDI_BIT_DEPTH <= 8
+    // 5x4窓の横5倍・縦4倍(計20倍)の重複グローバル読込とfallback cubicの4回再読込を排除するため、
+    // タイル+halo(36x19 uint = 2.8KB, stride 37でバンク競合回避)を1回のbarrierでSLMへキャッシュする。
+    __local uint refTile[NNEDI_TILE_ROWS + 3][NNEDI_TILE_GROUPS_X + 5];
+#endif
 #if NNEDI_INTEL_SUBGROUP
     __local int candidateCount[64];
 #else
@@ -755,6 +760,23 @@ __kernel void kernel_nnedi_prescreen_cubic(
 #endif
 
     nnedi_prescreen_cache_weights(prescreenWeights, weights, tid);
+#if NNEDI_BIT_DEPTH <= 8
+    {
+        const int tileW4 = NNEDI_TILE_GROUPS_X + 4;
+        const int tileTotal = tileW4 * (NNEDI_TILE_ROWS + 3);
+        const int gxBase = get_group_id(0) * NNEDI_TILE_GROUPS_X;
+        const int gyBase = get_group_id(1) * NNEDI_TILE_ROWS;
+        const __global uint *refU = (const __global uint *)(pRef + refOffset);
+        const int refPitch4 = refPitch >> 2;
+        for (int idx = tid; idx < tileTotal; idx += NNEDI_TILE_MASK_COUNT) {
+            const int cy = idx / tileW4;
+            const int cx = idx - cy * tileW4;
+            const int rx = gxBase + cx;
+            const int ry = gyBase + cy;
+            refTile[cy][cx] = (rx < width4 + 4 && ry < height + 3) ? refU[rx + ry * refPitch4] : 0u;
+        }
+    }
+#endif
     barrier(CLK_LOCAL_MEM_FENCE);
 
     float4 result = (float4)(1.0f, 1.0f, 1.0f, 1.0f);
@@ -762,9 +784,25 @@ __kernel void kernel_nnedi_prescreen_cubic(
     const int xpixel = xbase << 2;
     const int validLaneMask = valid ? nnedi_prescreen_valid_lane_mask(xpixel, width) : 0;
     if (valid) {
+#if NNEDI_BIT_DEPTH <= 8
+        float4 hiddenDot = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int y = 0; y < NNEDI_PRE_SAMPLE_ROWS; y++) {
+            const int4 v0 = convert_int4(as_uchar4(refTile[ty + y][tx + 0]));
+            const int4 v1 = convert_int4(as_uchar4(refTile[ty + y][tx + 1]));
+            const int4 v2 = convert_int4(as_uchar4(refTile[ty + y][tx + 2]));
+            const int4 v3 = convert_int4(as_uchar4(refTile[ty + y][tx + 3]));
+            const int4 v4 = convert_int4(as_uchar4(refTile[ty + y][tx + 4]));
+            const __local float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
+            hiddenDot += nnedi_prescreen_accumulate_aligned_window4(v0, v1, v2, v3, v4, rowWeights);
+        }
+        const float4 hiddenActivation = nnedi_prescreen_hidden_activation4(hiddenDot, prescreenWeights);
+        result = nnedi_prescreen_output_logits4(hiddenActivation, prescreenWeights);
+#else
         result = nnedi_prescreen_classify4(
             pRef, refPitch, refOffset, xbase, ybase,
             prescreenWeights);
+#endif
     }
 
     const int mask = nnedi_prescreen_candidate_mask(result, validLaneMask);
@@ -806,12 +844,30 @@ __kernel void kernel_nnedi_prescreen_cubic(
 #endif
 
     if (num < 4 && valid) {
+#if NNEDI_BIT_DEPTH <= 8
+        const int4 upperOuterPixels = convert_int4(as_uchar4(refTile[ty + 0][tx + 2]));
+        const int4 upperInnerPixels = convert_int4(as_uchar4(refTile[ty + 1][tx + 2]));
+        const int4 lowerInnerPixels = convert_int4(as_uchar4(refTile[ty + 2][tx + 2]));
+        const int4 lowerOuterPixels = convert_int4(as_uchar4(refTile[ty + 3][tx + 2]));
+        const int4 cubicInterpolatedPixels = nnedi_keys_cubic_fallback4(
+            upperOuterPixels, upperInnerPixels, lowerInnerPixels, lowerOuterPixels, valMin, valMax);
+        __global uchar *dstPixels = pDst + dstOffset + ybase * dstPitch + xpixel;
+        if (validLaneMask == 15) {
+            vstore4(convert_uchar4(cubicInterpolatedPixels), 0, dstPixels);
+        } else {
+            if (validLaneMask & 1) dstPixels[0] = (uchar)cubicInterpolatedPixels.x;
+            if (validLaneMask & 2) dstPixels[1] = (uchar)cubicInterpolatedPixels.y;
+            if (validLaneMask & 4) dstPixels[2] = (uchar)cubicInterpolatedPixels.z;
+            if (validLaneMask & 8) dstPixels[3] = (uchar)cubicInterpolatedPixels.w;
+        }
+#else
         nnedi_prescreen_write_cubic4(
             pDst, dstPitch, dstOffset,
             pRef, refPitch, refOffset,
             xbase, ybase, xpixel,
             valMin, valMax,
             validLaneMask);
+#endif
     }
 }
 
