@@ -6129,33 +6129,20 @@ RGY_ERR RGYFilterKfm::analyzeStaticFlag(int sourceIndex, RGYOpenCLQueue &queue, 
         }
         if (layoutOk) {
             const int widthUV4 = flagU.width >> 2;
-            RGYWorkSize local(32, 8);
-            RGYWorkSize global(widthUV4, flagU.height);
-            RGYOpenCLEvent mergedEvent;
-            auto err = m_programs[KFM_PROG_STATIC].get()->kernel("kernel_kfm_static_combe_diff_merged_420").config(
-                queue, local, global, sourceWaitEvents, &mergedEvent).launch(
-                (cl_mem)workCombeY.ptr[0], workCombeY.pitch[0],
-                (cl_mem)workDiffY.ptr[0], workDiffY.pitch[0],
+            RGYWorkSize local(16, 16);
+            RGYWorkSize global(widthUV4, divCeil(flagU.height, 14) * 16);
+            RGYOpenCLEvent applyEvent;
+            auto err = m_programs[KFM_PROG_STATIC].get()->kernel("kernel_kfm_static_all_420").config(
+                queue, local, global, sourceWaitEvents, &applyEvent).launch(
+                (cl_mem)flagY.ptr[0], flagY.pitch[0],
+                (cl_mem)flagU.ptr[0], (cl_mem)flagV.ptr[0], flagU.pitch[0],
                 sY[0], sY[1], sY[2], sY[3], sY[4], sY[5], sY[6], srcPitchY,
                 sU[0], sU[1], sU[2], sU[3], sU[4], sU[5], sU[6],
                 sV[0], sV[1], sV[2], sV[3], sV[4], sV[5], sV[6], srcPitchUV,
-                widthUV4, flagU.height);
-            if (err != RGY_ERR_NONE) {
-                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_static_combe_diff_merged_420: %s.\n"), get_err_mes(err));
-                return err;
-            }
-            RGYOpenCLEvent applyEvent;
-            const auto applyWaits = (mergedEvent() != nullptr) ? std::vector<RGYOpenCLEvent>{ mergedEvent } : std::vector<RGYOpenCLEvent>();
-            err = m_programs[KFM_PROG_STATIC].get()->kernel("kernel_kfm_static_extend_and_apply_420").config(
-                queue, local, global, applyWaits, &applyEvent).launch(
-                (cl_mem)flagY.ptr[0], flagY.pitch[0],
-                (cl_mem)flagU.ptr[0], (cl_mem)flagV.ptr[0], flagU.pitch[0],
-                (cl_mem)workCombeY.ptr[0], workCombeY.pitch[0],
-                (cl_mem)workDiffY.ptr[0], workDiffY.pitch[0],
                 widthUV4, flagU.height,
                 1.0f / 30.0f, 1.0f / 15.0f);
             if (err != RGY_ERR_NONE) {
-                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_static_extend_and_apply_420: %s.\n"), get_err_mes(err));
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_static_all_420: %s.\n"), get_err_mes(err));
                 return err;
             }
             m_staticFlagCacheKey = cacheKey;

@@ -613,6 +613,200 @@ __kernel void kernel_kfm_static_extend_and_apply_420(
     ((__global uint *)flagV)[uvOff] = uvWord;
 }
 
+// YV12 8bit向け完全融合静的判定カーネル:
+// calc_combe(Y/U/V) + temporal_min_diff5_3(Y/U/V) + merge_uv_coefs_420(x2)
+// + extend_coefs(combe/diff) + and_coefs + apply_uv_coefs_420 を1カーネルへ完全統合する。
+// local=(16,16) のうち中央14行(ly=1..14)を出力し、上下端(ly=0,15)をhaloとしてSLMで縦共有することで
+// 中間combeY/diffYフレーム(計6.2MB/frame)のグローバル書出し・読戻しと2段目起動を完全に排除する。
+__attribute__((reqd_work_group_size(16, 16, 1)))
+__kernel void kernel_kfm_static_all_420(
+    __global uchar *flagY, const int flagPitchY,
+    __global uchar *flagU, __global uchar *flagV, const int flagPitchUV,
+    const __global uchar *s0Y, const __global uchar *s1Y, const __global uchar *s2Y,
+    const __global uchar *s3Y, const __global uchar *s4Y, const __global uchar *s5Y, const __global uchar *s6Y,
+    const int srcPitchY,
+    const __global uchar *s0U, const __global uchar *s1U, const __global uchar *s2U,
+    const __global uchar *s3U, const __global uchar *s4U, const __global uchar *s5U, const __global uchar *s6U,
+    const __global uchar *s0V, const __global uchar *s1V, const __global uchar *s2V,
+    const __global uchar *s3V, const __global uchar *s4V, const __global uchar *s5V, const __global uchar *s6V,
+    const int srcPitchUV,
+    const int widthUV4,
+    const int heightUV,
+    const float invcombe,
+    const float invdiff) {
+    __local uint2 lCombeY[32][17];
+    __local uint2 lDiffY[32][17];
+
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int gx = (int)get_global_id(0);
+    const int gyRaw = (int)get_group_id(1) * 14 + ly - 1;
+    const int gy = clamp(gyRaw, 0, heightUV - 1);
+
+    if (gx < widthUV4) {
+        const int pitchUV4 = srcPitchUV >> 2;
+        const int uvOff = gy * pitchUV4 + gx;
+        const int uym2 = kfm_static_mirror_index(gy - 2, heightUV) * pitchUV4 + gx;
+        const int uym1 = kfm_static_mirror_index(gy - 1, heightUV) * pitchUV4 + gx;
+        const int uyp1 = kfm_static_mirror_index(gy + 1, heightUV) * pitchUV4 + gx;
+        const int uyp2 = kfm_static_mirror_index(gy + 2, heightUV) * pitchUV4 + gx;
+
+        // U 4x1
+        const uchar4 u3 = as_uchar4(((const __global uint *)s3U)[uvOff]);
+        const uchar4 diffU = kfm_static_tdiff_u4(
+            as_uchar4(((const __global uint *)s0U)[uvOff]),
+            as_uchar4(((const __global uint *)s1U)[uvOff]),
+            as_uchar4(((const __global uint *)s2U)[uvOff]),
+            u3,
+            as_uchar4(((const __global uint *)s4U)[uvOff]),
+            as_uchar4(((const __global uint *)s5U)[uvOff]),
+            as_uchar4(((const __global uint *)s6U)[uvOff]));
+        const uchar4 combeU = kfm_static_combe_u4(
+            as_uchar4(((const __global uint *)s3U)[uym2]),
+            as_uchar4(((const __global uint *)s3U)[uym1]),
+            u3,
+            as_uchar4(((const __global uint *)s3U)[uyp1]),
+            as_uchar4(((const __global uint *)s3U)[uyp2]));
+
+        // V 4x1
+        const uchar4 v3 = as_uchar4(((const __global uint *)s3V)[uvOff]);
+        const uchar4 diffV = kfm_static_tdiff_u4(
+            as_uchar4(((const __global uint *)s0V)[uvOff]),
+            as_uchar4(((const __global uint *)s1V)[uvOff]),
+            as_uchar4(((const __global uint *)s2V)[uvOff]),
+            v3,
+            as_uchar4(((const __global uint *)s4V)[uvOff]),
+            as_uchar4(((const __global uint *)s5V)[uvOff]),
+            as_uchar4(((const __global uint *)s6V)[uvOff]));
+        const uchar4 combeV = kfm_static_combe_u4(
+            as_uchar4(((const __global uint *)s3V)[uym2]),
+            as_uchar4(((const __global uint *)s3V)[uym1]),
+            v3,
+            as_uchar4(((const __global uint *)s3V)[uyp1]),
+            as_uchar4(((const __global uint *)s3V)[uyp2]));
+
+        const uchar4 uvCombe = max(combeU, combeV);
+        const uchar4 uvDiff = max(diffU, diffV);
+        const uchar4 uvCombeLo = (uchar4)(uvCombe.x, uvCombe.x, uvCombe.y, uvCombe.y);
+        const uchar4 uvCombeHi = (uchar4)(uvCombe.z, uvCombe.z, uvCombe.w, uvCombe.w);
+        const uchar4 uvDiffLo = (uchar4)(uvDiff.x, uvDiff.x, uvDiff.y, uvDiff.y);
+        const uchar4 uvDiffHi = (uchar4)(uvDiff.z, uvDiff.z, uvDiff.w, uvDiff.w);
+
+        // Y 8x2
+        const int heightY = heightUV << 1;
+        const int y0 = gy << 1;
+        const int y1 = y0 + 1;
+        const int pitchY8 = srcPitchY >> 3;
+        const __global uint2 *p3Y = (const __global uint2 *)s3Y;
+        const uint2 r3m2 = p3Y[kfm_static_mirror_index(y0 - 2, heightY) * pitchY8 + gx];
+        const uint2 r3m1 = p3Y[kfm_static_mirror_index(y0 - 1, heightY) * pitchY8 + gx];
+        const uint2 r3_0 = p3Y[y0 * pitchY8 + gx];
+        const uint2 r3_1 = p3Y[y1 * pitchY8 + gx];
+        const uint2 r3p2 = p3Y[kfm_static_mirror_index(y0 + 2, heightY) * pitchY8 + gx];
+        const uint2 r3p3 = p3Y[kfm_static_mirror_index(y0 + 3, heightY) * pitchY8 + gx];
+
+        const uchar4 c0Lo = max(kfm_static_combe_u4(as_uchar4(r3m2.x), as_uchar4(r3m1.x), as_uchar4(r3_0.x), as_uchar4(r3_1.x), as_uchar4(r3p2.x)), uvCombeLo);
+        const uchar4 c0Hi = max(kfm_static_combe_u4(as_uchar4(r3m2.y), as_uchar4(r3m1.y), as_uchar4(r3_0.y), as_uchar4(r3_1.y), as_uchar4(r3p2.y)), uvCombeHi);
+        const uchar4 c1Lo = max(kfm_static_combe_u4(as_uchar4(r3m1.x), as_uchar4(r3_0.x), as_uchar4(r3_1.x), as_uchar4(r3p2.x), as_uchar4(r3p3.x)), uvCombeLo);
+        const uchar4 c1Hi = max(kfm_static_combe_u4(as_uchar4(r3m1.y), as_uchar4(r3_0.y), as_uchar4(r3_1.y), as_uchar4(r3p2.y), as_uchar4(r3p3.y)), uvCombeHi);
+
+        lCombeY[ly * 2 + 0][lx] = (uint2)(as_uint(c0Lo), as_uint(c0Hi));
+        lCombeY[ly * 2 + 1][lx] = (uint2)(as_uint(c1Lo), as_uint(c1Hi));
+
+        {
+            const int off0 = y0 * pitchY8 + gx;
+            const uint2 y0_0 = ((const __global uint2 *)s0Y)[off0];
+            const uint2 y0_1 = ((const __global uint2 *)s1Y)[off0];
+            const uint2 y0_2 = ((const __global uint2 *)s2Y)[off0];
+            const uint2 y0_4 = ((const __global uint2 *)s4Y)[off0];
+            const uint2 y0_5 = ((const __global uint2 *)s5Y)[off0];
+            const uint2 y0_6 = ((const __global uint2 *)s6Y)[off0];
+            const uchar4 d0Lo = max(kfm_static_tdiff_u4(
+                as_uchar4(y0_0.x), as_uchar4(y0_1.x), as_uchar4(y0_2.x), as_uchar4(r3_0.x),
+                as_uchar4(y0_4.x), as_uchar4(y0_5.x), as_uchar4(y0_6.x)), uvDiffLo);
+            const uchar4 d0Hi = max(kfm_static_tdiff_u4(
+                as_uchar4(y0_0.y), as_uchar4(y0_1.y), as_uchar4(y0_2.y), as_uchar4(r3_0.y),
+                as_uchar4(y0_4.y), as_uchar4(y0_5.y), as_uchar4(y0_6.y)), uvDiffHi);
+            lDiffY[ly * 2 + 0][lx] = (uint2)(as_uint(d0Lo), as_uint(d0Hi));
+        }
+        {
+            const int off1 = y1 * pitchY8 + gx;
+            const uint2 y1_0 = ((const __global uint2 *)s0Y)[off1];
+            const uint2 y1_1 = ((const __global uint2 *)s1Y)[off1];
+            const uint2 y1_2 = ((const __global uint2 *)s2Y)[off1];
+            const uint2 y1_4 = ((const __global uint2 *)s4Y)[off1];
+            const uint2 y1_5 = ((const __global uint2 *)s5Y)[off1];
+            const uint2 y1_6 = ((const __global uint2 *)s6Y)[off1];
+            const uchar4 d1Lo = max(kfm_static_tdiff_u4(
+                as_uchar4(y1_0.x), as_uchar4(y1_1.x), as_uchar4(y1_2.x), as_uchar4(r3_1.x),
+                as_uchar4(y1_4.x), as_uchar4(y1_5.x), as_uchar4(y1_6.x)), uvDiffLo);
+            const uchar4 d1Hi = max(kfm_static_tdiff_u4(
+                as_uchar4(y1_0.y), as_uchar4(y1_1.y), as_uchar4(y1_2.y), as_uchar4(r3_1.y),
+                as_uchar4(y1_4.y), as_uchar4(y1_5.y), as_uchar4(y1_6.y)), uvDiffHi);
+            lDiffY[ly * 2 + 1][lx] = (uint2)(as_uint(d1Lo), as_uint(d1Hi));
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (gx >= widthUV4 || ly == 0 || ly == 15 || gyRaw >= heightUV) {
+        return;
+    }
+
+    const int row0 = ly * 2;
+    const int row1 = row0 + 1;
+    const int rowM1 = (gyRaw == 0) ? row0 : (row0 - 1);
+    const int rowP2 = (gyRaw == heightUV - 1) ? row1 : (row1 + 1);
+
+    const uint2 cm1 = lCombeY[rowM1][lx];
+    const uint2 c0  = lCombeY[row0][lx];
+    const uint2 c1  = lCombeY[row1][lx];
+    const uint2 cp2 = lCombeY[rowP2][lx];
+
+    const uchar4 c01Lo = max(as_uchar4(c0.x), as_uchar4(c1.x));
+    const uchar4 c01Hi = max(as_uchar4(c0.y), as_uchar4(c1.y));
+    const uchar4 extC0Lo = max(as_uchar4(cm1.x), c01Lo);
+    const uchar4 extC0Hi = max(as_uchar4(cm1.y), c01Hi);
+    const uchar4 extC1Lo = max(c01Lo, as_uchar4(cp2.x));
+    const uchar4 extC1Hi = max(c01Hi, as_uchar4(cp2.y));
+
+    const uint2 dm1 = lDiffY[rowM1][lx];
+    const uint2 d0  = lDiffY[row0][lx];
+    const uint2 d1  = lDiffY[row1][lx];
+    const uint2 dp2 = lDiffY[rowP2][lx];
+
+    const uchar4 d01Lo = max(as_uchar4(d0.x), as_uchar4(d1.x));
+    const uchar4 d01Hi = max(as_uchar4(d0.y), as_uchar4(d1.y));
+    const uchar4 extD0Lo = max(as_uchar4(dm1.x), d01Lo);
+    const uchar4 extD0Hi = max(as_uchar4(dm1.y), d01Hi);
+    const uchar4 extD1Lo = max(d01Lo, as_uchar4(dp2.x));
+    const uchar4 extD1Hi = max(d01Hi, as_uchar4(dp2.y));
+
+    const uchar4 f0Lo = kfm_static_and_u4(extC0Lo, extD0Lo, invcombe, invdiff);
+    const uchar4 f0Hi = kfm_static_and_u4(extC0Hi, extD0Hi, invcombe, invdiff);
+    const uchar4 f1Lo = kfm_static_and_u4(extC1Lo, extD1Lo, invcombe, invdiff);
+    const uchar4 f1Hi = kfm_static_and_u4(extC1Hi, extD1Hi, invcombe, invdiff);
+
+    const int y0 = gyRaw << 1;
+    const int y1 = y0 + 1;
+    const int fPitchY8 = flagPitchY >> 3;
+    ((__global uint2 *)flagY)[y0 * fPitchY8 + gx] = (uint2)(as_uint(f0Lo), as_uint(f0Hi));
+    ((__global uint2 *)flagY)[y1 * fPitchY8 + gx] = (uint2)(as_uint(f1Lo), as_uint(f1Hi));
+
+    const ushort4 tLo = convert_ushort4(f0Lo);
+    const ushort4 bLo = convert_ushort4(f1Lo);
+    const ushort4 tHi = convert_ushort4(f0Hi);
+    const ushort4 bHi = convert_ushort4(f1Hi);
+    const uchar4 uvOut = (uchar4)(
+        (uchar)((tLo.x + tLo.y + bLo.x + bLo.y + 2u) >> 2),
+        (uchar)((tLo.z + tLo.w + bLo.z + bLo.w + 2u) >> 2),
+        (uchar)((tHi.x + tHi.y + bHi.x + bHi.y + 2u) >> 2),
+        (uchar)((tHi.z + tHi.w + bHi.z + bHi.w + 2u) >> 2));
+    const int uvOff = gyRaw * (flagPitchUV >> 2) + gx;
+    const uint uvWord = as_uint(uvOut);
+    ((__global uint *)flagU)[uvOff] = uvWord;
+    ((__global uint *)flagV)[uvOff] = uvWord;
+}
+
 // YV12 8bit向け3プレーン融合 merge_static (16B uint4 ロード/ストア)。
 // Yの下にU/Vを横並び配置した仮想画像で1起動に統合し、U/Vは共通のflagUを参照する。
 __attribute__((reqd_work_group_size(32, 8, 1)))
