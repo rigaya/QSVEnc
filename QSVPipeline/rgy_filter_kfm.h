@@ -451,6 +451,17 @@ protected:
         KfmUcfNoiseDumpRecord() : sourceIndex(-1), results(), meta(), valid(false) {};
     };
 
+    struct KfmUcfNoiseResultBatch {
+        static constexpr int CAPACITY = 64;
+        std::unique_ptr<RGYCLBuf> resultBuf;
+        int count;
+        RGYOpenCLEvent lastReduceEvent;
+        std::vector<RGYKFM::NoiseResult> hostResults;
+        bool resolved;
+
+        KfmUcfNoiseResultBatch() : resultBuf(), count(0), lastReduceEvent(), hostResults(), resolved(false) {};
+    };
+
     struct KfmPendingUcfNoiseResult {
         struct Segment {
             int offset;
@@ -464,8 +475,10 @@ protected:
         RGYKFM::UCFNoiseMeta meta;
         std::unique_ptr<RGYKFM::NoiseResult[]> hostResults;
         RGYOpenCLEvent readEvent;
+        std::shared_ptr<KfmUcfNoiseResultBatch> batch;
+        int batchSlot;
 
-        KfmPendingUcfNoiseResult() : sourceIndex(-1), resultBuf(), partialBuf(), segments(), meta(), hostResults(), readEvent() {};
+        KfmPendingUcfNoiseResult() : sourceIndex(-1), resultBuf(), partialBuf(), segments(), meta(), hostResults(), readEvent(), batch(), batchSlot(-1) {};
     };
 
     struct KfmUcfGaussProgram {
@@ -709,6 +722,11 @@ protected:
     // 読み戻しが完了したバッファを再利用する。
     std::deque<std::unique_ptr<RGYCLBuf>> m_fmCountBufPool;
     std::deque<std::unique_ptr<RGYCLBuf>> m_ucfNoiseResultBufPool;
+    // 融合UCF集計の中間バッファとバッチ読み戻し用バッファを再利用する。
+    std::unique_ptr<RGYCLBuf> m_ucfNoisePartialBuf;
+    RGYOpenCLEvent m_ucfNoisePartialEvent;
+    std::shared_ptr<KfmUcfNoiseResultBatch> m_activeUcfNoiseBatch;
+    std::deque<std::unique_ptr<RGYCLBuf>> m_ucfNoiseBatchBufPool;
     std::deque<KfmUcfNoiseDumpRecord> m_ucfNoiseResultCache;
     KfmUcfNoiseDumpRecord m_pendingUcfNoiseDump;
     std::unique_ptr<RGYCLFrame> m_staticFlag;

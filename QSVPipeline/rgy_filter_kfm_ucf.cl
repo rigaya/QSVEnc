@@ -1024,7 +1024,7 @@ __kernel void kernel_kfm_ucf_analyze_partial(
 
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void kernel_kfm_ucf_analyze_reduce(
-    __global KFMUcfNoiseResult *dst, const __global KFMUcfNoiseResult *src,
+    __global KFMUcfNoiseResult *dst, const int dstOffset, const __global KFMUcfNoiseResult *src,
     const int lumaCount, const int chromaCount) {
     const int plane = get_group_id(0);
     const int lid = get_local_id(0);
@@ -1057,6 +1057,6 @@ __kernel void kernel_kfm_ucf_analyze_reduce(
         result.noiseR1 = partial[3][0];
         result.diff0 = partial[4][0];
         result.diff1 = partial[5][0];
-        dst[plane] = result;
+        dst[dstOffset + plane] = result;
     }
 }

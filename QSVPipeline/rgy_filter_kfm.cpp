@@ -342,6 +342,10 @@ RGYFilterKfm::RGYFilterKfm(shared_ptr<RGYOpenCLContext> context) :
     m_pendingUcfNoiseResults(),
     m_fmCountBufPool(),
     m_ucfNoiseResultBufPool(),
+    m_ucfNoisePartialBuf(),
+    m_ucfNoisePartialEvent(),
+    m_activeUcfNoiseBatch(),
+    m_ucfNoiseBatchBufPool(),
     m_ucfNoiseResultCache(),
     m_pendingUcfNoiseDump(),
     m_staticFlag(),
@@ -1289,6 +1293,10 @@ RGY_ERR RGYFilterKfm::initAnalyzer(const RGYFilterParamKfm& prm) {
     m_ucfNoiseCache.clear();
     m_pendingUcfNoiseResults.clear();
     m_ucfNoiseResultBufPool.clear();
+    m_ucfNoisePartialBuf.reset();
+    m_ucfNoisePartialEvent.reset();
+    m_activeUcfNoiseBatch.reset();
+    m_ucfNoiseBatchBufPool.clear();
     m_ucfNoiseResultCache.clear();
     m_pendingUcfNoiseDump = KfmUcfNoiseDumpRecord();
 
@@ -3235,12 +3243,35 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
     if (partialCount <= 0) {
         return RGY_ERR_INVALID_PARAM;
     }
-    pending.partialBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * partialCount, CL_MEM_READ_WRITE);
-    pending.resultBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * 2, CL_MEM_READ_WRITE);
-    if (!pending.partialBuf || !pending.resultBuf) {
-        return RGY_ERR_MEMORY_ALLOC;
+    // 中間部分和バッファは前回reduce完了イベントに依存させて再利用し、毎フレームの確保・解放を避ける。
+    const size_t partialBytes = sizeof(RGYKFM::NoiseResult) * (size_t)partialCount;
+    if (!m_ucfNoisePartialBuf || m_ucfNoisePartialBuf->size() < partialBytes) {
+        m_ucfNoisePartialBuf = m_cl->createBuffer(partialBytes, CL_MEM_READ_WRITE);
+        m_ucfNoisePartialEvent.reset();
+        if (!m_ucfNoisePartialBuf) {
+            return RGY_ERR_MEMORY_ALLOC;
+        }
     }
+    // 結果バッファは最大CAPACITYフレーム分をバッチ化してALLOC_HOST_PTRで共有し、
+    // 毎フレームのclEnqueueReadBufferによるホストブロックを排除する。
+    if (!m_activeUcfNoiseBatch || m_activeUcfNoiseBatch->count >= KfmUcfNoiseResultBatch::CAPACITY) {
+        auto batch = std::make_shared<KfmUcfNoiseResultBatch>();
+        const size_t batchBytes = sizeof(RGYKFM::NoiseResult) * 2 * (size_t)KfmUcfNoiseResultBatch::CAPACITY;
+        if (!m_ucfNoiseBatchBufPool.empty()) {
+            batch->resultBuf = std::move(m_ucfNoiseBatchBufPool.front());
+            m_ucfNoiseBatchBufPool.pop_front();
+        } else {
+            batch->resultBuf = m_cl->createBuffer(batchBytes, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR);
+        }
+        if (!batch->resultBuf) {
+            return RGY_ERR_MEMORY_ALLOC;
+        }
+        m_activeUcfNoiseBatch = std::move(batch);
+    }
+    auto batch = m_activeUcfNoiseBatch;
+    const int slot = batch->count;
     std::vector<RGYOpenCLEvent> waits;
+    if (m_ucfNoisePartialEvent() != nullptr) waits.push_back(m_ucfNoisePartialEvent);
     if (noise0.event() != nullptr) waits.push_back(noise0.event);
     if (noise1.event() != nullptr) waits.push_back(noise1.event);
     if (noise2.event() != nullptr) waits.push_back(noise2.event);
@@ -3277,7 +3308,7 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
         RGYOpenCLEvent event;
         auto sts = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_analyze_partial")
             .config(queue, RGYWorkSize(localX, localY), RGYWorkSize(divCeil(width4, 4), workHeight), waits, &event)
-            .launch(pending.partialBuf->mem(), offset,
+            .launch(m_ucfNoisePartialBuf->mem(), offset,
                 (cl_mem)n0.ptr[0], (cl_mem)n1.ptr[0], (cl_mem)n2.ptr[0], n0.pitch[0], noiseWidth4, n0.height,
                 (cl_mem)d0.ptr[0], (cl_mem)d1.ptr[0], d0.pitch[0], diffWidth4, height, vpad);
         if (sts != RGY_ERR_NONE) {
@@ -3288,41 +3319,74 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
         if (i == 0) lumaCount = count;
         events.push_back(event);
     }
-    // YとUVを別のwork groupで最終集計し、CPUへは96バイトだけ非同期readで戻す。
-    // map/unmapと毎フレームのqueue.flush()によるGPU隙間を避ける。
+    // YとUVを別のwork groupで最終集計し、バッチバッファのスロットへ書き込む。
+    // 実際のCPU読み戻しはresolveUcfNoiseResultでバッチ単位にまとめて行う。
     RGYOpenCLEvent reduced;
     auto sts = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_analyze_reduce")
         .config(queue, RGYWorkSize(256), RGYWorkSize(512), events, &reduced)
-        .launch(pending.resultBuf->mem(), pending.partialBuf->mem(), lumaCount, offset - lumaCount);
+        .launch(batch->resultBuf->mem(), slot * 2, m_ucfNoisePartialBuf->mem(), lumaCount, offset - lumaCount);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    pending.hostResults = std::make_unique<RGYKFM::NoiseResult[]>(2);
+    m_ucfNoisePartialEvent = reduced;
+    batch->lastReduceEvent = reduced;
+    batch->count = slot + 1;
+    pending.batch = std::move(batch);
+    pending.batchSlot = slot;
     m_pendingUcfNoiseResults.push_back(std::move(pending));
-    auto &submitted = m_pendingUcfNoiseResults.back();
-    const cl_event waitReduced = reduced();
-    const size_t readBytes = sizeof(RGYKFM::NoiseResult) * 2;
-    auto &perf = RGYOpenCLPerfCollector::instance();
-    const bool perfEnabled = perf.isEnabled();
-    const auto hostStart = perfEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-    sts = err_cl_to_rgy(clEnqueueReadBuffer(queue.get(), submitted.resultBuf->mem(), CL_FALSE, 0, readBytes,
-        submitted.hostResults.get(), waitReduced ? 1u : 0u, waitReduced ? &waitReduced : nullptr,
-        submitted.readEvent.reset_ptr()));
-    if (perfEnabled && sts == RGY_ERR_NONE) {
-        const auto hostEnd = std::chrono::steady_clock::now();
-        const auto startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(hostStart.time_since_epoch()).count();
-        const auto endNs = std::chrono::duration_cast<std::chrono::nanoseconds>(hostEnd.time_since_epoch()).count();
-        perf.recordCommand("clEnqueueReadBuffer:kfm.ucf.noise.result", readBytes, endNs - startNs, submitted.readEvent,
-            startNs, endNs, (uint64_t)(uintptr_t)queue.get());
-    }
-    if (sts != RGY_ERR_NONE) {
-        m_pendingUcfNoiseResults.pop_back();
-        return sts;
-    }
     return RGY_ERR_NONE;
 }
 
 RGY_ERR RGYFilterKfm::resolveUcfNoiseResult(KfmPendingUcfNoiseResult& pending, RGYOpenCLQueue &queue) {
+    if (pending.batch) {
+        auto& batch = *pending.batch;
+        if (!batch.resolved) {
+            // 現在書き込み中のバッチを読み戻す場合は閉じて、次フレームから別バッファを使う。
+            if (m_activeUcfNoiseBatch == pending.batch) {
+                m_activeUcfNoiseBatch.reset();
+            }
+            if (!batch.resultBuf || batch.count <= 0) {
+                return RGY_ERR_NULL_PTR;
+            }
+            std::vector<RGYOpenCLEvent> waitEvents;
+            if (batch.lastReduceEvent() != nullptr) {
+                waitEvents.push_back(batch.lastReduceEvent);
+            }
+            auto sts = batch.resultBuf->queueMapBuffer(queue, CL_MAP_READ, waitEvents, RGY_CL_MAP_BLOCK_ALL, "kfm.ucf.noise.batch");
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to map KFM UCF noise batch buffer: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+            const auto *mapped = reinterpret_cast<const RGYKFM::NoiseResult *>(batch.resultBuf->mappedPtr());
+            if (!mapped) {
+                batch.resultBuf->unmapBuffer(queue);
+                return RGY_ERR_NULL_PTR;
+            }
+            const size_t elemCount = (size_t)batch.count * 2;
+            batch.hostResults.assign(mapped, mapped + elemCount);
+            sts = batch.resultBuf->unmapBuffer(queue);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to unmap KFM UCF noise batch buffer: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+            static constexpr size_t KFM_UCF_BATCH_POOL_MAX = 8;
+            if (m_ucfNoiseBatchBufPool.size() < KFM_UCF_BATCH_POOL_MAX) {
+                m_ucfNoiseBatchBufPool.push_back(std::move(batch.resultBuf));
+            } else {
+                batch.resultBuf.reset();
+            }
+            batch.lastReduceEvent.reset();
+            batch.resolved = true;
+        }
+        const size_t idx = (size_t)pending.batchSlot * 2;
+        if (pending.batchSlot < 0 || idx + 1 >= batch.hostResults.size()) {
+            return RGY_ERR_INVALID_CALL;
+        }
+        RGYKFM::NoiseResult results[2] = { batch.hostResults[idx + 0], batch.hostResults[idx + 1] };
+        pushUcfNoiseResultDump(pending.sourceIndex, results, pending.meta);
+        pending.batch.reset();
+        return RGY_ERR_NONE;
+    }
     if (!pending.resultBuf) {
         return RGY_ERR_NULL_PTR;
     }
@@ -9517,6 +9581,10 @@ void RGYFilterKfm::close() {
     }
     m_pendingUcfNoiseResults.clear();
     m_ucfNoiseResultBufPool.clear();
+    m_ucfNoisePartialBuf.reset();
+    m_ucfNoisePartialEvent.reset();
+    m_activeUcfNoiseBatch.reset();
+    m_ucfNoiseBatchBufPool.clear();
     m_ucfNoiseResultCache.clear();
     m_pendingVfrOutputs.clear();
     m_staticFlag.reset();
