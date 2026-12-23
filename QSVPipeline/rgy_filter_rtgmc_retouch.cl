@@ -1631,6 +1631,140 @@ __kernel void kernel_rtgmc_retouch_detail_boost_ref_blur_tile(
     }
 }
 
+#if bit_depth <= 8
+#define RTGMC_RETOUCH_TILE_U8X4_W 120
+#define RTGMC_RETOUCH_TILE_U8X4_H 16
+#define RTGMC_RETOUCH_TILE_U8X4_LOCAL_X 32
+#define RTGMC_RETOUCH_TILE_U8X4_LOCAL_Y 4
+
+static inline uchar4 rtgmc_retouch_detail_ref_u4(
+    const uchar4 rPrev, const uchar4 rCur, const uchar4 rNext, const int precise
+) {
+    const ushort4 p = convert_ushort4(rPrev);
+    const ushort4 c = convert_ushort4(rCur);
+    const ushort4 n = convert_ushort4(rNext);
+    const ushort4 med = max(min(p, c), min(max(p, c), n));
+    uchar4 res = convert_uchar4((p + c + n - med + (ushort4)1) >> (ushort4)1);
+    if (precise != 0) {
+        const uchar4 orig = res;
+        res = select(res, orig + (uchar4)1, convert_uchar4(orig < rCur));
+        res = select(res, orig - (uchar4)1, convert_uchar4(orig > rCur));
+    }
+    return res;
+}
+
+static inline ushort4 rtgmc_retouch_h121_u4(const uint prevU, const uint curU, const uint nextU) {
+    const uchar4 prev = as_uchar4(prevU);
+    const uchar4 cur  = as_uchar4(curU);
+    const uchar4 next = as_uchar4(nextU);
+    const uchar4 pL = (uchar4)(prev.w, cur.x, cur.y, cur.z);
+    const uchar4 pR = (uchar4)(cur.y, cur.z, cur.w, next.x);
+    return convert_ushort4(pL) + (convert_ushort4(cur) << (ushort4)1) + convert_ushort4(pR);
+}
+
+// 8bit向け4画素並列 detail_boost_ref_blur_tile (出力120x16, work-group 32x4 = 128スレッド):
+// 32レーン x 4画素 = 128画素 (左halo4B + 出力120B + 右halo4B) を1パスで4B整列uintロードし、
+// 従来版の左右halo遊休パス (if (lx < 2) で62/64スレッドアイドル) と1バイト細粒度アクセスを解消する。
+// SLMもuchar4パック uint[18][32] = 2,304B のみに圧縮しつつ、srcSavedをレジスタで直接2段目へ引き継ぐ。
+__attribute__((reqd_work_group_size(RTGMC_RETOUCH_TILE_U8X4_LOCAL_X, RTGMC_RETOUCH_TILE_U8X4_LOCAL_Y, 1)))
+__kernel void kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4(
+    __global uchar *restrict dst, const int dstPitch,
+    const __global uchar *restrict src, const int srcPitch,
+    const int width, const int height,
+    const int precise,
+    const float detailGain
+) {
+    __local uint detailRef[RTGMC_RETOUCH_TILE_U8X4_H + 2][RTGMC_RETOUCH_TILE_U8X4_LOCAL_X];
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x0 = (int)get_group_id(0) * RTGMC_RETOUCH_TILE_U8X4_W;
+    const int y0 = (int)get_group_id(1) * RTGMC_RETOUCH_TILE_U8X4_H;
+
+    const int interior = (x0 >= 4) && (x0 + RTGMC_RETOUCH_TILE_U8X4_W + 4 <= width)
+        && (y0 >= 2) && (y0 + RTGMC_RETOUCH_TILE_U8X4_H + 1 < height)
+        && (((srcPitch | dstPitch) & 3) == 0);
+
+    if (interior) {
+        const int iyBegin = (ly == 0) ? 0 : (ly * 4 + 1);
+        const int iyEnd = (ly == 3) ? (RTGMC_RETOUCH_TILE_U8X4_H + 2) : (ly * 4 + 5);
+        uchar4 srcSaved[4];
+        const int wx = (x0 >> 2) - 1 + lx;
+        const int srcPitch4 = srcPitch >> 2;
+        const __global uint *colBase = (const __global uint *)src + wx;
+        uchar4 rPrev = as_uchar4(colBase[(y0 - 2 + iyBegin) * srcPitch4]);
+        uchar4 rCur  = as_uchar4(colBase[(y0 - 1 + iyBegin) * srcPitch4]);
+        for (int iy = iyBegin; iy < iyEnd; iy++) {
+            const uchar4 rNext = as_uchar4(colBase[(y0 + iy) * srcPitch4]);
+            detailRef[iy][lx] = as_uint(rtgmc_retouch_detail_ref_u4(rPrev, rCur, rNext, precise));
+            const int outRow = iy - 1 - ly * 4;
+            if ((uint)outRow < 4u) {
+                srcSaved[outRow] = rCur;
+            }
+            rPrev = rCur;
+            rCur = rNext;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lx >= 1 && lx <= 30) {
+            const int outBase = ly * 4;
+            const int dstPitch4 = dstPitch >> 2;
+            __global uint *dstCol = (__global uint *)dst + (x0 >> 2) + (lx - 1);
+            ushort4 h0 = rtgmc_retouch_h121_u4(detailRef[outBase + 0][lx - 1], detailRef[outBase + 0][lx], detailRef[outBase + 0][lx + 1]);
+            ushort4 h1 = rtgmc_retouch_h121_u4(detailRef[outBase + 1][lx - 1], detailRef[outBase + 1][lx], detailRef[outBase + 1][lx + 1]);
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int iy = outBase + k;
+                const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[iy + 2][lx - 1], detailRef[iy + 2][lx], detailRef[iy + 2][lx + 1]);
+                const int4 blurPix = convert_int4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
+                const int4 srcI = convert_int4(srcSaved[k]);
+                const float4 val = convert_float4(srcI) + convert_float4(srcI - blurPix) * detailGain;
+                const uchar4 outU = convert_uchar4(convert_int4(clamp(val, (float4)0.0f, (float4)255.0f) + (float4)0.5f));
+                dstCol[(y0 + iy) * dstPitch4] = as_uint(outU);
+                h0 = h1;
+                h1 = h2;
+            }
+        }
+        return;
+    }
+
+    // 端タイル用フォールバック
+    const int xBase = x0 - 4 + lx * 4;
+    for (int iy = ly; iy < RTGMC_RETOUCH_TILE_U8X4_H + 2; iy += RTGMC_RETOUCH_TILE_U8X4_LOCAL_Y) {
+        const int sy = y0 - 1 + iy;
+        const uchar4 dref = (uchar4)(
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 0, sy, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 1, sy, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 2, sy, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 3, sy, srcPitch, width, height, precise));
+        detailRef[iy][lx] = as_uint(dref);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lx >= 1 && lx <= 30) {
+        const int x = x0 + (lx - 1) * 4;
+        if (x >= width) return;
+        for (int iy = ly; iy < RTGMC_RETOUCH_TILE_U8X4_H; iy += RTGMC_RETOUCH_TILE_U8X4_LOCAL_Y) {
+            const int y = y0 + iy;
+            if (y >= height) break;
+            const ushort4 h0 = rtgmc_retouch_h121_u4(detailRef[iy + 0][lx - 1], detailRef[iy + 0][lx], detailRef[iy + 0][lx + 1]);
+            const ushort4 h1 = rtgmc_retouch_h121_u4(detailRef[iy + 1][lx - 1], detailRef[iy + 1][lx], detailRef[iy + 1][lx + 1]);
+            const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[iy + 2][lx - 1], detailRef[iy + 2][lx], detailRef[iy + 2][lx + 1]);
+            const uchar4 blurAll = convert_uchar4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
+            const uchar4 centerRef = as_uchar4(detailRef[iy + 1][lx]);
+            const uchar blurArr[4] = { blurAll.x, blurAll.y, blurAll.z, blurAll.w };
+            const uchar refArr[4] = { centerRef.x, centerRef.y, centerRef.z, centerRef.w };
+            for (int c = 0; c < 4 && x + c < width; c++) {
+                const int px = x + c;
+                const int srcPix = (int)src[y * srcPitch + px];
+                const int blurPix = (px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? (int)refArr[c] : (int)blurArr[c];
+                const float val = (float)srcPix + (float)(srcPix - blurPix) * detailGain;
+                dst[y * dstPitch + px] = (uchar)clamp((int)(clamp(val, 0.0f, 255.0f) + 0.5f), 0, 255);
+            }
+        }
+    }
+}
+#endif
+
 __kernel void kernel_rtgmc_retouch_detail_boost_edge_narrow_fused(
     __global Type *restrict dst, const int dstPitch,
     const __global Type *restrict src, const int srcPitch,

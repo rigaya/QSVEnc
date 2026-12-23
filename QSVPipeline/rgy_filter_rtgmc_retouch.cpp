@@ -896,6 +896,27 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
         const auto dstPlane = getPlane(dstFrame, (RGY_PLANE)iplane);
         const auto srcPlane = getPlane(srcFrame, (RGY_PLANE)iplane);
         if (prm.rtgmc_retouch.smode == 2 && rtgmcRetouchDetailBoostTileEnabled()) {
+            if (RGY_CSP_BIT_DEPTH[dstFrame->csp] <= 8) {
+                static constexpr int TILE_U8X4_W = 120;
+                static constexpr int TILE_U8X4_H = 16;
+                static constexpr int TILE_U8X4_LOCAL_X = 32;
+                static constexpr int TILE_U8X4_LOCAL_Y = 4;
+                const RGYWorkSize tileLocal(TILE_U8X4_LOCAL_X, TILE_U8X4_LOCAL_Y);
+                const RGYWorkSize tileGlobal(
+                    (size_t)divCeil(dstPlane.width, TILE_U8X4_W) * TILE_U8X4_LOCAL_X,
+                    (size_t)divCeil(dstPlane.height, TILE_U8X4_H) * TILE_U8X4_LOCAL_Y);
+                auto err = m_retouch.get()->kernel("kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4").config(queue, tileLocal, tileGlobal, wait, nullptr).launch(
+                    (cl_mem)dstPlane.ptr[0], dstPlane.pitch[0],
+                    (cl_mem)srcPlane.ptr[0], srcPlane.pitch[0],
+                    dstPlane.width, dstPlane.height,
+                    prm.rtgmc_retouch.precise ? 1 : 0,
+                    detailGain);
+                if (err != RGY_ERR_NONE) {
+                    AddMessage(RGY_LOG_ERROR, _T("error at %s (plane %d): %s.\n"),
+                        _T("kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4"), iplane, get_err_mes(err));
+                }
+                return err;
+            }
             // detail_refを共有するタイル版 (出力は同じ)。QSVENC_RTGMC_RETOUCH_DETAIL_TILE=0で従来版に戻せる。
             const RGYWorkSize tileLocal(RTGMC_RETOUCH_TILE_W, RTGMC_RETOUCH_TILE_LOCAL_Y);
             const RGYWorkSize tileGlobal(
