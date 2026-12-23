@@ -2468,6 +2468,18 @@ static inline uint degrain_motion_search_sgblock_sad_reg(
     return sub_group_reduce_add(sad);
 }
 
+// 参照1行(18〜20バイト)を一度だけ負のshortへ展開して水平シフト版間で共有する。
+// これによりshift_r1/r2/r3のビットシフト命令群と重複するmov(:ub->-:w)変換を排除する。
+static inline uint degrain_motion_search_sgblock_sad_u4_nr(
+    const uint4 src4,
+    const short4 n0, const short4 n1, const short4 n2, const short4 n3) {
+    ushort4 acc = abs(convert_short4(as_uchar4(src4.x)) + n0);
+    acc += abs(convert_short4(as_uchar4(src4.y)) + n1);
+    acc += abs(convert_short4(as_uchar4(src4.z)) + n2);
+    acc += abs(convert_short4(as_uchar4(src4.w)) + n3);
+    return (uint)((ushort)(acc.x + acc.y) + (ushort)(acc.z + acc.w));
+}
+
 static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblock_refine_fused_reg(
     const uint4 s0, const uint4 s1, const uint4 s2, const uint4 s3,
     __global const uchar *referencePlane,
@@ -2516,23 +2528,35 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
             uint4 w;
             uint tail;
             degrain_motion_search_sgblock_load_ref20(refBaseAligned + ry * pitch, bitShift, rShift, laneHalf, &w, &tail);
-            const uint4 rM1 = degrain_motion_search_sgblock_shift_r1(w, tail);
-            const uint4 rP1 = degrain_motion_search_sgblock_shift_r3(w, tail);
+            const short4 c0 = -convert_short4(as_uchar4(w.x));
+            const short4 c1 = -convert_short4(as_uchar4(w.y));
+            const short4 c2 = -convert_short4(as_uchar4(w.z));
+            const short4 c3 = -convert_short4(as_uchar4(w.w));
+            const short4 c4 = -convert_short4(as_uchar4(tail));
+            const short4 m0 = (short4)(c0.y, c0.z, c0.w, c1.x);
+            const short4 m1 = (short4)(c1.y, c1.z, c1.w, c2.x);
+            const short4 m2 = (short4)(c2.y, c2.z, c2.w, c3.x);
+            const short4 m3 = (short4)(c3.y, c3.z, c3.w, c4.x);
+            const short4 p0 = (short4)(c0.w, c1.x, c1.y, c1.z);
+            const short4 p1 = (short4)(c1.w, c2.x, c2.y, c2.z);
+            const short4 p2 = (short4)(c2.w, c3.x, c3.y, c3.z);
+            const short4 p3 = (short4)(c3.w, c4.x, c4.y, c4.z);
+            // k<4とk>=4は同一のs[k&3]を使うため、SAD計算を1箇所に統合してコード肥大を防ぐ。
+            const int km4 = k & 3;
+            const uint4 sA = (km4 == 0) ? s0 : ((km4 == 1) ? s1 : ((km4 == 2) ? s2 : s3));
+            const uint dM1 = degrain_motion_search_sgblock_sad_u4_nr(sA, m0, m1, m2, m3);
+            const uint dP1 = degrain_motion_search_sgblock_sad_u4_nr(sA, p0, p1, p2, p3);
             if (k < 4) {
-                const uint4 s = (k == 0) ? s0 : ((k == 1) ? s1 : ((k == 2) ? s2 : s3));
-                a0 += degrain_motion_search_sgblock_sad_u4(s, rM1);
-                a1 += degrain_motion_search_sgblock_sad_u4(s, rP1);
-            }
-            if (k >= 4) {
-                const uint4 s = (k == 4) ? s0 : ((k == 5) ? s1 : ((k == 6) ? s2 : s3));
-                a4 += degrain_motion_search_sgblock_sad_u4(s, rM1);
-                a5 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+                a0 += dM1;
+                a1 += dP1;
+            } else {
+                a4 += dM1;
+                a5 += dP1;
             }
             if (k >= 2 && k < 6) {
-                const uint4 s = (k == 2) ? s0 : ((k == 3) ? s1 : ((k == 4) ? s2 : s3));
-                const uint4 rP2 = (uint4)(w.y, w.z, w.w, tail);
-                a2 += degrain_motion_search_sgblock_sad_u4(s, w);
-                a3 += degrain_motion_search_sgblock_sad_u4(s, rP2);
+                const uint4 sB = (k == 2) ? s0 : ((k == 3) ? s1 : ((k == 4) ? s2 : s3));
+                a2 += degrain_motion_search_sgblock_sad_u4_nr(sB, c0, c1, c2, c3);
+                a3 += degrain_motion_search_sgblock_sad_u4_nr(sB, c1, c2, c3, c4);
             }
         }
     } else {
@@ -2542,24 +2566,35 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
             uint4 w;
             uint tail;
             degrain_motion_search_sgblock_load_ref20(refBaseAligned + ry * pitch, bitShift, rShift, laneHalf, &w, &tail);
-            const uint4 r0 = degrain_motion_search_sgblock_shift_r1(w, tail);
-            const uint4 rP1 = degrain_motion_search_sgblock_shift_r2(w, tail);
+            const short4 c0 = -convert_short4(as_uchar4(w.x));
+            const short4 c1 = -convert_short4(as_uchar4(w.y));
+            const short4 c2 = -convert_short4(as_uchar4(w.z));
+            const short4 c3 = -convert_short4(as_uchar4(w.w));
+            const short2 c4 = -convert_short2(as_uchar4(tail).xy);
+            const short4 d0 = (short4)(c0.y, c0.z, c0.w, c1.x);
+            const short4 d1 = (short4)(c1.y, c1.z, c1.w, c2.x);
+            const short4 d2 = (short4)(c2.y, c2.z, c2.w, c3.x);
+            const short4 d3 = (short4)(c3.y, c3.z, c3.w, c4.x);
+            const short4 e0 = (short4)(c0.z, c0.w, c1.x, c1.y);
+            const short4 e1 = (short4)(c1.z, c1.w, c2.x, c2.y);
+            const short4 e2 = (short4)(c2.z, c2.w, c3.x, c3.y);
+            const short4 e3 = (short4)(c3.z, c3.w, c4.x, c4.y);
             if (k < 4) {
                 const uint4 s = (k == 0) ? s0 : ((k == 1) ? s1 : ((k == 2) ? s2 : s3));
-                a0 += degrain_motion_search_sgblock_sad_u4(s, w);
-                a1 += degrain_motion_search_sgblock_sad_u4(s, r0);
-                a2 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+                a0 += degrain_motion_search_sgblock_sad_u4_nr(s, c0, c1, c2, c3);
+                a1 += degrain_motion_search_sgblock_sad_u4_nr(s, d0, d1, d2, d3);
+                a2 += degrain_motion_search_sgblock_sad_u4_nr(s, e0, e1, e2, e3);
             }
             if (k >= 1 && k < 5) {
                 const uint4 s = (k == 1) ? s0 : ((k == 2) ? s1 : ((k == 3) ? s2 : s3));
-                a3 += degrain_motion_search_sgblock_sad_u4(s, w);
-                a4 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+                a3 += degrain_motion_search_sgblock_sad_u4_nr(s, c0, c1, c2, c3);
+                a4 += degrain_motion_search_sgblock_sad_u4_nr(s, e0, e1, e2, e3);
             }
             if (k >= 2) {
                 const uint4 s = (k == 2) ? s0 : ((k == 3) ? s1 : ((k == 4) ? s2 : s3));
-                a5 += degrain_motion_search_sgblock_sad_u4(s, w);
-                a6 += degrain_motion_search_sgblock_sad_u4(s, r0);
-                a7 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+                a5 += degrain_motion_search_sgblock_sad_u4_nr(s, c0, c1, c2, c3);
+                a6 += degrain_motion_search_sgblock_sad_u4_nr(s, d0, d1, d2, d3);
+                a7 += degrain_motion_search_sgblock_sad_u4_nr(s, e0, e1, e2, e3);
             }
         }
     }
