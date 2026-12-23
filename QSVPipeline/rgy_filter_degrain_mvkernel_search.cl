@@ -2296,6 +2296,348 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
     return best;
 }
 
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK == 2 && DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD && DEGRAIN_PEL <= 1 && DEGRAIN_BLK_SIZE == 32 && defined(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG) && DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG == 16
+// 32x32(1024B)の8bitブロックをSIMD16で処理する際、1レーンあたり4行x16B(uint4 x 4本=64B)を
+// レジスタへ直接保持し、SLM 4KBとbarrier、およびループ内SLMロードをすべて排除して占有率を引き上げる。
+#define DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC 1
+
+static inline void degrain_motion_search_sgblock_load_src_reg(
+    __global const uchar *sourcePlane,
+    const int pitch,
+    const int width,
+    const int height,
+    const int sourceBaseX,
+    const int sourceBaseY,
+    const int lane,
+    uint4 *s0, uint4 *s1, uint4 *s2, uint4 *s3) {
+    const int x = (lane & 1) * 16;
+    const int y0 = (lane >> 1) * 4;
+    if (sourceBaseX + 32 <= width && sourceBaseY + 32 <= height) {
+        const __global uchar *src = sourcePlane + (sourceBaseY + y0) * pitch + sourceBaseX + x;
+        if (((sourceBaseX | pitch) & 15) == 0) {
+            *s0 = *(const __global uint4 *)(src + 0 * pitch);
+            *s1 = *(const __global uint4 *)(src + 1 * pitch);
+            *s2 = *(const __global uint4 *)(src + 2 * pitch);
+            *s3 = *(const __global uint4 *)(src + 3 * pitch);
+        } else {
+            *s0 = as_uint4(vload16(0, src + 0 * pitch));
+            *s1 = as_uint4(vload16(0, src + 1 * pitch));
+            *s2 = as_uint4(vload16(0, src + 2 * pitch));
+            *s3 = as_uint4(vload16(0, src + 3 * pitch));
+        }
+        return;
+    }
+    uint4 rows[4];
+    __attribute__((opencl_unroll_hint(1)))
+    for (int r = 0; r < 4; r++) {
+        uchar tmp[16];
+        for (int dx = 0; dx < 16; dx++) {
+            tmp[dx] = (uchar)degrain_pixel_load(sourcePlane, pitch, width, height, sourceBaseX + x + dx, sourceBaseY + y0 + r);
+        }
+        rows[r] = as_uint4((uchar16)(
+            tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5], tmp[6], tmp[7],
+            tmp[8], tmp[9], tmp[10], tmp[11], tmp[12], tmp[13], tmp[14], tmp[15]));
+    }
+    *s0 = rows[0]; *s1 = rows[1]; *s2 = rows[2]; *s3 = rows[3];
+}
+
+static inline void degrain_motion_search_sgblock_accum_flat_u4(const uint4 v4, uint *partialSum, uint *partialSumSq) {
+    const uchar16 v = as_uchar16(v4);
+    const ushort8 lo = convert_ushort8(v.lo);
+    const ushort8 hi = convert_ushort8(v.hi);
+    const ushort8 s8 = lo + hi;
+    const ushort4 s4 = s8.lo + s8.hi;
+    const ushort2 s2 = s4.lo + s4.hi;
+    *partialSum += (uint)s2.x + (uint)s2.y;
+    const uint4 sqLo = convert_uint4(lo.lo * lo.lo) + convert_uint4(lo.hi * lo.hi);
+    const uint4 sqHi = convert_uint4(hi.lo * hi.lo) + convert_uint4(hi.hi * hi.hi);
+    const uint4 sq4 = sqLo + sqHi;
+    *partialSumSq += (sq4.x + sq4.y) + (sq4.z + sq4.w);
+}
+
+static inline int degrain_motion_search_sgblock_flat_reg(const uint4 s0, const uint4 s1, const uint4 s2, const uint4 s3) {
+    uint partialSum = 0u;
+    uint partialSumSq = 0u;
+    degrain_motion_search_sgblock_accum_flat_u4(s0, &partialSum, &partialSumSq);
+    degrain_motion_search_sgblock_accum_flat_u4(s1, &partialSum, &partialSumSq);
+    degrain_motion_search_sgblock_accum_flat_u4(s2, &partialSum, &partialSumSq);
+    degrain_motion_search_sgblock_accum_flat_u4(s3, &partialSum, &partialSumSq);
+    const long sum = (long)sub_group_reduce_add(partialSum);
+    const long sumSq = (long)sub_group_reduce_add(partialSumSq);
+    const long mean = sum >> 10;
+    const long varianceNumer = sumSq - mean * sum;
+    const uint variance = (varianceNumer <= 0) ? 0u : (uint)(varianceNumer >> 10);
+    return variance == 0u;
+}
+
+static inline void degrain_motion_search_sgblock_sad_accum_u4(ushort4 *sadVec, const uint4 src4, const uint4 ref4) {
+    *sadVec += abs(convert_short4(as_uchar4(src4.x)) - convert_short4(as_uchar4(ref4.x)));
+    *sadVec += abs(convert_short4(as_uchar4(src4.y)) - convert_short4(as_uchar4(ref4.y)));
+    *sadVec += abs(convert_short4(as_uchar4(src4.z)) - convert_short4(as_uchar4(ref4.z)));
+    *sadVec += abs(convert_short4(as_uchar4(src4.w)) - convert_short4(as_uchar4(ref4.w)));
+}
+
+static inline uint degrain_motion_search_sgblock_sad_mirror_row(
+    const uint4 src4,
+    __global const uchar *referencePlane,
+    const int pitch,
+    const int width,
+    const int height,
+    const int refX,
+    const int refY) {
+    const int ry = degrain_mirror_coord(refY, height);
+    __global const uchar *row = referencePlane + ry * pitch;
+    const uint words[4] = { src4.x, src4.y, src4.z, src4.w };
+    uint sad = 0u;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int w = 0; w < 4; w++) {
+        const uchar4 sv = as_uchar4(words[w]);
+        const int bx = refX + w * 4;
+        sad += (uint)abs((int)sv.x - (int)row[degrain_mirror_coord(bx + 0, width)]);
+        sad += (uint)abs((int)sv.y - (int)row[degrain_mirror_coord(bx + 1, width)]);
+        sad += (uint)abs((int)sv.z - (int)row[degrain_mirror_coord(bx + 2, width)]);
+        sad += (uint)abs((int)sv.w - (int)row[degrain_mirror_coord(bx + 3, width)]);
+    }
+    return sad;
+}
+
+static inline uint degrain_motion_search_sgblock_sad_reg(
+    const uint4 s0, const uint4 s1, const uint4 s2, const uint4 s3,
+    __global const uchar *referencePlane,
+    const int pitch,
+    const int width,
+    const int height,
+    const int blockGridX,
+    const int blockGridY,
+    const int step,
+    const int motionOffsetX,
+    const int motionOffsetY,
+    const int lane) {
+    const int referenceX = degrain_motion_search_ref_x(blockGridX, step, motionOffsetX);
+    const int referenceY = degrain_motion_search_ref_y(blockGridY, step, motionOffsetY);
+    const int x = (lane & 1) * 16;
+    const int y0 = (lane >> 1) * 4;
+    const int refX = referenceX + x;
+    if (referenceX >= 0 && referenceY >= 0 && referenceX + 32 <= width && referenceY + 32 <= height) {
+        const int byteOff4 = refX & 3;
+        const int alignedX4 = refX & ~3;
+        const int needBytes4 = (byteOff4 == 0) ? 16 : 20;
+        if (((pitch & 3) == 0) && (alignedX4 + needBytes4 <= pitch)) {
+            __global const uchar *refRowBase = referencePlane + (referenceY + y0) * pitch + alignedX4;
+            ushort4 sadVec = (ushort4)0;
+            if (byteOff4 == 0) {
+                degrain_motion_search_sgblock_sad_accum_u4(&sadVec, s0, vload4(0, (const __global uint *)(refRowBase + 0 * pitch)));
+                degrain_motion_search_sgblock_sad_accum_u4(&sadVec, s1, vload4(0, (const __global uint *)(refRowBase + 1 * pitch)));
+                degrain_motion_search_sgblock_sad_accum_u4(&sadVec, s2, vload4(0, (const __global uint *)(refRowBase + 2 * pitch)));
+                degrain_motion_search_sgblock_sad_accum_u4(&sadVec, s3, vload4(0, (const __global uint *)(refRowBase + 3 * pitch)));
+            } else {
+                const uint bitShift = (uint)(byteOff4 * 8);
+                const uint rShift = 32u - bitShift;
+                #define DEGRAIN_LOAD_SHIFT_ACCUM(SRC_V, ROW_OFF) do { \
+                    const __global uint *_p = (const __global uint *)(refRowBase + (ROW_OFF) * pitch); \
+                    const uint4 _r0 = vload4(0, _p); \
+                    const uint _tail = _p[4]; \
+                    const uint4 _ref4 = (uint4)( \
+                        (_r0.x >> bitShift) | (_r0.y << rShift), \
+                        (_r0.y >> bitShift) | (_r0.z << rShift), \
+                        (_r0.z >> bitShift) | (_r0.w << rShift), \
+                        (_r0.w >> bitShift) | (_tail << rShift)); \
+                    degrain_motion_search_sgblock_sad_accum_u4(&sadVec, (SRC_V), _ref4); \
+                } while (0)
+                DEGRAIN_LOAD_SHIFT_ACCUM(s0, 0);
+                DEGRAIN_LOAD_SHIFT_ACCUM(s1, 1);
+                DEGRAIN_LOAD_SHIFT_ACCUM(s2, 2);
+                DEGRAIN_LOAD_SHIFT_ACCUM(s3, 3);
+                #undef DEGRAIN_LOAD_SHIFT_ACCUM
+            }
+            const uint sad = (uint)((ushort)(sadVec.x + sadVec.y) + (ushort)(sadVec.z + sadVec.w));
+            return sub_group_reduce_add(sad);
+        }
+        __global const uchar *refRow = referencePlane + (referenceY + y0) * pitch + refX;
+        uint sad = degrain_motion_search_sgblock_sad_u4(s0, as_uint4(vload16(0, refRow + 0 * pitch)));
+        sad += degrain_motion_search_sgblock_sad_u4(s1, as_uint4(vload16(0, refRow + 1 * pitch)));
+        sad += degrain_motion_search_sgblock_sad_u4(s2, as_uint4(vload16(0, refRow + 2 * pitch)));
+        sad += degrain_motion_search_sgblock_sad_u4(s3, as_uint4(vload16(0, refRow + 3 * pitch)));
+        return sub_group_reduce_add(sad);
+    }
+    uint sad = 0u;
+    sad += degrain_motion_search_sgblock_sad_mirror_row(s0, referencePlane, pitch, width, height, refX, referenceY + y0 + 0);
+    sad += degrain_motion_search_sgblock_sad_mirror_row(s1, referencePlane, pitch, width, height, refX, referenceY + y0 + 1);
+    sad += degrain_motion_search_sgblock_sad_mirror_row(s2, referencePlane, pitch, width, height, refX, referenceY + y0 + 2);
+    sad += degrain_motion_search_sgblock_sad_mirror_row(s3, referencePlane, pitch, width, height, refX, referenceY + y0 + 3);
+    return sub_group_reduce_add(sad);
+}
+
+static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblock_refine_fused_reg(
+    const uint4 s0, const uint4 s1, const uint4 s2, const uint4 s3,
+    __global const uchar *referencePlane,
+    __local const degrain_motion_search_search_context_t *context,
+    degrain_motion_search_candidate_cost_t best,
+    const int offsetCount,
+    const int pitch,
+    const int refBaseX,
+    const int refBaseY,
+    const int lane) {
+    const int baseX = best.pos_x;
+    const int baseY = best.pos_y;
+    const uint mw = (uint)max(context->motionCostWeight, 0);
+    const uint costA = (uint)(((ulong)mw * (ulong)((offsetCount == 6) ? 5 : 2) + DEGRAIN_MOTION_SEARCH_COST_ROUND) >> DEGRAIN_MOTION_SEARCH_COST_SHIFT);
+    const uint costB = (uint)(((ulong)mw * (ulong)((offsetCount == 6) ? 4 : 1) + DEGRAIN_MOTION_SEARCH_COST_ROUND) >> DEGRAIN_MOTION_SEARCH_COST_SHIFT);
+
+    uint validMask = 0u;
+    for (int i = 0; i < offsetCount; i++) {
+        const int2 off = (offsetCount == 6) ? degrain_motion_search_refine_wide6_offset(i) : degrain_motion_search_refine_square_offset(i);
+        const int mx = baseX + off.x;
+        const int my = baseY + off.y;
+        const uint mc = (offsetCount == 6)
+            ? ((i == 2 || i == 3) ? costB : costA)
+            : ((i == 0 || i == 2 || i == 5 || i == 7) ? costA : costB);
+        if (degrain_motion_search_motion_inside_search_window(mx, my, context) && mc < best.score_primary) {
+            validMask |= (1u << i);
+        }
+    }
+    if (validMask == 0u) {
+        return best;
+    }
+
+    const int laneHalf = lane & 1;
+    const int y0 = (lane >> 1) * 4;
+    const int radius = (offsetCount == 6) ? 2 : 1;
+    const int rowAlignedX4 = (refBaseX - radius) & ~3;
+    const uint bitShift = (uint)(((refBaseX - radius) & 3) * 8);
+    const uint rShift = 32u - bitShift;
+    const __global uchar *refBaseAligned = referencePlane + rowAlignedX4;
+
+    uint a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u, a4 = 0u, a5 = 0u, a6 = 0u, a7 = 0u;
+    if (offsetCount == 6) {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int k = 0; k < 8; k++) {
+            const int ry = refBaseY + y0 - 2 + k;
+            uint4 w;
+            uint tail;
+            degrain_motion_search_sgblock_load_ref20(refBaseAligned + ry * pitch, bitShift, rShift, laneHalf, &w, &tail);
+            const uint4 rM1 = degrain_motion_search_sgblock_shift_r1(w, tail);
+            const uint4 rP1 = degrain_motion_search_sgblock_shift_r3(w, tail);
+            if (k < 4) {
+                const uint4 s = (k == 0) ? s0 : ((k == 1) ? s1 : ((k == 2) ? s2 : s3));
+                a0 += degrain_motion_search_sgblock_sad_u4(s, rM1);
+                a1 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+            }
+            if (k >= 4) {
+                const uint4 s = (k == 4) ? s0 : ((k == 5) ? s1 : ((k == 6) ? s2 : s3));
+                a4 += degrain_motion_search_sgblock_sad_u4(s, rM1);
+                a5 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+            }
+            if (k >= 2 && k < 6) {
+                const uint4 s = (k == 2) ? s0 : ((k == 3) ? s1 : ((k == 4) ? s2 : s3));
+                const uint4 rP2 = (uint4)(w.y, w.z, w.w, tail);
+                a2 += degrain_motion_search_sgblock_sad_u4(s, w);
+                a3 += degrain_motion_search_sgblock_sad_u4(s, rP2);
+            }
+        }
+    } else {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int k = 0; k < 6; k++) {
+            const int ry = refBaseY + y0 - 1 + k;
+            uint4 w;
+            uint tail;
+            degrain_motion_search_sgblock_load_ref20(refBaseAligned + ry * pitch, bitShift, rShift, laneHalf, &w, &tail);
+            const uint4 r0 = degrain_motion_search_sgblock_shift_r1(w, tail);
+            const uint4 rP1 = degrain_motion_search_sgblock_shift_r2(w, tail);
+            if (k < 4) {
+                const uint4 s = (k == 0) ? s0 : ((k == 1) ? s1 : ((k == 2) ? s2 : s3));
+                a0 += degrain_motion_search_sgblock_sad_u4(s, w);
+                a1 += degrain_motion_search_sgblock_sad_u4(s, r0);
+                a2 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+            }
+            if (k >= 1 && k < 5) {
+                const uint4 s = (k == 1) ? s0 : ((k == 2) ? s1 : ((k == 3) ? s2 : s3));
+                a3 += degrain_motion_search_sgblock_sad_u4(s, w);
+                a4 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+            }
+            if (k >= 2) {
+                const uint4 s = (k == 2) ? s0 : ((k == 3) ? s1 : ((k == 4) ? s2 : s3));
+                a5 += degrain_motion_search_sgblock_sad_u4(s, w);
+                a6 += degrain_motion_search_sgblock_sad_u4(s, r0);
+                a7 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+            }
+        }
+    }
+
+    const uint sadVals[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+    degrain_motion_search_candidate_cost_t lowest = degrain_motion_search_make_candidate_cost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        if (i >= offsetCount) continue;
+        const uint totalSad = sub_group_reduce_add(sadVals[i]);
+        if ((validMask & (1u << i)) == 0u) continue;
+        const int2 off = (offsetCount == 6) ? degrain_motion_search_refine_wide6_offset(i) : degrain_motion_search_refine_square_offset(i);
+        const uint mc = (offsetCount == 6)
+            ? ((i == 2 || i == 3) ? costB : costA)
+            : ((i == 0 || i == 2 || i == 5 || i == 7) ? costA : costB);
+        const degrain_motion_search_candidate_cost_t cand = degrain_motion_search_make_candidate_cost(
+            baseX + off.x, baseY + off.y, totalSad,
+            mc + totalSad + degrain_motion_search_scaled_sad_penalty(totalSad, DEGRAIN_NEW_CANDIDATE_COST_SCALE * DEGRAIN_MOTION_SEARCH_COST_INPUT_SCALE));
+        if (degrain_motion_search_candidate_cost_prefers(cand, lowest)) {
+            lowest = cand;
+        }
+    }
+    return degrain_motion_search_candidate_cost_prefers(lowest, best) ? lowest : best;
+}
+
+static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblock_refine_reg(
+    const uint4 s0, const uint4 s1, const uint4 s2, const uint4 s3,
+    __global const uchar *referencePlane,
+    __local const degrain_motion_search_search_context_t *context,
+    degrain_motion_search_candidate_cost_t best,
+    const int offsetCount,
+    const int pitch,
+    const int width,
+    const int height,
+    const int blockGridX,
+    const int blockGridY,
+    const int step,
+    const int lane) {
+    const int radius = (offsetCount == 6) ? 2 : 1;
+    const int refBaseX = degrain_motion_search_ref_x(blockGridX, step, (int)best.pos_x);
+    const int refBaseY = degrain_motion_search_ref_y(blockGridY, step, (int)best.pos_y);
+    const int rowAlignedX4 = (refBaseX - radius) & ~3;
+    if (((pitch & 3) == 0)
+        && refBaseX >= radius && refBaseY >= radius
+        && refBaseX + 32 + radius <= width && refBaseY + 32 + radius <= height
+        && rowAlignedX4 + 40 <= pitch) {
+        return degrain_motion_search_sgblock_refine_fused_reg(
+            s0, s1, s2, s3, referencePlane, context, best, offsetCount, pitch, refBaseX, refBaseY, lane);
+    }
+    degrain_motion_search_candidate_cost_t lowest = degrain_motion_search_make_candidate_cost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+    const int baseX = best.pos_x;
+    const int baseY = best.pos_y;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int i = 0; i < offsetCount; i++) {
+        const int2 offset = (offsetCount == 6) ? degrain_motion_search_refine_wide6_offset(i) : degrain_motion_search_refine_square_offset(i);
+        const int motionOffsetX = baseX + offset.x;
+        const int motionOffsetY = baseY + offset.y;
+        const degrain_motion_search_candidate_t candidate = degrain_motion_search_make_candidate(motionOffsetX, motionOffsetY, 0u, 0u);
+        const uint motionCost = degrain_motion_search_calc_motion_cost(candidate, baseX, baseY, context);
+        if (!degrain_motion_search_motion_inside_search_window(motionOffsetX, motionOffsetY, context) || motionCost >= best.score_primary) {
+            continue;
+        }
+        const uint sad = degrain_motion_search_sgblock_sad_reg(
+            s0, s1, s2, s3, referencePlane, pitch, width, height,
+            blockGridX, blockGridY, step, motionOffsetX, motionOffsetY, lane);
+        const degrain_motion_search_candidate_cost_t cand = degrain_motion_search_make_candidate_cost(
+            motionOffsetX, motionOffsetY, sad,
+            motionCost + sad + degrain_motion_search_scaled_sad_penalty(sad, DEGRAIN_NEW_CANDIDATE_COST_SCALE * DEGRAIN_MOTION_SEARCH_COST_INPUT_SCALE));
+        if (degrain_motion_search_candidate_cost_prefers(cand, lowest)) {
+            lowest = cand;
+        }
+    }
+    return degrain_motion_search_candidate_cost_prefers(lowest, best) ? lowest : best;
+}
+#else
+#define DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC 0
+#endif
+
 // 引数はkernel_degrain_mv_search_parallelと同じ。global sizeは
 // (blockCount / (local size / subgroup幅) の切り上げ) * local size とすること。
 __attribute__((reqd_work_group_size(DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE, 1, 1)))
@@ -2316,7 +2658,9 @@ __kernel void kernel_degrain_mv_search_sgblock(
     const int blocksX,
     const int blocksY,
     const int step) {
+#if !DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC
     __local TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE] __attribute__((aligned(16)));
+#endif
     __local degrain_motion_search_search_context_t contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS];
 
     const int subgroupId = (int)get_sub_group_id();
@@ -2338,11 +2682,99 @@ __kernel void kernel_degrain_mv_search_sgblock(
     if (blockGridY >= kernelBlocksY) {
         return;
     }
-    __local TypePixel *sourceBlockPixels = sourceBlockPixelsAll[subgroupId];
     __local degrain_motion_search_search_context_t *context = &contextAll[subgroupId];
 
     const int sourceBaseX = blockGridX * kernelStep;
     const int sourceBaseY = blockGridY * kernelStep;
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC
+    uint4 s0, s1, s2, s3;
+    degrain_motion_search_sgblock_load_src_reg(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane, &s0, &s1, &s2, &s3);
+    const degrain_mv_internal_t initialSeed = vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)];
+    if (lane == 0) {
+        *context = degrain_motion_search_make_search_context(initialSeed, width, height, blockGridX, blockGridY, kernelStep);
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (degrain_motion_search_sgblock_flat_reg(s0, s1, s2, s3)) {
+        const uint sadZero = degrain_motion_search_sgblock_sad_reg(
+            s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+            blockGridX, blockGridY, kernelStep, 0, 0, lane);
+        if (lane == 0) {
+            degrain_motion_search_candidate_cost_t flat;
+            flat.pos_x = flat.pos_y = 0;
+            flat.sad_metric = sadZero;
+            flat.score_primary = sadZero;
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+            flat.score_primary |= DEGRAIN_MOTION_SEARCH_FLAT_FLAG;
+#endif
+            vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
+                degrain_motion_search_candidate_cost_to_saved_vector(flat);
+        }
+        return;
+    }
+
+    // 初期3候補は配列を使わずレジスタ上で直接比較してprivateメモリへの退避を防ぐ。
+    const degrain_motion_search_candidate_t c0 = degrain_motion_search_load_base_candidate(vectors, context, 0, planeBase, blockCount, block);
+    const uint sad0 = degrain_motion_search_sgblock_sad_reg(
+        s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+        blockGridX, blockGridY, kernelStep, c0.pos_x, c0.pos_y, lane);
+    const uint score0 = sad0 + degrain_motion_search_scaled_sad_penalty(sad0, degrain_motion_search_initial_cost_scale(0));
+    degrain_motion_search_candidate_cost_t best = degrain_motion_search_make_candidate_cost(c0.pos_x, c0.pos_y, sad0, score0);
+
+    const degrain_motion_search_candidate_t c1 = degrain_motion_search_load_base_candidate(vectors, context, 1, planeBase, blockCount, block);
+    const uint sad1 = (c1.pos_x == c0.pos_x && c1.pos_y == c0.pos_y)
+        ? sad0
+        : degrain_motion_search_sgblock_sad_reg(
+            s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+            blockGridX, blockGridY, kernelStep, c1.pos_x, c1.pos_y, lane);
+    const degrain_motion_search_candidate_cost_t cc1 = degrain_motion_search_make_candidate_cost(
+        c1.pos_x, c1.pos_y, sad1, sad1 + degrain_motion_search_scaled_sad_penalty(sad1, degrain_motion_search_initial_cost_scale(1)));
+    if (degrain_motion_search_candidate_cost_prefers(cc1, best)) {
+        best = cc1;
+    }
+
+    const degrain_motion_search_candidate_t c2 = degrain_motion_search_load_base_candidate(vectors, context, 2, planeBase, blockCount, block);
+    uint sad2;
+    if (c2.pos_x == c0.pos_x && c2.pos_y == c0.pos_y) {
+        sad2 = sad0;
+    } else if (c2.pos_x == c1.pos_x && c2.pos_y == c1.pos_y) {
+        sad2 = sad1;
+    } else {
+        sad2 = degrain_motion_search_sgblock_sad_reg(
+            s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+            blockGridX, blockGridY, kernelStep, c2.pos_x, c2.pos_y, lane);
+    }
+    const degrain_motion_search_candidate_cost_t cc2 = degrain_motion_search_make_candidate_cost(
+        c2.pos_x, c2.pos_y, sad2, sad2 + degrain_motion_search_scaled_sad_penalty(sad2, degrain_motion_search_initial_cost_scale(2)));
+    if (degrain_motion_search_candidate_cost_prefers(cc2, best)) {
+        best = cc2;
+    }
+
+#if DEGRAIN_MOTION_SEARCH_EARLY_SAD_THRESHOLD >= 0
+    const int skipFullSearch = (DEGRAIN_MOTION_SEARCH_EARLY_SAD_THRESHOLD == 0)
+        ? (best.sad_metric == 0u)
+        : (best.sad_metric < (uint)DEGRAIN_MOTION_SEARCH_EARLY_SAD_THRESHOLD);
+#else
+    const int skipFullSearch = 0;
+#endif
+    if (!skipFullSearch) {
+#if DEGRAIN_SEARCH_PARAM >= 2
+        best = degrain_motion_search_sgblock_refine_reg(
+            s0, s1, s2, s3, referencePlane, context, best, 6, pitch, kernelWidth, kernelHeight,
+            blockGridX, blockGridY, kernelStep, lane);
+#endif
+        best = degrain_motion_search_sgblock_refine_reg(
+            s0, s1, s2, s3, referencePlane, context, best, 8, pitch, kernelWidth, kernelHeight,
+            blockGridX, blockGridY, kernelStep, lane);
+    }
+
+    best.score_primary = best.sad_metric;
+    if (lane == 0) {
+        vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
+            degrain_motion_search_candidate_cost_to_saved_vector(best);
+    }
+#else
+    __local TypePixel *sourceBlockPixels = sourceBlockPixelsAll[subgroupId];
 #if DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD
     // フレーム内のブロックはSAD計算と同じ16画素単位でローカルメモリに転送する。
     if (sourceBaseX + DEGRAIN_BLK_SIZE <= kernelWidth && sourceBaseY + DEGRAIN_BLK_SIZE <= kernelHeight) {
@@ -2448,6 +2880,7 @@ __kernel void kernel_degrain_mv_search_sgblock(
         vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
             degrain_motion_search_candidate_cost_to_saved_vector(best);
     }
+#endif
 }
 
 // 1 subgroup = 1 block で spatial refine を行う版 (kernel_degrain_mv_spatial_refine とビット一致)。
@@ -2473,7 +2906,9 @@ __kernel void kernel_degrain_mv_spatial_refine_sgblock(
     const int blocksX,
     const int blocksY,
     const int step) {
+#if !DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC
     __local TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE] __attribute__((aligned(16)));
+#endif
     __local degrain_motion_search_search_context_t contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS];
 
     const int subgroupId = (int)get_sub_group_id();
@@ -2517,10 +2952,111 @@ __kernel void kernel_degrain_mv_spatial_refine_sgblock(
     }
 #endif
 
-    __local TypePixel *sourceBlockPixels = sourceBlockPixelsAll[subgroupId];
     __local degrain_motion_search_search_context_t *context = &contextAll[subgroupId];
     const int sourceBaseX = blockGridX * kernelStep;
     const int sourceBaseY = blockGridY * kernelStep;
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC
+    uint4 s0, s1, s2, s3;
+    degrain_motion_search_sgblock_load_src_reg(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane, &s0, &s1, &s2, &s3);
+    const degrain_mv_internal_t initialSeed =
+        vectorsPrev[degrain_motion_search_vec_prev_index(planeBase, blockCount, block)];
+    if (lane == 0) {
+        *context = degrain_motion_search_make_search_context(initialSeed, width, height, blockGridX, blockGridY, kernelStep);
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+    degrain_motion_search_saved_vector_t baseWithoutFlatFlag = baseVector;
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+    baseWithoutFlatFlag.score_primary &= ~DEGRAIN_MOTION_SEARCH_FLAT_FLAG;
+#endif
+    degrain_motion_search_candidate_cost_t best;
+    best.pos_x = baseVector.pos_x;
+    best.pos_y = baseVector.pos_y;
+    best.sad_metric = baseVector.sad_metric;
+    best.score_primary = baseWithoutFlatFlag.score_primary;
+
+    degrain_motion_search_candidate_t candidate[5];
+    candidate[0] = degrain_motion_search_constrain_candidate(
+        degrain_motion_search_saved_vector_to_spatial_candidate(baseWithoutFlatFlag), context);
+    const int reusePreviousSad = DEGRAIN_MOTION_SEARCH_SPATIAL_REUSE_PREVIOUS_SAD
+        && candidate[0].pos_x == baseVector.pos_x
+        && candidate[0].pos_y == baseVector.pos_y;
+    candidate[1] = (blockGridX > 0)
+        ? degrain_motion_search_constrain_candidate(degrain_motion_search_saved_vector_to_spatial_candidate(vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block - 1)]), context)
+        : candidate[0];
+    candidate[2] = (blockGridY > 0)
+        ? degrain_motion_search_constrain_candidate(degrain_motion_search_saved_vector_to_spatial_candidate(vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block - kernelBlocksX)]), context)
+        : candidate[0];
+    candidate[3] = (blockGridX + 1 < kernelBlocksX && blockGridY + 1 < kernelBlocksY)
+        ? degrain_motion_search_constrain_candidate(degrain_motion_search_saved_vector_to_spatial_candidate(vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block + kernelBlocksX + 1)]), context)
+        : candidate[0];
+    candidate[4].pos_x = (short)degrain_motion_search_median_of_three(candidate[1].pos_x, candidate[2].pos_x, candidate[3].pos_x);
+    candidate[4].pos_y = (short)degrain_motion_search_median_of_three(candidate[1].pos_y, candidate[2].pos_y, candidate[3].pos_y);
+    candidate[4].sad_metric = 0u;
+    candidate[4].score_primary = 0u;
+
+    uint candSads[5];
+    degrain_motion_search_candidate_cost_t lowest = degrain_motion_search_make_candidate_cost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int c = 0; c < 5; c++) {
+        int canonical = c;
+        for (int i = 0; i < c; i++) {
+            if (candidate[i].pos_x == candidate[c].pos_x && candidate[i].pos_y == candidate[c].pos_y) {
+                canonical = i;
+                break;
+            }
+        }
+        uint sad;
+        if (canonical != c) {
+            sad = candSads[canonical];
+        } else if (c == 0 && reusePreviousSad) {
+            sad = best.sad_metric;
+        } else {
+            sad = degrain_motion_search_sgblock_sad_reg(
+                s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+                blockGridX, blockGridY, kernelStep, candidate[c].pos_x, candidate[c].pos_y, lane);
+        }
+        candSads[c] = sad;
+        uint cost = sad;
+        if (c > 0) {
+            cost += degrain_motion_search_calc_motion_cost(candidate[c], initialSeed.pos_x, initialSeed.pos_y, context);
+        } else {
+            cost = min(best.score_primary, sad);
+        }
+        const degrain_motion_search_candidate_cost_t cc = degrain_motion_search_make_candidate_cost(
+            candidate[c].pos_x, candidate[c].pos_y, sad, cost);
+        if (degrain_motion_search_candidate_cost_prefers(cc, lowest)) {
+            lowest = cc;
+        }
+    }
+    if (degrain_motion_search_candidate_cost_prefers(lowest, best)) {
+        best = lowest;
+    }
+
+    best = degrain_motion_search_sgblock_refine_reg(
+        s0, s1, s2, s3, referencePlane, context, best, 8, pitch, kernelWidth, kernelHeight,
+        blockGridX, blockGridY, kernelStep, lane);
+
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+    best.score_primary = best.sad_metric;
+#else
+    best.score_primary = best.sad_metric;
+    if (degrain_motion_search_sgblock_flat_reg(s0, s1, s2, s3)) {
+        const uint sadZero = degrain_motion_search_sgblock_sad_reg(
+            s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+            blockGridX, blockGridY, kernelStep, 0, 0, lane);
+        best.pos_x = 0;
+        best.pos_y = 0;
+        best.sad_metric = sadZero;
+        best.score_primary = sadZero;
+    }
+#endif
+    if (lane == 0) {
+        vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] =
+            degrain_motion_search_candidate_cost_to_saved_vector(best);
+    }
+#else
+    __local TypePixel *sourceBlockPixels = sourceBlockPixelsAll[subgroupId];
 #if DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD
     if (sourceBaseX + DEGRAIN_BLK_SIZE <= kernelWidth && sourceBaseY + DEGRAIN_BLK_SIZE <= kernelHeight) {
         const int chunksPerRow = DEGRAIN_BLK_SIZE / 16;
@@ -2641,6 +3177,7 @@ __kernel void kernel_degrain_mv_spatial_refine_sgblock(
         vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] =
             degrain_motion_search_candidate_cost_to_saved_vector(best);
     }
+#endif
 }
 #endif // DEGRAIN_MOTION_SEARCH_SGBLOCK
 
