@@ -1763,6 +1763,155 @@ __kernel void kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4(
         }
     }
 }
+
+// 8bit色差U/V向け: detail_boost_ref_blur_tile_u8x4 + limit_temporal_u8x4 の4起動を1カーネルへ完全融合。
+// 中間フレームの書出・読戻を全廃し、起動回数も4->1に削減する。
+__attribute__((reqd_work_group_size(RTGMC_RETOUCH_TILE_U8X4_LOCAL_X, RTGMC_RETOUCH_TILE_U8X4_LOCAL_Y, 1)))
+__kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4(
+    __global uchar *restrict dstU, const int dstPitchU,
+    __global uchar *restrict dstV, const int dstPitchV,
+    const __global uchar *restrict srcU, const int srcPitchU,
+    const __global uchar *restrict srcV, const int srcPitchV,
+    const __global uchar *restrict refU, const int refPitchU,
+    const __global uchar *restrict refV, const int refPitchV,
+    const __global uchar *restrict mbU, const int mbPitchU,
+    const __global uchar *restrict mbV, const int mbPitchV,
+    const __global uchar *restrict mfU, const int mfPitchU,
+    const __global uchar *restrict mfV, const int mfPitchV,
+    const int width, const int height,
+    const int tilesY,
+    const int precise,
+    const float detailGain,
+    const int sovs
+) {
+    __local uint detailRef[RTGMC_RETOUCH_TILE_U8X4_H + 2][RTGMC_RETOUCH_TILE_U8X4_LOCAL_X];
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x0 = (int)get_group_id(0) * RTGMC_RETOUCH_TILE_U8X4_W;
+    const int gyRaw = (int)get_group_id(1);
+    const bool isV = (gyRaw >= tilesY);
+    const int y0 = (isV ? (gyRaw - tilesY) : gyRaw) * RTGMC_RETOUCH_TILE_U8X4_H;
+
+    __global uchar *dst = isV ? dstV : dstU;
+    const int dstPitch = isV ? dstPitchV : dstPitchU;
+    const __global uchar *src = isV ? srcV : srcU;
+    const int srcPitch = isV ? srcPitchV : srcPitchU;
+    const __global uchar *ref = isV ? refV : refU;
+    const int refPitch = isV ? refPitchV : refPitchU;
+    const __global uchar *mb = isV ? mbV : mbU;
+    const int mbPitch = isV ? mbPitchV : mbPitchU;
+    const __global uchar *mf = isV ? mfV : mfU;
+    const int mfPitch = isV ? mfPitchV : mfPitchU;
+    const bool sameRefOnly = (mb == ref) && (mf == ref);
+    const uchar4 sovs4 = (uchar4)(uchar)sovs;
+
+    const int interior = (x0 >= 4) && (x0 + RTGMC_RETOUCH_TILE_U8X4_W + 4 <= width)
+        && (y0 >= 2) && (y0 + RTGMC_RETOUCH_TILE_U8X4_H + 1 < height)
+        && (((srcPitch | dstPitch | refPitch | mbPitch | mfPitch) & 3) == 0);
+
+    if (interior) {
+        const int iyBegin = (ly == 0) ? 0 : (ly * 4 + 1);
+        const int iyEnd = (ly == 3) ? (RTGMC_RETOUCH_TILE_U8X4_H + 2) : (ly * 4 + 5);
+        uchar4 srcSaved[4];
+        const int wx = (x0 >> 2) - 1 + lx;
+        const int srcPitch4 = srcPitch >> 2;
+        const __global uint *colBase = (const __global uint *)src + wx;
+        uchar4 rPrev = as_uchar4(colBase[(y0 - 2 + iyBegin) * srcPitch4]);
+        uchar4 rCur  = as_uchar4(colBase[(y0 - 1 + iyBegin) * srcPitch4]);
+        for (int iy = iyBegin; iy < iyEnd; iy++) {
+            const uchar4 rNext = as_uchar4(colBase[(y0 + iy) * srcPitch4]);
+            detailRef[iy][lx] = as_uint(rtgmc_retouch_detail_ref_u4(rPrev, rCur, rNext, precise));
+            const int outRow = iy - 1 - ly * 4;
+            if ((uint)outRow < 4u) {
+                srcSaved[outRow] = rCur;
+            }
+            rPrev = rCur;
+            rCur = rNext;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lx >= 1 && lx <= 30) {
+            const int outBase = ly * 4;
+            const int wxOut = (x0 >> 2) + (lx - 1);
+            const int dstPitch4 = dstPitch >> 2;
+            const int refPitch4 = refPitch >> 2;
+            const int mbPitch4 = mbPitch >> 2;
+            const int mfPitch4 = mfPitch >> 2;
+            __global uint *dstCol = (__global uint *)dst + wxOut;
+            const __global uint *refCol = (const __global uint *)ref + wxOut;
+            const __global uint *mbCol = (const __global uint *)mb + wxOut;
+            const __global uint *mfCol = (const __global uint *)mf + wxOut;
+            ushort4 h0 = rtgmc_retouch_h121_u4(detailRef[outBase + 0][lx - 1], detailRef[outBase + 0][lx], detailRef[outBase + 0][lx + 1]);
+            ushort4 h1 = rtgmc_retouch_h121_u4(detailRef[outBase + 1][lx - 1], detailRef[outBase + 1][lx], detailRef[outBase + 1][lx + 1]);
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int iy = outBase + k;
+                const int y = y0 + iy;
+                const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[iy + 2][lx - 1], detailRef[iy + 2][lx], detailRef[iy + 2][lx + 1]);
+                const int4 blurPix = convert_int4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
+                const int4 srcI = convert_int4(srcSaved[k]);
+                const float4 val = convert_float4(srcI) + convert_float4(srcI - blurPix) * detailGain;
+                const uchar4 boosted = convert_uchar4(convert_int4(clamp(val, (float4)0.0f, (float4)255.0f) + (float4)0.5f));
+                const uchar4 r = as_uchar4(refCol[y * refPitch4]);
+                uchar4 mn = r, mx = r;
+                if (!sameRefOnly) {
+                    const uchar4 b = as_uchar4(mbCol[y * mbPitch4]);
+                    const uchar4 f = as_uchar4(mfCol[y * mfPitch4]);
+                    mn = min(r, min(b, f));
+                    mx = max(r, max(b, f));
+                }
+                const uchar4 lo = sub_sat(mn, sovs4);
+                const uchar4 hi = add_sat(mx, sovs4);
+                dstCol[y * dstPitch4] = as_uint(clamp(boosted, lo, hi));
+                h0 = h1;
+                h1 = h2;
+            }
+        }
+        return;
+    }
+
+    // 端タイル用フォールバック
+    const int xBase = x0 - 4 + lx * 4;
+    for (int iy = ly; iy < RTGMC_RETOUCH_TILE_U8X4_H + 2; iy += RTGMC_RETOUCH_TILE_U8X4_LOCAL_Y) {
+        const int sy = y0 - 1 + iy;
+        const uchar4 dref = (uchar4)(
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 0, sy, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 1, sy, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 2, sy, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 3, sy, srcPitch, width, height, precise));
+        detailRef[iy][lx] = as_uint(dref);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lx >= 1 && lx <= 30) {
+        const int x = x0 + (lx - 1) * 4;
+        if (x >= width) return;
+        for (int iy = ly; iy < RTGMC_RETOUCH_TILE_U8X4_H; iy += RTGMC_RETOUCH_TILE_U8X4_LOCAL_Y) {
+            const int y = y0 + iy;
+            if (y >= height) break;
+            const ushort4 h0 = rtgmc_retouch_h121_u4(detailRef[iy + 0][lx - 1], detailRef[iy + 0][lx], detailRef[iy + 0][lx + 1]);
+            const ushort4 h1 = rtgmc_retouch_h121_u4(detailRef[iy + 1][lx - 1], detailRef[iy + 1][lx], detailRef[iy + 1][lx + 1]);
+            const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[iy + 2][lx - 1], detailRef[iy + 2][lx], detailRef[iy + 2][lx + 1]);
+            const uchar4 blurAll = convert_uchar4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
+            const uchar4 centerRef = as_uchar4(detailRef[iy + 1][lx]);
+            const uchar blurArr[4] = { blurAll.x, blurAll.y, blurAll.z, blurAll.w };
+            const uchar refArr[4] = { centerRef.x, centerRef.y, centerRef.z, centerRef.w };
+            for (int c = 0; c < 4 && x + c < width; c++) {
+                const int px = x + c;
+                const int srcPix = (int)src[y * srcPitch + px];
+                const int blurPix = (px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? (int)refArr[c] : (int)blurArr[c];
+                const float val = (float)srcPix + (float)(srcPix - blurPix) * detailGain;
+                const int boosted = clamp((int)(clamp(val, 0.0f, 255.0f) + 0.5f), 0, 255);
+                const int r = (int)ref[y * refPitch + px];
+                const int b = sameRefOnly ? r : (int)mb[y * mbPitch + px];
+                const int f = sameRefOnly ? r : (int)mf[y * mfPitch + px];
+                const int lo = max(0, min(r, min(b, f)) - sovs);
+                const int hi = min(255, max(r, max(b, f)) + sovs);
+                dst[y * dstPitch + px] = (uchar)clamp(boosted, lo, hi);
+            }
+        }
+    }
+}
 #endif
 
 __kernel void kernel_rtgmc_retouch_detail_boost_edge_narrow_fused(

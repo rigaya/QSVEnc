@@ -1194,6 +1194,68 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             continue;
         }
 
+        // 8bit色差U/Vが [DetailBoost(smode=2), TemporalOvershootGuard(slmode=2/4, non-inline)] のみの場合は
+        // U/V 2プレーン×2ステージの4起動を1カーネルへ融合し、中間フレーム読み書きと起動オーバーヘッドを全廃する。
+        const bool useInlineCompForChroma = m_temporalLimitFrames.useInlineComp && m_temporalLimitFrames.inlineCompChroma;
+        if (iplane == 1 && planes == 3 && prm.processChroma && !disableFusion && rtgmcRetouchDetailBoostTileEnabled()
+            && RGY_CSP_BIT_DEPTH[pOutputFrame->csp] <= 8
+            && prm.rtgmc_retouch.smode == 2
+            && hasTemporalLimitFrames && !useInlineCompForChroma
+            && (prm.rtgmc_retouch.slmode == 2 || prm.rtgmc_retouch.slmode == 4)
+            && scaledSovs >= 0 && scaledSovs <= 255
+            && plan.nodes.size() == 2
+            && plan.nodes[0].kind == RtgmcRetouchNodeKind::DetailBoost
+            && plan.nodes[1].kind == RtgmcRetouchNodeKind::TemporalOvershootGuard) {
+            const auto motionBackForPlane = motionBackFrame ? motionBackFrame : refFrame;
+            const auto motionForwForPlane = motionForwFrame ? motionForwFrame : refFrame;
+            const auto dstU = getPlane(pOutputFrame, RGY_PLANE_U);
+            const auto dstV = getPlane(pOutputFrame, RGY_PLANE_V);
+            const auto srcU = getPlane(pInputFrame, RGY_PLANE_U);
+            const auto srcV = getPlane(pInputFrame, RGY_PLANE_V);
+            const auto refU = getPlane(refFrame, RGY_PLANE_U);
+            const auto refV = getPlane(refFrame, RGY_PLANE_V);
+            const auto mbU = getPlane(motionBackForPlane, RGY_PLANE_U);
+            const auto mbV = getPlane(motionBackForPlane, RGY_PLANE_V);
+            const auto mfU = getPlane(motionForwForPlane, RGY_PLANE_U);
+            const auto mfV = getPlane(motionForwForPlane, RGY_PLANE_V);
+            if (dstU.width == dstV.width && dstU.height == dstV.height
+                && dstU.ptr[0] && dstV.ptr[0] && srcU.ptr[0] && srcV.ptr[0]
+                && refU.ptr[0] && refV.ptr[0] && mbU.ptr[0] && mbV.ptr[0] && mfU.ptr[0] && mfV.ptr[0]) {
+                static constexpr int TILE_U8X4_W = 120;
+                static constexpr int TILE_U8X4_H = 16;
+                static constexpr int TILE_U8X4_LOCAL_X = 32;
+                static constexpr int TILE_U8X4_LOCAL_Y = 4;
+                const int tilesY = divCeil(dstU.height, TILE_U8X4_H);
+                const RGYWorkSize tileLocal(TILE_U8X4_LOCAL_X, TILE_U8X4_LOCAL_Y);
+                const RGYWorkSize tileGlobal(
+                    (size_t)divCeil(dstU.width, TILE_U8X4_W) * TILE_U8X4_LOCAL_X,
+                    (size_t)tilesY * 2 * TILE_U8X4_LOCAL_Y);
+                auto err = m_retouch.get()->kernel("kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4")
+                    .config(queue, tileLocal, tileGlobal, waitHere, event).launch(
+                        (cl_mem)dstU.ptr[0], dstU.pitch[0],
+                        (cl_mem)dstV.ptr[0], dstV.pitch[0],
+                        (cl_mem)srcU.ptr[0], srcU.pitch[0],
+                        (cl_mem)srcV.ptr[0], srcV.pitch[0],
+                        (cl_mem)refU.ptr[0], refU.pitch[0],
+                        (cl_mem)refV.ptr[0], refV.pitch[0],
+                        (cl_mem)mbU.ptr[0], mbU.pitch[0],
+                        (cl_mem)mbV.ptr[0], mbV.pitch[0],
+                        (cl_mem)mfU.ptr[0], mfU.pitch[0],
+                        (cl_mem)mfV.ptr[0], mfV.pitch[0],
+                        dstU.width, dstU.height,
+                        tilesY,
+                        prm.rtgmc_retouch.precise ? 1 : 0,
+                        detailGain,
+                        scaledSovs);
+                if (err != RGY_ERR_NONE) {
+                    AddMessage(RGY_LOG_ERROR, _T("error at kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4: %s.\n"),
+                        get_err_mes(err));
+                    return err;
+                }
+                break;
+            }
+        }
+
         const RGYFrameInfo *curFrame = pInputFrame;
         RGYFrameInfo *curDst = curA;
         RGYFrameInfo *altDst = curB;
