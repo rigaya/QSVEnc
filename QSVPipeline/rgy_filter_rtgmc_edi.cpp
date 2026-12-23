@@ -693,22 +693,10 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, const 
             chroma ? _T("chroma") : _T("main"));
         return RGY_ERR_INVALID_CALL;
     }
-    if (pSourceInputFrame && pSourceInputFrame->ptr[0]
-        && m_inputSource.findIndexByFrameIdentity(pSourceInputFrame) < 0) {
-        auto err = m_inputSource.add(m_cl, pSourceInputFrame, queue);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to add rtgmc-edi %s NNEDI source frame: %s.\n"),
-                chroma ? _T("chroma") : _T("main"), get_err_mes(err));
-            return err;
-        }
-    }
-    const int sourceIndex = m_inputSource.findIndexForOutputFrame(pBobInputFrame);
-    if (sourceIndex < 0) {
-        AddMessage(RGY_LOG_ERROR, _T("rtgmc-edi %s NNEDI adapter source frame is missing for Bob inputFrameId=%d.\n"),
-            chroma ? _T("chroma") : _T("main"), pBobInputFrame->inputFrameId);
-        return RGY_ERR_INVALID_CALL;
-    }
-    const auto *pNnediSourceFrame = &m_inputSource.get(sourceIndex)->frame;
+    // 呼び出し元のpSourceInputFrameは上流ソースキャッシュで保持されており、
+    // 1フィールド目のNNEDI投入時のみ参照され2フィールド目はcachedFramesを再利用するため、
+    // m_inputSourceへのYコピーを行わず直接NNEDIへ渡す。
+    const auto *pNnediSourceFrame = pSourceInputFrame;
     const FrameKey sourceKey(pNnediSourceFrame);
     if (!state.cacheValid || !state.cachedKey.matches(pNnediSourceFrame)) {
         RGYFrameInfo *nnediOut[2] = { nullptr, nullptr };
@@ -935,20 +923,6 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
         AddMessage(RGY_LOG_ERROR, _T("rtgmc-edi nnedi3 requires original source input frame.\n"));
         return RGY_ERR_INVALID_CALL;
     }
-    if (pSourceInputFrame && pSourceInputFrame->ptr[0]
-        && m_inputSource.findIndexByFrameIdentity(pSourceInputFrame) < 0) {
-        auto err = m_inputSource.add(m_cl, pSourceInputFrame, queue, prm.chromaEdi == VppRtgmcChromaEdiMode::NNEDI3);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to add rtgmc-edi NNEDI source frame: %s.\n"), get_err_mes(err));
-            return err;
-        }
-    }
-    const int sourceIndex = m_inputSource.findIndexForOutputFrame(pBobInputFrame);
-    if (sourceIndex < 0) {
-        AddMessage(RGY_LOG_ERROR, _T("rtgmc-edi NNEDI adapter source frame is missing for Bob inputFrameId=%d.\n"),
-            pBobInputFrame->inputFrameId);
-        return RGY_ERR_INVALID_CALL;
-    }
     const bool useDirectOutput = pDirectOutputFrame && pDirectOutputFrame->ptr[0]
         && !cmpFrameInfoCspResolution(pDirectOutputFrame, pBobInputFrame)
         && pDirectOutputFrame->bitdepth == pBobInputFrame->bitdepth;
@@ -971,27 +945,50 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
         }
     }
 
-    RGYOpenCLEvent copyEvent;
-    auto dstY = getPlane(pOutFrameInfo, RGY_PLANE_Y);
-    const auto srcY = getPlane(mainFrame, RGY_PLANE_Y);
-    auto err = m_cl->copyPlane(&dstY, &srcY, nullptr, queue,
-        (mainEvent() != nullptr) ? std::vector<RGYOpenCLEvent>{ mainEvent } : std::vector<RGYOpenCLEvent>(), &copyEvent);
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi NNEDI adapter luma output: %s.\n"), get_err_mes(err));
-        return err;
+    RGYOpenCLEvent finalCopyEvent;
+    const RGYFrameInfo *chromaSrcFrame = useChroma ? chromaFrame : pBobInputFrame;
+    const int planes = RGY_CSP_PLANES[pOutFrameInfo->csp];
+    bool fusedCopied = false;
+    // Y(mainFrame)とU/V(chromaSrcFrame)を1回のcopyFrame(kernel_copy_frame_all)にまとめ、起動回数を3->1に削減する。
+    if (planes == 3 && chromaSrcFrame && !cmpFrameInfoCspResolution(pOutFrameInfo, chromaSrcFrame)
+        && pOutFrameInfo->bitdepth == chromaSrcFrame->bitdepth
+        && mainFrame && mainFrame->ptr[0] && chromaSrcFrame->ptr[1] && chromaSrcFrame->ptr[2]
+        && pOutFrameInfo->ptr[0] && pOutFrameInfo->ptr[1] && pOutFrameInfo->ptr[2]) {
+        RGYFrameInfo mergedSrc = *chromaSrcFrame;
+        mergedSrc.ptr[0] = mainFrame->ptr[0];
+        mergedSrc.pitch[0] = mainFrame->pitch[0];
+        std::vector<RGYOpenCLEvent> copyWaitEvents;
+        if (mainEvent() != nullptr) copyWaitEvents.push_back(mainEvent);
+        if (useChroma && chromaEvent() != nullptr) copyWaitEvents.push_back(chromaEvent);
+        auto err = m_cl->copyFrame(pOutFrameInfo, &mergedSrc, nullptr, queue, copyWaitEvents, &finalCopyEvent,
+            RGYFrameCopyMode::FRAME, "rtgmc_edi.nnedi_merge");
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to merge rtgmc-edi NNEDI adapter output: %s.\n"), get_err_mes(err));
+            return err;
+        }
+        fusedCopied = true;
     }
+    if (!fusedCopied) {
+        RGYOpenCLEvent copyEvent;
+        auto dstY = getPlane(pOutFrameInfo, RGY_PLANE_Y);
+        const auto srcY = getPlane(mainFrame, RGY_PLANE_Y);
+        auto err = m_cl->copyPlane(&dstY, &srcY, nullptr, queue,
+            (mainEvent() != nullptr) ? std::vector<RGYOpenCLEvent>{ mainEvent } : std::vector<RGYOpenCLEvent>(), &copyEvent);
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi NNEDI adapter luma output: %s.\n"), get_err_mes(err));
+            return err;
+        }
 
-    RGYOpenCLEvent finalCopyEvent = copyEvent;
-    if (useChroma) {
-        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrameInfo->csp]);
+        finalCopyEvent = copyEvent;
+        const int chromaPlanes = std::min(3, planes);
         for (int iplane = 1; iplane < chromaPlanes; iplane++) {
             auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
-            const auto srcPlane = getPlane(chromaFrame, (RGY_PLANE)iplane);
+            const auto srcPlane = getPlane(chromaSrcFrame, (RGY_PLANE)iplane);
             if (dstPlane.ptr[0] == nullptr || srcPlane.ptr[0] == nullptr) {
                 continue;
             }
             std::vector<RGYOpenCLEvent> chromaWaitEvents;
-            if (chromaEvent() != nullptr) {
+            if (useChroma && chromaEvent() != nullptr) {
                 chromaWaitEvents.push_back(chromaEvent);
             }
             if (finalCopyEvent() != nullptr) {
@@ -1001,23 +998,6 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
             err = m_cl->copyPlane(&dstPlane, &srcPlane, nullptr, queue, chromaWaitEvents, &planeEvent);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi NNEDI chroma plane %d: %s.\n"), iplane, get_err_mes(err));
-                return err;
-            }
-            finalCopyEvent = planeEvent;
-        }
-    } else {
-        const int chromaPlanes = std::min(3, (int)RGY_CSP_PLANES[pOutFrameInfo->csp]);
-        for (int iplane = 1; iplane < chromaPlanes; iplane++) {
-            auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
-            const auto srcPlane = getPlane(pBobInputFrame, (RGY_PLANE)iplane);
-            if (dstPlane.ptr[0] == nullptr || srcPlane.ptr[0] == nullptr) {
-                continue;
-            }
-            RGYOpenCLEvent planeEvent;
-            err = m_cl->copyPlane(&dstPlane, &srcPlane, nullptr, queue,
-                (finalCopyEvent() != nullptr) ? std::vector<RGYOpenCLEvent>{ finalCopyEvent } : std::vector<RGYOpenCLEvent>(), &planeEvent);
-            if (err != RGY_ERR_NONE) {
-                AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi bob chroma plane %d: %s.\n"), iplane, get_err_mes(err));
                 return err;
             }
             finalCopyEvent = planeEvent;
