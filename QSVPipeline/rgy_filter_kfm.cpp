@@ -6029,11 +6029,100 @@ RGY_ERR RGYFilterKfm::analyzeStaticFlag(int sourceIndex, RGYOpenCLQueue &queue, 
     }
     // 以後の投入が途中で失敗しても、上書き途中のflagを再利用しない。
     invalidateStaticFlagCache();
+
+    const auto planes = RGY_CSP_PLANES[m_staticFlag->frame.csp];
+    if (RGY_CSP_BIT_DEPTH[m_staticFlag->frame.csp] <= 8 && planes == 3) {
+        std::array<const KfmCachedSource *, 7> srcFrames = {};
+        bool srcOk = true;
+        for (int i = 0; i < 7; i++) {
+            srcFrames[i] = findSourceByIndex(sourceIndex + i - 3);
+            if (!srcFrames[i] || !srcFrames[i]->frame || !srcFrames[i]->frame->frame.ptr[0]) {
+                srcOk = false;
+                break;
+            }
+        }
+        const auto flagY = getPlane(&m_staticFlag->frame, RGY_PLANE_Y);
+        const auto flagU = getPlane(&m_staticFlag->frame, RGY_PLANE_U);
+        const auto flagV = getPlane(&m_staticFlag->frame, RGY_PLANE_V);
+        const auto workCombeY = getPlane(&m_staticWorkFrames[0]->frame, RGY_PLANE_Y);
+        const auto workDiffY = getPlane(&m_staticWorkFrames[4]->frame, RGY_PLANE_Y);
+        bool layoutOk = srcOk
+            && flagY.width == flagU.width * 2 && flagY.height == flagU.height * 2
+            && flagU.width == flagV.width && flagU.height == flagV.height
+            && flagU.width >= 4 && (flagU.width & 3) == 0 && flagU.height >= 2
+            && flagU.pitch[0] == flagV.pitch[0]
+            && ((flagY.pitch[0] | workCombeY.pitch[0] | workDiffY.pitch[0]) & 7) == 0
+            && (flagU.pitch[0] & 3) == 0;
+        int srcPitchY = 0;
+        int srcPitchUV = 0;
+        std::array<cl_mem, 7> sY = {};
+        std::array<cl_mem, 7> sU = {};
+        std::array<cl_mem, 7> sV = {};
+        if (layoutOk) {
+            for (int i = 0; i < 7; i++) {
+                const auto py = getPlane(&srcFrames[i]->frame->frame, RGY_PLANE_Y);
+                const auto pu = getPlane(&srcFrames[i]->frame->frame, RGY_PLANE_U);
+                const auto pv = getPlane(&srcFrames[i]->frame->frame, RGY_PLANE_V);
+                if (i == 0) {
+                    srcPitchY = py.pitch[0];
+                    srcPitchUV = pu.pitch[0];
+                }
+                if (py.width != flagY.width || py.height != flagY.height
+                    || pu.width != flagU.width || pu.height != flagU.height
+                    || pv.width != flagV.width || pv.height != flagV.height
+                    || py.pitch[0] != srcPitchY || pu.pitch[0] != srcPitchUV || pv.pitch[0] != srcPitchUV
+                    || (srcPitchY & 7) != 0 || (srcPitchUV & 3) != 0) {
+                    layoutOk = false;
+                    break;
+                }
+                sY[i] = (cl_mem)py.ptr[0];
+                sU[i] = (cl_mem)pu.ptr[0];
+                sV[i] = (cl_mem)pv.ptr[0];
+            }
+        }
+        if (layoutOk) {
+            const int widthUV4 = flagU.width >> 2;
+            RGYWorkSize local(32, 8);
+            RGYWorkSize global(widthUV4, flagU.height);
+            RGYOpenCLEvent mergedEvent;
+            auto err = m_programs[KFM_PROG_STATIC].get()->kernel("kernel_kfm_static_combe_diff_merged_420").config(
+                queue, local, global, sourceWaitEvents, &mergedEvent).launch(
+                (cl_mem)workCombeY.ptr[0], workCombeY.pitch[0],
+                (cl_mem)workDiffY.ptr[0], workDiffY.pitch[0],
+                sY[0], sY[1], sY[2], sY[3], sY[4], sY[5], sY[6], srcPitchY,
+                sU[0], sU[1], sU[2], sU[3], sU[4], sU[5], sU[6],
+                sV[0], sV[1], sV[2], sV[3], sV[4], sV[5], sV[6], srcPitchUV,
+                widthUV4, flagU.height);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_static_combe_diff_merged_420: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            RGYOpenCLEvent applyEvent;
+            const auto applyWaits = (mergedEvent() != nullptr) ? std::vector<RGYOpenCLEvent>{ mergedEvent } : std::vector<RGYOpenCLEvent>();
+            err = m_programs[KFM_PROG_STATIC].get()->kernel("kernel_kfm_static_extend_and_apply_420").config(
+                queue, local, global, applyWaits, &applyEvent).launch(
+                (cl_mem)flagY.ptr[0], flagY.pitch[0],
+                (cl_mem)flagU.ptr[0], (cl_mem)flagV.ptr[0], flagU.pitch[0],
+                (cl_mem)workCombeY.ptr[0], workCombeY.pitch[0],
+                (cl_mem)workDiffY.ptr[0], workDiffY.pitch[0],
+                widthUV4, flagU.height,
+                1.0f / 30.0f, 1.0f / 15.0f);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_static_extend_and_apply_420: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            m_staticFlagCacheKey = cacheKey;
+            m_staticFlagCacheEvent = applyEvent;
+            m_staticFlagCacheValid = true;
+            if (event && applyEvent() != nullptr) {
+                *event = applyEvent;
+            }
+            return RGY_ERR_NONE;
+        }
+    }
     if (cur->paddedEvent() != nullptr) {
         sourceWaitEvents.push_back(cur->paddedEvent);
     }
-
-    const auto planes = RGY_CSP_PLANES[m_staticFlag->frame.csp];
     const auto runCalcCombe = [&](RGYFrameInfo *dstFrame, const RGYFrameInfo *srcFrame, const std::vector<RGYOpenCLEvent>& waits, RGYOpenCLEvent *outEvent) -> RGY_ERR {
         RGYOpenCLEvent prevEvent;
         for (int iplane = 0; iplane < planes; iplane++) {
@@ -6275,6 +6364,55 @@ RGY_ERR RGYFilterKfm::mergeStatic(RGYFrameInfo *pOutputFrame, const RGYFrameInfo
     }
 
     const auto planes = RGY_CSP_PLANES[pOutputFrame->csp];
+    if (RGY_CSP_BIT_DEPTH[pOutputFrame->csp] <= 8 && planes == 3) {
+        const auto dstY = getPlane(pOutputFrame, RGY_PLANE_Y);
+        const auto dstU = getPlane(pOutputFrame, RGY_PLANE_U);
+        const auto dstV = getPlane(pOutputFrame, RGY_PLANE_V);
+        const auto s60Y = getPlane(pDeint60Frame, RGY_PLANE_Y);
+        const auto s60U = getPlane(pDeint60Frame, RGY_PLANE_U);
+        const auto s60V = getPlane(pDeint60Frame, RGY_PLANE_V);
+        const auto s30Y = getPlane(pSourceFrame, RGY_PLANE_Y);
+        const auto s30U = getPlane(pSourceFrame, RGY_PLANE_U);
+        const auto s30V = getPlane(pSourceFrame, RGY_PLANE_V);
+        const auto flgY = getPlane(&m_staticFlag->frame, RGY_PLANE_Y);
+        const auto flgU = getPlane(&m_staticFlag->frame, RGY_PLANE_U);
+        const bool canMerge420 = dstY.width == dstU.width * 2 && dstY.height == dstU.height * 2
+            && dstU.width == dstV.width && dstU.height == dstV.height
+            && dstU.width >= 16 && (dstU.width & 15) == 0
+            && dstU.pitch[0] == dstV.pitch[0]
+            && s60U.pitch[0] == s60V.pitch[0]
+            && s30U.pitch[0] == s30V.pitch[0]
+            && ((dstY.pitch[0] | dstU.pitch[0] | s60Y.pitch[0] | s60U.pitch[0]
+                | s30Y.pitch[0] | s30U.pitch[0] | flgY.pitch[0] | flgU.pitch[0]) & 15) == 0;
+        if (canMerge420) {
+            const int widthY16 = dstY.width >> 4;
+            RGYWorkSize local(32, 8);
+            RGYWorkSize global(widthY16, dstY.height + dstU.height);
+            RGYOpenCLEvent mergeEvent;
+            auto err = m_programs[KFM_PROG_STATIC].get()->kernel("kernel_kfm_merge_static_420").config(
+                queue, local, global, wait_events, &mergeEvent).launch(
+                (cl_mem)dstY.ptr[0], (cl_mem)dstU.ptr[0], (cl_mem)dstV.ptr[0],
+                dstY.pitch[0], dstU.pitch[0],
+                (cl_mem)s60Y.ptr[0], (cl_mem)s60U.ptr[0], (cl_mem)s60V.ptr[0],
+                s60Y.pitch[0], s60U.pitch[0],
+                (cl_mem)s30Y.ptr[0], (cl_mem)s30U.ptr[0], (cl_mem)s30V.ptr[0],
+                s30Y.pitch[0], s30U.pitch[0],
+                (cl_mem)flgY.ptr[0], (cl_mem)flgU.ptr[0],
+                flgY.pitch[0], flgU.pitch[0],
+                widthY16, dstY.height);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_merge_static_420: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            if (event && mergeEvent() != nullptr) {
+                *event = mergeEvent;
+            }
+            copyFramePropWithoutRes(pOutputFrame, pDeint60Frame);
+            pOutputFrame->picstruct = RGY_PICSTRUCT_FRAME;
+            pOutputFrame->flags = RGY_FRAME_FLAG_NONE;
+            return RGY_ERR_NONE;
+        }
+    }
     RGYOpenCLEvent prevEvent;
     for (int iplane = 0; iplane < planes; iplane++) {
         const auto dst = getPlane(pOutputFrame, (RGY_PLANE)iplane);

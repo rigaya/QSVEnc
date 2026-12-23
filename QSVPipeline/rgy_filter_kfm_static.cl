@@ -372,3 +372,290 @@ __kernel void kernel_kfm_merge_static(
     const int4 v60 = kfm_to_int4(((const __global Type4 *)src60)[x + y * srcPitch4]);
     ((__global Type4 *)dst)[x + y * dstPitch4] = kfm_to_type4((coef * v30 + ((int4)128 - coef) * v60 + (int4)64) >> 7);
 }
+
+#if bit_depth <= 8
+static inline int kfm_static_mirror_index(const int pos, const int size) {
+    if (pos < 0) return -pos - 1;
+    if (pos >= size) return size - (pos - size) - 1;
+    return pos;
+}
+
+static inline uchar4 kfm_static_combe_u4(
+    const uchar4 a, const uchar4 b, const uchar4 c, const uchar4 d, const uchar4 e) {
+    const short4 diff = convert_short4(a) + convert_short4(c) * (short4)4 + convert_short4(e)
+        - (convert_short4(b) + convert_short4(d)) * (short4)3;
+    return convert_uchar4_sat(abs(diff) >> (ushort4)2);
+}
+
+static inline uchar4 kfm_static_tdiff_u4(
+    const uchar4 v0, const uchar4 v1, const uchar4 v2, const uchar4 v3,
+    const uchar4 v4, const uchar4 v5, const uchar4 v6) {
+    const uchar4 min234 = min(v2, min(v3, v4));
+    const uchar4 max234 = max(v2, max(v3, v4));
+    const uchar4 diff0 = max(max(v0, v1), max234) - min(min(v0, v1), min234);
+    const uchar4 diff1 = max(max(v1, v5), max234) - min(min(v1, v5), min234);
+    const uchar4 diff2 = max(max(v5, v6), max234) - min(min(v5, v6), min234);
+    return min(diff0, min(diff1, diff2));
+}
+
+static inline uchar4 kfm_static_and_u4(
+    const uchar4 c, const uchar4 d, const float invcombe, const float invdiff) {
+    const float4 cf = clamp(convert_float4(convert_int4(c)) * invcombe - 1.0f, -0.5f, 0.5f);
+    const float4 df = clamp(convert_float4(convert_int4(d)) * (-invdiff) + 1.0f, -0.5f, 0.5f);
+    return convert_uchar4_sat(max(cf + df, 0.0f) * 128.0f + 0.5f);
+}
+
+static inline uint kfm_static_merge_u4_8bit(const uint u60, const uint u30, const uint uflag) {
+    const ushort4 coef = convert_ushort4(as_uchar4(uflag));
+    const ushort4 v30 = convert_ushort4(as_uchar4(u30));
+    const ushort4 v60 = convert_ushort4(as_uchar4(u60));
+    const ushort4 res = (coef * v30 + ((ushort4)128 - coef) * v60 + (ushort4)64) >> (ushort4)7;
+    return as_uint(convert_uchar4(res));
+}
+
+// YV12 8bit向け融合カーネル1:
+// calc_combe(Y/U/V) + temporal_min_diff5_3(Y/U/V) + merge_uv_coefs_420(x2) を1カーネルに統合する。
+// 1スレッドがUV 4x1画素 (= Y 8x2画素) を担当し、現フレーム(src3)のロードをcombeとdiffで共有、
+// さらにU/V中間バッファの書き出し・読み戻しを完全に排除する。
+__attribute__((reqd_work_group_size(32, 8, 1)))
+__kernel void kernel_kfm_static_combe_diff_merged_420(
+    __global uchar *dstCombeY, const int dstCombePitchY,
+    __global uchar *dstDiffY, const int dstDiffPitchY,
+    const __global uchar *s0Y, const __global uchar *s1Y, const __global uchar *s2Y,
+    const __global uchar *s3Y, const __global uchar *s4Y, const __global uchar *s5Y, const __global uchar *s6Y,
+    const int srcPitchY,
+    const __global uchar *s0U, const __global uchar *s1U, const __global uchar *s2U,
+    const __global uchar *s3U, const __global uchar *s4U, const __global uchar *s5U, const __global uchar *s6U,
+    const __global uchar *s0V, const __global uchar *s1V, const __global uchar *s2V,
+    const __global uchar *s3V, const __global uchar *s4V, const __global uchar *s5V, const __global uchar *s6V,
+    const int srcPitchUV,
+    const int widthUV4,
+    const int heightUV) {
+    const int gx = (int)get_global_id(0);
+    const int gy = (int)get_global_id(1);
+    if (gx >= widthUV4 || gy >= heightUV) return;
+
+    const int uvOff = gy * (srcPitchUV >> 2) + gx;
+    const int uym2 = kfm_static_mirror_index(gy - 2, heightUV) * (srcPitchUV >> 2) + gx;
+    const int uym1 = kfm_static_mirror_index(gy - 1, heightUV) * (srcPitchUV >> 2) + gx;
+    const int uyp1 = kfm_static_mirror_index(gy + 1, heightUV) * (srcPitchUV >> 2) + gx;
+    const int uyp2 = kfm_static_mirror_index(gy + 2, heightUV) * (srcPitchUV >> 2) + gx;
+
+    // U 4x1
+    const uchar4 u3 = as_uchar4(((const __global uint *)s3U)[uvOff]);
+    const uchar4 diffU = kfm_static_tdiff_u4(
+        as_uchar4(((const __global uint *)s0U)[uvOff]),
+        as_uchar4(((const __global uint *)s1U)[uvOff]),
+        as_uchar4(((const __global uint *)s2U)[uvOff]),
+        u3,
+        as_uchar4(((const __global uint *)s4U)[uvOff]),
+        as_uchar4(((const __global uint *)s5U)[uvOff]),
+        as_uchar4(((const __global uint *)s6U)[uvOff]));
+    const uchar4 combeU = kfm_static_combe_u4(
+        as_uchar4(((const __global uint *)s3U)[uym2]),
+        as_uchar4(((const __global uint *)s3U)[uym1]),
+        u3,
+        as_uchar4(((const __global uint *)s3U)[uyp1]),
+        as_uchar4(((const __global uint *)s3U)[uyp2]));
+
+    // V 4x1
+    const uchar4 v3 = as_uchar4(((const __global uint *)s3V)[uvOff]);
+    const uchar4 diffV = kfm_static_tdiff_u4(
+        as_uchar4(((const __global uint *)s0V)[uvOff]),
+        as_uchar4(((const __global uint *)s1V)[uvOff]),
+        as_uchar4(((const __global uint *)s2V)[uvOff]),
+        v3,
+        as_uchar4(((const __global uint *)s4V)[uvOff]),
+        as_uchar4(((const __global uint *)s5V)[uvOff]),
+        as_uchar4(((const __global uint *)s6V)[uvOff]));
+    const uchar4 combeV = kfm_static_combe_u4(
+        as_uchar4(((const __global uint *)s3V)[uym2]),
+        as_uchar4(((const __global uint *)s3V)[uym1]),
+        v3,
+        as_uchar4(((const __global uint *)s3V)[uyp1]),
+        as_uchar4(((const __global uint *)s3V)[uyp2]));
+
+    const uchar4 uvCombe = max(combeU, combeV);
+    const uchar4 uvDiff = max(diffU, diffV);
+    const uchar4 uvCombeLo = (uchar4)(uvCombe.x, uvCombe.x, uvCombe.y, uvCombe.y);
+    const uchar4 uvCombeHi = (uchar4)(uvCombe.z, uvCombe.z, uvCombe.w, uvCombe.w);
+    const uchar4 uvDiffLo = (uchar4)(uvDiff.x, uvDiff.x, uvDiff.y, uvDiff.y);
+    const uchar4 uvDiffHi = (uchar4)(uvDiff.z, uvDiff.z, uvDiff.w, uvDiff.w);
+
+    // Y 8x2: s3Yの6行を一度だけロードし、2行分のcombeとdiffで再利用する
+    const int heightY = heightUV << 1;
+    const int y0 = gy << 1;
+    const int y1 = y0 + 1;
+    const int pitchY8 = srcPitchY >> 3;
+    const __global uint2 *p3Y = (const __global uint2 *)s3Y;
+    const uint2 r3m2 = p3Y[kfm_static_mirror_index(y0 - 2, heightY) * pitchY8 + gx];
+    const uint2 r3m1 = p3Y[kfm_static_mirror_index(y0 - 1, heightY) * pitchY8 + gx];
+    const uint2 r3_0 = p3Y[y0 * pitchY8 + gx];
+    const uint2 r3_1 = p3Y[y1 * pitchY8 + gx];
+    const uint2 r3p2 = p3Y[kfm_static_mirror_index(y0 + 2, heightY) * pitchY8 + gx];
+    const uint2 r3p3 = p3Y[kfm_static_mirror_index(y0 + 3, heightY) * pitchY8 + gx];
+
+    const uchar4 c0Lo = max(kfm_static_combe_u4(as_uchar4(r3m2.x), as_uchar4(r3m1.x), as_uchar4(r3_0.x), as_uchar4(r3_1.x), as_uchar4(r3p2.x)), uvCombeLo);
+    const uchar4 c0Hi = max(kfm_static_combe_u4(as_uchar4(r3m2.y), as_uchar4(r3m1.y), as_uchar4(r3_0.y), as_uchar4(r3_1.y), as_uchar4(r3p2.y)), uvCombeHi);
+    const uchar4 c1Lo = max(kfm_static_combe_u4(as_uchar4(r3m1.x), as_uchar4(r3_0.x), as_uchar4(r3_1.x), as_uchar4(r3p2.x), as_uchar4(r3p3.x)), uvCombeLo);
+    const uchar4 c1Hi = max(kfm_static_combe_u4(as_uchar4(r3m1.y), as_uchar4(r3_0.y), as_uchar4(r3_1.y), as_uchar4(r3p2.y), as_uchar4(r3p3.y)), uvCombeHi);
+
+    const int dstCPitch8 = dstCombePitchY >> 3;
+    ((__global uint2 *)dstCombeY)[y0 * dstCPitch8 + gx] = (uint2)(as_uint(c0Lo), as_uint(c0Hi));
+    ((__global uint2 *)dstCombeY)[y1 * dstCPitch8 + gx] = (uint2)(as_uint(c1Lo), as_uint(c1Hi));
+
+    const int dstDPitch8 = dstDiffPitchY >> 3;
+    {
+        const int off0 = y0 * pitchY8 + gx;
+        const uint2 y0_0 = ((const __global uint2 *)s0Y)[off0];
+        const uint2 y0_1 = ((const __global uint2 *)s1Y)[off0];
+        const uint2 y0_2 = ((const __global uint2 *)s2Y)[off0];
+        const uint2 y0_4 = ((const __global uint2 *)s4Y)[off0];
+        const uint2 y0_5 = ((const __global uint2 *)s5Y)[off0];
+        const uint2 y0_6 = ((const __global uint2 *)s6Y)[off0];
+        const uchar4 d0Lo = max(kfm_static_tdiff_u4(
+            as_uchar4(y0_0.x), as_uchar4(y0_1.x), as_uchar4(y0_2.x), as_uchar4(r3_0.x),
+            as_uchar4(y0_4.x), as_uchar4(y0_5.x), as_uchar4(y0_6.x)), uvDiffLo);
+        const uchar4 d0Hi = max(kfm_static_tdiff_u4(
+            as_uchar4(y0_0.y), as_uchar4(y0_1.y), as_uchar4(y0_2.y), as_uchar4(r3_0.y),
+            as_uchar4(y0_4.y), as_uchar4(y0_5.y), as_uchar4(y0_6.y)), uvDiffHi);
+        ((__global uint2 *)dstDiffY)[y0 * dstDPitch8 + gx] = (uint2)(as_uint(d0Lo), as_uint(d0Hi));
+    }
+    {
+        const int off1 = y1 * pitchY8 + gx;
+        const uint2 y1_0 = ((const __global uint2 *)s0Y)[off1];
+        const uint2 y1_1 = ((const __global uint2 *)s1Y)[off1];
+        const uint2 y1_2 = ((const __global uint2 *)s2Y)[off1];
+        const uint2 y1_4 = ((const __global uint2 *)s4Y)[off1];
+        const uint2 y1_5 = ((const __global uint2 *)s5Y)[off1];
+        const uint2 y1_6 = ((const __global uint2 *)s6Y)[off1];
+        const uchar4 d1Lo = max(kfm_static_tdiff_u4(
+            as_uchar4(y1_0.x), as_uchar4(y1_1.x), as_uchar4(y1_2.x), as_uchar4(r3_1.x),
+            as_uchar4(y1_4.x), as_uchar4(y1_5.x), as_uchar4(y1_6.x)), uvDiffLo);
+        const uchar4 d1Hi = max(kfm_static_tdiff_u4(
+            as_uchar4(y1_0.y), as_uchar4(y1_1.y), as_uchar4(y1_2.y), as_uchar4(r3_1.y),
+            as_uchar4(y1_4.y), as_uchar4(y1_5.y), as_uchar4(y1_6.y)), uvDiffHi);
+        ((__global uint2 *)dstDiffY)[y1 * dstDPitch8 + gx] = (uint2)(as_uint(d1Lo), as_uint(d1Hi));
+    }
+}
+
+// YV12 8bit向け融合カーネル2:
+// extend_coefs(combe/diff) + and_coefs + apply_uv_coefs_420 を1カーネルに統合する。
+__attribute__((reqd_work_group_size(32, 8, 1)))
+__kernel void kernel_kfm_static_extend_and_apply_420(
+    __global uchar *flagY, const int flagPitchY,
+    __global uchar *flagU, __global uchar *flagV, const int flagPitchUV,
+    const __global uchar *combeY, const int combePitchY,
+    const __global uchar *diffY, const int diffPitchY,
+    const int widthUV4,
+    const int heightUV,
+    const float invcombe,
+    const float invdiff) {
+    const int gx = (int)get_global_id(0);
+    const int gy = (int)get_global_id(1);
+    if (gx >= widthUV4 || gy >= heightUV) return;
+
+    const int heightY = heightUV << 1;
+    const int y0 = gy << 1;
+    const int y1 = y0 + 1;
+    const int ym1 = max(y0 - 1, 0);
+    const int yp2 = min(y1 + 1, heightY - 1);
+
+    const int cPitch8 = combePitchY >> 3;
+    const __global uint2 *pC = (const __global uint2 *)combeY;
+    const uint2 cm1 = pC[ym1 * cPitch8 + gx];
+    const uint2 c0  = pC[y0  * cPitch8 + gx];
+    const uint2 c1  = pC[y1  * cPitch8 + gx];
+    const uint2 cp2 = pC[yp2 * cPitch8 + gx];
+
+    const uchar4 c01Lo = max(as_uchar4(c0.x), as_uchar4(c1.x));
+    const uchar4 c01Hi = max(as_uchar4(c0.y), as_uchar4(c1.y));
+    const uchar4 extC0Lo = max(as_uchar4(cm1.x), c01Lo);
+    const uchar4 extC0Hi = max(as_uchar4(cm1.y), c01Hi);
+    const uchar4 extC1Lo = max(c01Lo, as_uchar4(cp2.x));
+    const uchar4 extC1Hi = max(c01Hi, as_uchar4(cp2.y));
+
+    const int dPitch8 = diffPitchY >> 3;
+    const __global uint2 *pD = (const __global uint2 *)diffY;
+    const uint2 dm1 = pD[ym1 * dPitch8 + gx];
+    const uint2 d0  = pD[y0  * dPitch8 + gx];
+    const uint2 d1  = pD[y1  * dPitch8 + gx];
+    const uint2 dp2 = pD[yp2 * dPitch8 + gx];
+
+    const uchar4 d01Lo = max(as_uchar4(d0.x), as_uchar4(d1.x));
+    const uchar4 d01Hi = max(as_uchar4(d0.y), as_uchar4(d1.y));
+    const uchar4 extD0Lo = max(as_uchar4(dm1.x), d01Lo);
+    const uchar4 extD0Hi = max(as_uchar4(dm1.y), d01Hi);
+    const uchar4 extD1Lo = max(d01Lo, as_uchar4(dp2.x));
+    const uchar4 extD1Hi = max(d01Hi, as_uchar4(dp2.y));
+
+    const uchar4 f0Lo = kfm_static_and_u4(extC0Lo, extD0Lo, invcombe, invdiff);
+    const uchar4 f0Hi = kfm_static_and_u4(extC0Hi, extD0Hi, invcombe, invdiff);
+    const uchar4 f1Lo = kfm_static_and_u4(extC1Lo, extD1Lo, invcombe, invdiff);
+    const uchar4 f1Hi = kfm_static_and_u4(extC1Hi, extD1Hi, invcombe, invdiff);
+
+    const int fPitchY8 = flagPitchY >> 3;
+    ((__global uint2 *)flagY)[y0 * fPitchY8 + gx] = (uint2)(as_uint(f0Lo), as_uint(f0Hi));
+    ((__global uint2 *)flagY)[y1 * fPitchY8 + gx] = (uint2)(as_uint(f1Lo), as_uint(f1Hi));
+
+    const ushort4 tLo = convert_ushort4(f0Lo);
+    const ushort4 bLo = convert_ushort4(f1Lo);
+    const ushort4 tHi = convert_ushort4(f0Hi);
+    const ushort4 bHi = convert_ushort4(f1Hi);
+    const uchar4 uvOut = (uchar4)(
+        (uchar)((tLo.x + tLo.y + bLo.x + bLo.y + 2u) >> 2),
+        (uchar)((tLo.z + tLo.w + bLo.z + bLo.w + 2u) >> 2),
+        (uchar)((tHi.x + tHi.y + bHi.x + bHi.y + 2u) >> 2),
+        (uchar)((tHi.z + tHi.w + bHi.z + bHi.w + 2u) >> 2));
+    const int uvOff = gy * (flagPitchUV >> 2) + gx;
+    const uint uvWord = as_uint(uvOut);
+    ((__global uint *)flagU)[uvOff] = uvWord;
+    ((__global uint *)flagV)[uvOff] = uvWord;
+}
+
+// YV12 8bit向け3プレーン融合 merge_static (16B uint4 ロード/ストア)。
+// Yの下にU/Vを横並び配置した仮想画像で1起動に統合し、U/Vは共通のflagUを参照する。
+__attribute__((reqd_work_group_size(32, 8, 1)))
+__kernel void kernel_kfm_merge_static_420(
+    __global uchar *dstY, __global uchar *dstU, __global uchar *dstV,
+    const int dstPitchY, const int dstPitchUV,
+    const __global uchar *src60Y, const __global uchar *src60U, const __global uchar *src60V,
+    const int src60PitchY, const int src60PitchUV,
+    const __global uchar *src30Y, const __global uchar *src30U, const __global uchar *src30V,
+    const int src30PitchY, const int src30PitchUV,
+    const __global uchar *flagY, const __global uchar *flagUV,
+    const int flagPitchY, const int flagPitchUV,
+    const int widthY16,
+    const int heightY) {
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    const int totalH = heightY + (heightY >> 1);
+    if (x >= widthY16 || y >= totalH) return;
+
+    const int chroma = (y >= heightY);
+    const int halfW16 = widthY16 >> 1;
+    const int isV = chroma && (x >= halfW16);
+    const int col = isV ? (x - halfW16) : x;
+    const int row = chroma ? (y - heightY) : y;
+
+    const __global uchar *p60 = chroma ? (isV ? src60V : src60U) : src60Y;
+    const __global uchar *p30 = chroma ? (isV ? src30V : src30U) : src30Y;
+    const __global uchar *pFlag = chroma ? flagUV : flagY;
+    __global uchar *pDst = chroma ? (isV ? dstV : dstU) : dstY;
+
+    const int pitch60 = chroma ? src60PitchUV : src60PitchY;
+    const int pitch30 = chroma ? src30PitchUV : src30PitchY;
+    const int pitchFlag = chroma ? flagPitchUV : flagPitchY;
+    const int pitchDst = chroma ? dstPitchUV : dstPitchY;
+
+    const uint4 w60 = ((const __global uint4 *)(p60 + row * pitch60))[col];
+    const uint4 w30 = ((const __global uint4 *)(p30 + row * pitch30))[col];
+    const uint4 wf  = ((const __global uint4 *)(pFlag + row * pitchFlag))[col];
+    const uint4 out = (uint4)(
+        kfm_static_merge_u4_8bit(w60.x, w30.x, wf.x),
+        kfm_static_merge_u4_8bit(w60.y, w30.y, wf.y),
+        kfm_static_merge_u4_8bit(w60.z, w30.z, wf.z),
+        kfm_static_merge_u4_8bit(w60.w, w30.w, wf.w));
+    ((__global uint4 *)(pDst + row * pitchDst))[col] = out;
+}
+#endif
