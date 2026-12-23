@@ -298,7 +298,7 @@ protected:
     void purgeDeint60Intermediates(int sourceBegin, int sourceEnd);
     void trimDeint60Intermediates();
     RGY_ERR submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queue);
-    RGY_ERR readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, int cycle, bool drain);
+    RGY_ERR readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, int cycle, bool drain, RGYOpenCLQueue &queue);
     RGY_ERR analyzeAvailableSource(bool drain, RGYOpenCLQueue &queue);
     void finalizeAnalyzerResults(VppKfmTiming timing);
     std::vector<RGYKFM::KFMResult> analyzerResultsSnapshot(bool mark60p) const;
@@ -359,6 +359,7 @@ protected:
     bool getUcf60FieldDiff(int nstart, double (&diff)[4]) const;
     KfmUcf60Flag calcUcf60Flag(int n60) const;
     KfmUcf60Selection planUcfDecomb60Frame(int n60) const;
+    const KfmCachedDeint60 *selectUcfDecomb60Entry(int n60, const KfmCachedDeint60 *deint60, std::vector<RGYOpenCLEvent> *wait_events) const;
     const RGYFrameInfo *selectUcfDecomb60Frame(int n60, const RGYFrameInfo *deint60, std::vector<RGYOpenCLEvent> *wait_events) const;
     KfmUcf24Selection planUcfDecomb24Frame(const RGYKFM::Frame24Info& frameInfo) const;
     KfmUcf24Selection selectUcfDecomb24Frame(const RGYKFM::Frame24Info& frameInfo, const RGYFrameInfo *deint24, std::vector<RGYOpenCLEvent> *wait_events) const;
@@ -499,19 +500,25 @@ protected:
         bool reusePrevious;
         std::array<int, 6> tailSourceIndices;
         std::unique_ptr<RGYCLBuf> countBuf;
+        std::vector<RGYOpenCLEvent> waitEvents;
 
-        std::unique_ptr<RGYKFM::FMCount[]> hostCounts;
-        RGYOpenCLEvent readEvent;
+        KfmPendingFMCount() : cycle(-1), countParity(0), completeWindow(false), reusePrevious(false), tailSourceIndices(), countBuf(), waitEvents() {};
+    };
 
-        KfmPendingFMCount() : cycle(-1), countParity(0), completeWindow(false), reusePrevious(false), tailSourceIndices(), countBuf(), hostCounts(), readEvent() {};
+    struct KfmOutputSharedSlot {
+        std::shared_ptr<RGYCLFrame> owner;
+        RGYFrameInfo info;
+
+        KfmOutputSharedSlot() : owner(), info() {};
     };
 
     struct KfmPendingVfrOutput {
         std::shared_ptr<RGYCLFrame> frame;
         RGYOpenCLEvent event;
         int outputFrameIndex;
+        bool useSharedSlot;
 
-        KfmPendingVfrOutput() : frame(), event(), outputFrameIndex(-1) {};
+        KfmPendingVfrOutput() : frame(), event(), outputFrameIndex(-1), useSharedSlot(false) {};
     };
 
     struct KfmCleanSuperCacheKey {
@@ -740,6 +747,7 @@ protected:
     std::array<RGYKFM::FMCount, 18> m_previousFMCounts;
     int m_previousFMCountCycle;
     std::deque<KfmPendingVfrOutput> m_pendingVfrOutputs;
+    std::vector<KfmOutputSharedSlot> m_outputSharedSlots;
     KfmVfrRunStats m_vfrRunStats;
     mutable KfmProfileStats m_kfmProfile;
     std::array<std::unique_ptr<RGYCLBuf>, 2> m_telecineSuperRaw;

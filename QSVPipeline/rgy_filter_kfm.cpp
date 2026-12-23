@@ -3527,16 +3527,19 @@ RGY_ERR RGYFilterKfm::clearPendingFMCounts() {
 
     RGY_ERR sts = RGY_ERR_NONE;
     for (auto& pending : m_pendingFMCounts) {
-        const auto waitSts = pending.readEvent.wait();
+        RGY_ERR waitSts = RGY_ERR_NONE;
+        for (auto& ev : pending.waitEvents) {
+            if (ev() != nullptr) {
+                const auto evSts = ev.wait();
+                if (evSts != RGY_ERR_NONE && waitSts == RGY_ERR_NONE) {
+                    waitSts = evSts;
+                }
+            }
+        }
         if (waitSts == RGY_ERR_NONE) {
             releaseFMCountBuf(std::move(pending.countBuf));
-        } else {
-            if (sts == RGY_ERR_NONE) sts = waitSts;
-            if (!kfmReadbackStopped(pending.readEvent)) {
-                // ドライバ障害で終了を確認できない場合だけ、書き込み先の解放を諦める。
-                pending.hostCounts.release();
-                AddMessage(RGY_LOG_ERROR, _T("FMCountの転送終了を確認できないため読み戻し先を保持します。\n"));
-            }
+        } else if (sts == RGY_ERR_NONE) {
+            sts = waitSts;
         }
     }
     m_pendingFMCounts.clear();
@@ -3755,6 +3758,24 @@ RGYFilterKfm::KfmUcf60Flag RGYFilterKfm::calcUcf60Flag(int n60) const {
         return KFM_UCF60_NEXT;
     }
     return KFM_UCF60_NONE;
+}
+
+const RGYFilterKfm::KfmCachedDeint60 *RGYFilterKfm::selectUcfDecomb60Entry(int n60, const KfmCachedDeint60 *deint60, std::vector<RGYOpenCLEvent> *wait_events) const {
+    if (!deint60 || n60 < 0) {
+        return deint60;
+    }
+    const auto selection = planUcfDecomb60Frame(n60);
+    const KfmRtgmcLane *lane = nullptr;
+    if (selection.lane == KFM_UCF_LANE_BEFORE) {
+        lane = &m_before60Lane;
+    } else if (selection.lane == KFM_UCF_LANE_AFTER) {
+        lane = &m_after60Lane;
+    }
+    if (lane && selection.n60 >= 0) {
+        const auto *entry = findCachedDeint60Frame(*lane, selection.n60, wait_events);
+        return (entry && entry->frame && entry->frame->frame.ptr[0]) ? entry : deint60;
+    }
+    return deint60;
 }
 
 const RGYFrameInfo *RGYFilterKfm::selectUcfDecomb60Frame(int n60, const RGYFrameInfo *deint60, std::vector<RGYOpenCLEvent> *wait_events) const {
@@ -4587,6 +4608,17 @@ RGY_ERR RGYFilterKfm::queueVfrOutputFrame(const RGYFrameInfo *pFrame, RGYOpenCLQ
             AddMessage(RGY_LOG_ERROR, _T("KFM VFR output buffer slot %d is already reserved.\n"), pending.outputFrameIndex);
             return RGY_ERR_INVALID_CALL;
         }
+        if (pending.outputFrameIndex < (int)m_outputSharedSlots.size()
+            && &m_outputSharedSlots[pending.outputFrameIndex].info == pFrame) {
+            nextOutputFrame();
+            pending.useSharedSlot = true;
+            pending.event = frameEvent;
+            m_pendingVfrOutputs.push_back(std::move(pending));
+            return RGY_ERR_NONE;
+        }
+        if (pending.outputFrameIndex < (int)m_outputSharedSlots.size()) {
+            m_outputSharedSlots[pending.outputFrameIndex].owner.reset();
+        }
         // 完成画像を持つwork枠と予約済みoutput枠の所有権を交換する。
         // 画像と完了イベントをそのまま渡し、pending中の枠は既存の予約判定で保護する。
         const auto work = std::find_if(m_workFrameBuf.begin(), m_workFrameBuf.end(), [pFrame](const auto& frame) {
@@ -4626,6 +4658,15 @@ RGY_ERR RGYFilterKfm::emitPendingVfrOutput(RGYFrameInfo **ppOutputFrames, int *p
     auto pending = std::move(m_pendingVfrOutputs.front());
     m_pendingVfrOutputs.pop_front();
     if (pending.outputFrameIndex >= 0) {
+        if (pending.useSharedSlot) {
+            if (pending.outputFrameIndex >= (int)m_outputSharedSlots.size()
+                || !m_outputSharedSlots[pending.outputFrameIndex].owner
+                || !m_outputSharedSlots[pending.outputFrameIndex].info.ptr[0]) {
+                return RGY_ERR_INVALID_CALL;
+            }
+            auto outputFrame = &m_outputSharedSlots[pending.outputFrameIndex].info;
+            return emitOutputFrame(outputFrame, ppOutputFrames, pOutputFrameNum, queue, pending.event, event, outputFrame);
+        }
         if (pending.outputFrameIndex >= (int)m_frameBuf.size() || !m_frameBuf[pending.outputFrameIndex]) {
             return RGY_ERR_INVALID_CALL;
         }
@@ -4915,33 +4956,14 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             if (clean) slot->cleanReady = prevCountEvent;
         }
     }
-    pending.hostCounts = std::make_unique<RGYKFM::FMCount[]>(KFM_FMCOUNT_COUNT);
+    // CL_MEM_ALLOC_HOST_PTRで確保済みのcountBufを使い、readbackFMCounts時に遅延マップで読み出す。
+    // submit時の非ピン留めclEnqueueReadBufferとqueue.flushによるホスト待機を排除する。
+    pending.waitEvents = std::move(pairCountEvents);
     m_pendingFMCounts.push_back(std::move(pending));
-    auto &submitted = m_pendingFMCounts.back();
-    std::array<cl_event, KFM_FMCOUNT_PAIRS> waitList;
-    std::transform(pairCountEvents.begin(), pairCountEvents.end(), waitList.begin(), [](const RGYOpenCLEvent &event) { return event(); });
-    auto &perf = RGYOpenCLPerfCollector::instance();
-    const bool perfEnabled = perf.isEnabled();
-    const auto hostStart = perfEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-    sts = err_cl_to_rgy(clEnqueueReadBuffer(queue.get(), submitted.countBuf->mem(), CL_FALSE, 0, countBytes,
-        submitted.hostCounts.get(), (cl_uint)pairCountEvents.size(), pairCountEvents.empty() ? nullptr : waitList.data(),
-        submitted.readEvent.reset_ptr()));
-    if (perfEnabled && sts == RGY_ERR_NONE) {
-        const auto hostEnd = std::chrono::steady_clock::now();
-        const auto startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(hostStart.time_since_epoch()).count();
-        const auto endNs = std::chrono::duration_cast<std::chrono::nanoseconds>(hostEnd.time_since_epoch()).count();
-        perf.recordCommand("clEnqueueReadBuffer:kfm.fmcount.cycle", countBytes, endNs - startNs, submitted.readEvent,
-            startNs, endNs, (uint64_t)(uintptr_t)queue.get());
-    }
-    if (sts != RGY_ERR_NONE) {
-        m_pendingFMCounts.pop_back();
-        AddMessage(RGY_LOG_ERROR, _T("failed to read KFM FMCount buffer: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    return queue.flush();
+    return RGY_ERR_NONE;
 }
 
-RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, int cycle, bool drain) {
+RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, int cycle, bool drain, RGYOpenCLQueue &queue) {
     if (m_pendingFMCounts.empty() || m_pendingFMCounts.front().cycle != cycle) {
         return RGY_ERR_MORE_DATA;
     }
@@ -4951,23 +4973,26 @@ RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, 
 
     auto& pending = m_pendingFMCounts.front();
     counts = {};
-    const auto waitSts = pending.readEvent.wait();
-    if (waitSts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM FMCount read event: %s.\n"), get_err_mes(waitSts));
-        return waitSts;
+    auto mapSts = pending.countBuf->queueMapBuffer(queue, CL_MAP_READ, pending.waitEvents, RGY_CL_MAP_BLOCK_ALL, "kfm.fmcount.cycle");
+    if (mapSts != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to map KFM FMCount buffer: %s.\n"), get_err_mes(mapSts));
+        return mapSts;
     }
     // 読み戻しは周期順なので、直前周期の解決済み整数カウントを同期追加なしで補える。
     if (pending.reusePrevious && m_previousFMCountCycle + 1 != pending.cycle) {
+        pending.countBuf->unmapBuffer(queue);
         AddMessage(RGY_LOG_ERROR, _T("KFM previous FMCount cycle is missing.\n"));
         return RGY_ERR_INVALID_CALL;
     }
+    const auto *mappedCounts = reinterpret_cast<const RGYKFM::FMCount *>(pending.countBuf->mappedPtr());
     for (int pair = 0; pair < KFM_FMCOUNT_PAIRS; pair++) {
         const int countFrameIndex = pending.cycle * 5 - 3 + pair + 1;
         if (countFrameIndex >= 0) {
-            counts[pair * 2 + 0] = pending.hostCounts[pair * 2 + 0];
-            counts[pair * 2 + 1] = pending.hostCounts[pair * 2 + 1];
+            counts[pair * 2 + 0] = mappedCounts[pair * 2 + 0];
+            counts[pair * 2 + 1] = mappedCounts[pair * 2 + 1];
         }
     }
+    pending.countBuf->unmapBuffer(queue);
     if (pending.reusePrevious) {
         std::copy_n(m_previousFMCounts.begin() + 10, 8, counts.begin());
     }
@@ -5026,7 +5051,7 @@ RGY_ERR RGYFilterKfm::analyzeAvailableSource(bool drain, RGYOpenCLQueue &queue) 
         auto sts = RGY_ERR_NONE;
         {
             KfmProfileScope profile(m_kfmProfile, m_kfmProfile.readbackFMCounts, m_nextAnalyzeCycle);
-            sts = readbackFMCounts(counts, m_nextAnalyzeCycle, drain);
+            sts = readbackFMCounts(counts, m_nextAnalyzeCycle, drain, queue);
         }
         if (sts == RGY_ERR_MORE_DATA) {
             return RGY_ERR_NONE;
@@ -8524,24 +8549,39 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }
-                const auto *deint60 = findDeint60Frame(outputTiming.start60, &copyWaitEvents);
-                if (!deint60 || !deint60->ptr[0]) {
+                const auto *deint60Entry = findCachedDeint60Frame(m_deint60Lane, outputTiming.start60, &copyWaitEvents);
+                if (!deint60Entry || !deint60Entry->frame || !deint60Entry->frame->frame.ptr[0]) {
                     m_vfrRunStats.missingDeint60Breaks++;
                     break;
                 }
                 if (prm->kfm.ucf) {
-                    deint60 = selectUcfDecomb60Frame(outputTiming.start60, deint60, &copyWaitEvents);
+                    deint60Entry = selectUcfDecomb60Entry(outputTiming.start60, deint60Entry, &copyWaitEvents);
                 }
-                out = nextWorkFrame();
-                if (!out) {
-                    return RGY_ERR_INVALID_CALL;
+                const auto *deint60 = &deint60Entry->frame->frame;
+                const bool canZeroCopy60 = !m_nrFilter && !m_frameBuf.empty();
+                if (canZeroCopy60) {
+                    // キャッシュ済みdeint60フレームのshared_ptr参照を出力リングへ保持してGPUコピーを省く。
+                    // RGYFrameInfoのみ独立コピーするため、timestamp/duration/dataList書換えは元キャッシュへ影響しない。
+                    if (m_outputSharedSlots.size() != m_frameBuf.size()) {
+                        m_outputSharedSlots.resize(m_frameBuf.size());
+                    }
+                    const int slotIdx = m_outputBufferIndex;
+                    m_outputSharedSlots[slotIdx].owner = deint60Entry->frame;
+                    m_outputSharedSlots[slotIdx].info = *deint60;
+                    out = &m_outputSharedSlots[slotIdx].info;
+                    outputEvent = deint60Entry->event;
+                } else {
+                    out = nextWorkFrame();
+                    if (!out) {
+                        return RGY_ERR_INVALID_CALL;
+                    }
+                    sts = m_cl->copyFrame(out, deint60, nullptr, queue, copyWaitEvents, &outputEvent, RGYFrameCopyMode::FRAME, "kfm.vfr.deint60_output");
+                    if (sts != RGY_ERR_NONE) {
+                        AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR deint60 frame: %s.\n"), get_err_mes(sts));
+                        return sts;
+                    }
+                    copyFramePropWithoutRes(out, deint60);
                 }
-                sts = m_cl->copyFrame(out, deint60, nullptr, queue, copyWaitEvents, &outputEvent, RGYFrameCopyMode::FRAME, "kfm.vfr.deint60_output");
-                if (sts != RGY_ERR_NONE) {
-                    AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR deint60 frame: %s.\n"), get_err_mes(sts));
-                    return sts;
-                }
-                copyFramePropWithoutRes(out, deint60);
             } else if (outputTiming.baseType == KFM_FRAME_30) {
                 if (!source || !source->frame || !source->frame->frame.ptr[0]) {
                     m_vfrRunStats.sourceMissing30Breaks++;
@@ -9725,6 +9765,7 @@ void RGYFilterKfm::close() {
     m_ucfNoiseBatchBufPool.clear();
     m_ucfNoiseResultCache.clear();
     m_pendingVfrOutputs.clear();
+    m_outputSharedSlots.clear();
     m_staticFlag.reset();
     for (auto& frame : m_staticWorkFrames) {
         frame.reset();
