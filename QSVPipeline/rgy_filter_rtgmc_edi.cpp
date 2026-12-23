@@ -671,7 +671,7 @@ RGY_ERR RGYFilterRtgmcEdi::initNnediAdapterState(NnediAdapterState &state, const
 }
 
 RGY_ERR RGYFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
-    RGYFrameInfo **ppOutputFrame, const RGYFrameInfo **ppSelectedFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events,
+    RGYFrameInfo *pDirectOutputFrame, RGYFrameInfo **ppOutputFrame, const RGYFrameInfo **ppSelectedFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events,
     RGYOpenCLEvent *event, const RGYFilterParamRtgmcEdi &prm, const bool chroma) {
     UNREFERENCED_PARAMETER(prm);
     if (ppOutputFrame) {
@@ -706,6 +706,10 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, const 
         if (m_nnediAdapterCopyEvent() != nullptr) {
             nnediWaitEvents.push_back(m_nnediAdapterCopyEvent);
         }
+        // CSP変換不要かつ外部出力枠がある1フィールド目は、スロット0のYを直接出力枠へ書き出しYコピーを省く。
+        RGYFrameInfo *directSlot0 = (!chroma && !state.outputCsp && pDirectOutputFrame && pDirectOutputFrame->ptr[0])
+            ? pDirectOutputFrame : nullptr;
+        state.filter->setDirectOutputFrames(directSlot0, nullptr);
         auto sts = state.filter->filter(const_cast<RGYFrameInfo *>(pNnediSourceFrame), nnediOut, &nnediOutNum, queue, nnediWaitEvents, &nnediEvent);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -755,6 +759,14 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, const 
     }
     if (ppSelectedFrame) {
         *ppSelectedFrame = selected;
+    }
+    // 直接出力先ポインタは呼び出し元が所有するため、消費後はキャッシュ配列に残さない。
+    if (pDirectOutputFrame && selected == pDirectOutputFrame) {
+        for (auto &candidate : state.cachedFrames) {
+            if (candidate == pDirectOutputFrame) {
+                candidate = nullptr;
+            }
+        }
     }
 
     std::vector<RGYOpenCLEvent> copyWaitEvents;
@@ -930,16 +942,18 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
     RGYFrameInfo *mainFrame = nullptr;
     const RGYFrameInfo *mainSelected = nullptr;
     RGYOpenCLEvent mainEvent;
-    auto sts = runNnediAdapterState(m_nnediStates[0], pBobInputFrame, pSourceInputFrame, &mainFrame, &mainSelected, queue, wait_events, &mainEvent, prm, false);
+    const bool useChroma = prm.chromaEdi == VppRtgmcChromaEdiMode::NNEDI3;
+    auto sts = runNnediAdapterState(m_nnediStates[0], pBobInputFrame, pSourceInputFrame,
+        (useDirectOutput && !useChroma) ? pOutFrameInfo : nullptr,
+        &mainFrame, &mainSelected, queue, wait_events, &mainEvent, prm, false);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
 
     RGYFrameInfo *chromaFrame = nullptr;
     RGYOpenCLEvent chromaEvent;
-    const bool useChroma = prm.chromaEdi == VppRtgmcChromaEdiMode::NNEDI3;
     if (useChroma) {
-        sts = runNnediAdapterState(m_nnediStates[1], pBobInputFrame, pSourceInputFrame, &chromaFrame, nullptr, queue, wait_events, &chromaEvent, prm, true);
+        sts = runNnediAdapterState(m_nnediStates[1], pBobInputFrame, pSourceInputFrame, nullptr, &chromaFrame, nullptr, queue, wait_events, &chromaEvent, prm, true);
         if (sts != RGY_ERR_NONE) {
             return sts;
         }

@@ -2903,6 +2903,7 @@ bool RGYOpenCLContext::copyFrameKernel(RGYFrameInfo *dst, const RGYFrameInfo *sr
     std::array<RGYFrameInfo, 3> source = {}, target = {};
     std::array<int, 3> rowBytes = {}, rows = {};
     std::array<cl_mem, 6> buffers = {};
+    int activeBufCount = 0;
     int maxBytes = 0;
     uint64_t totalRows = 0;
     const int pixelBytes = depth > 8 ? 2 : 1;
@@ -2913,18 +2914,25 @@ bool RGYOpenCLContext::copyFrameKernel(RGYFrameInfo *dst, const RGYFrameInfo *sr
             || source[i].width != target[i].width || source[i].height != target[i].height
             || source[i].pitch[0] <= 0 || target[i].pitch[0] <= 0
             || source[i].width > source[i].pitch[0] / pixelBytes || source[i].width > target[i].pitch[0] / pixelBytes) return false;
+        // 同一バッファ・同一ピッチのプレーンはコピー不要のためスキップする (例: NNEDI直接出力済みY)。
+        if (source[i].ptr[0] == target[i].ptr[0] && source[i].pitch[0] == target[i].pitch[0]) {
+            rowBytes[i] = 0;
+            rows[i] = 0;
+            continue;
+        }
         rowBytes[i] = source[i].width * pixelBytes;
         rows[i] = source[i].height;
         if (!copyBufferFits(source[i], 0, rowBytes[i], rows[i]) || !copyBufferFits(target[i], 0, rowBytes[i], rows[i])) return false;
         maxBytes = std::max(maxBytes, rowBytes[i]);
         totalRows += rows[i];
-        buffers[i * 2] = copyBufferRoot((cl_mem)source[i].ptr[0]);
-        buffers[i * 2 + 1] = copyBufferRoot((cl_mem)target[i].ptr[0]);
-        if (!buffers[i * 2] || !buffers[i * 2 + 1]) return false;
+        buffers[activeBufCount] = copyBufferRoot((cl_mem)source[i].ptr[0]);
+        buffers[activeBufCount + 1] = copyBufferRoot((cl_mem)target[i].ptr[0]);
+        if (!buffers[activeBufCount] || !buffers[activeBufCount + 1]) return false;
+        activeBufCount += 2;
     }
-    if (totalRows > (size_t)std::numeric_limits<int>::max()) return false;
+    if (totalRows == 0 || totalRows > (size_t)std::numeric_limits<int>::max()) return false;
     // 同じbufferをplane間で並列に書かず、alias時は旧コピーの順序を維持する。
-    for (int i = 0; i < planes * 2; i++) {
+    for (int i = 0; i < activeBufCount; i++) {
         for (int j = 0; j < i; j++) if (buffers[i] == buffers[j]) return false;
     }
     auto program = getCspCopyProgram(*dst, *src);

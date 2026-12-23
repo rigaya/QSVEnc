@@ -89,6 +89,11 @@ public:
 
     RGY_ERR validateParam(const RGYNnediParam& prm);
     std::shared_ptr<const std::vector<uint8_t>> readWeights(const tstring& weightFile, HMODULE hModule);
+    // 次回1回分のfilter()呼び出しに限り、指定スロットの出力先を外部フレームへ直接向ける。
+    void setDirectOutputFrames(RGYFrameInfo *f0, RGYFrameInfo *f1 = nullptr) {
+        m_directOutputFrame[0] = f0;
+        m_directOutputFrame[1] = f1;
+    }
 
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
@@ -104,6 +109,7 @@ protected:
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     RGY_ERR resolveClassifiedPixels(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap,
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
+    RGYFrameInfo *outputFrameForSlot(int outputSlot) const;
 
     std::shared_ptr<const std::vector<uint8_t>> m_weights;
     RGYFilterNnediTransformedWeights m_transformedWeights;
@@ -114,6 +120,7 @@ protected:
     std::unique_ptr<RGYCLBuf> m_predictorWeightBuf;
     std::vector<std::unique_ptr<RGYCLBuf>> m_workNNBuf;
     std::vector<std::unique_ptr<RGYCLBuf>> m_numBlocksBuf;
+    std::array<RGYFrameInfo *, 2> m_directOutputFrame;
     int m_tileGroupsX;
     int m_tileRows;
     int m_predLocalX;

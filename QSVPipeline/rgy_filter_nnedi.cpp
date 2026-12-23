@@ -303,6 +303,7 @@ RGYFilterNnedi::RGYFilterNnedi(shared_ptr<RGYOpenCLContext> context) :
     m_predictorWeightBuf(),
     m_workNNBuf(),
     m_numBlocksBuf(),
+    m_directOutputFrame{ nullptr, nullptr },
     m_tileGroupsX(NNEDI_WORKGROUP_DEFAULT.tileGroupsX),
     m_tileRows(NNEDI_WORKGROUP_DEFAULT.tileRows),
     m_predLocalX(NNEDI_WORKGROUP_DEFAULT.predLocalX),
@@ -729,6 +730,19 @@ void RGYFilterNnedi::setDoubleRateTimestamp(const RGYFrameInfo *pInputFrame, RGY
     ppOutputFrames[1]->inputFrameId = pInputFrame->inputFrameId;
 }
 
+RGYFrameInfo *RGYFilterNnedi::outputFrameForSlot(int outputSlot) const {
+    auto *fallback = &m_frameBuf[outputSlot]->frame;
+    if (outputSlot >= 0 && outputSlot < (int)m_directOutputFrame.size()) {
+        auto *direct = m_directOutputFrame[outputSlot];
+        if (direct && direct->ptr[0]
+            && !cmpFrameInfoCspResolution(direct, fallback)
+            && direct->bitdepth == fallback->bitdepth) {
+            return direct;
+        }
+    }
+    return fallback;
+}
+
 RGY_ERR RGYFilterNnedi::prepareFieldReference(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap,
     RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     if (!m_nnedi.get()) {
@@ -745,7 +759,7 @@ RGY_ERR RGYFilterNnedi::prepareFieldReference(const RGYFrameInfo *pInputFrame, i
         return RGY_ERR_INVALID_PARAM;
     }
     const bool doubleHeight = prm->nnedi.doubleHeight;
-    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
+    auto pOutputFrame = outputFrameForSlot(outputSlot);
     const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
     const int firstEnabledPlane = nnediFindEnabledPlane(prm->nnedi, pInputFrame->csp);
     const int lastEnabledPlane = nnediFindEnabledPlane(prm->nnedi, pInputFrame->csp, true);
@@ -801,7 +815,7 @@ RGY_ERR RGYFilterNnedi::classifyPixelsAndSeedOutput(const RGYFrameInfo *pInputFr
     if (!prm) {
         return RGY_ERR_INVALID_PARAM;
     }
-    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
+    auto pOutputFrame = outputFrameForSlot(outputSlot);
     const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
     const int firstEnabledPlane = nnediFindEnabledPlane(prm->nnedi, pInputFrame->csp);
     const int lastEnabledPlane = nnediFindEnabledPlane(prm->nnedi, pInputFrame->csp, true);
@@ -864,7 +878,7 @@ RGY_ERR RGYFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFrame,
         return RGY_ERR_INVALID_PARAM;
     }
 
-    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
+    auto pOutputFrame = outputFrameForSlot(outputSlot);
     const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
     const int firstEnabledPlane = nnediFindEnabledPlane(prm->nnedi, pInputFrame->csp);
     const int lastEnabledPlane = nnediFindEnabledPlane(prm->nnedi, pInputFrame->csp, true);
@@ -914,6 +928,10 @@ RGY_ERR RGYFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFrame,
 
 RGY_ERR RGYFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
     RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
+    struct DirectOutResetGuard {
+        std::array<RGYFrameInfo *, 2> &slots;
+        ~DirectOutResetGuard() { slots = { nullptr, nullptr }; }
+    } directOutResetGuard{ m_directOutputFrame };
     *pOutputFrameNum = 0;
     ppOutputFrames[0] = nullptr;
     ppOutputFrames[1] = nullptr;
@@ -936,7 +954,7 @@ RGY_ERR RGYFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
     const int outputFrames = topology.frameMultiplier;
     if (!doubleHeight && autoField && (pInputFrame->picstruct & RGY_PICSTRUCT_INTERLACED) == 0) {
         for (int i = 0; i < outputFrames; i++) {
-            auto pOut = &m_frameBuf[i]->frame;
+            auto pOut = outputFrameForSlot(i);
             err = m_cl->copyFrame(pOut, pInputFrame, nullptr, queue, (i == 0) ? wait_events : std::vector<RGYOpenCLEvent>(), (i == outputFrames - 1) ? event : nullptr, RGYFrameCopyMode::FRAME, "nnedi.progressive_passthrough");
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("failed to copy progressive NNEDI passthrough frame %d: %s.\n"), i, get_err_mes(err));
@@ -962,7 +980,7 @@ RGY_ERR RGYFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         if (!doubleHeight) {
             // 処理するplaneの残すフィールドはprepareFieldReferenceでコピーする。
             // 生成側は全画素が書かれるため、ここでは処理しないplaneだけを初期化する。
-            auto pOutInit = &m_frameBuf[i]->frame;
+            auto pOutInit = outputFrameForSlot(i);
             for (int iplane = 0; iplane < RGY_CSP_PLANES[pInputFrame->csp]; iplane++) {
                 // 内部アダプターで採用しないUVだけを省き、単独使用時は従来どおり保持する。
                 if (nnediPlaneEnabled(prm->nnedi, iplane)
@@ -992,7 +1010,7 @@ RGY_ERR RGYFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         if (err != RGY_ERR_NONE) {
             return err;
         }
-        auto pOut = &m_frameBuf[i]->frame;
+        auto pOut = outputFrameForSlot(i);
         copyFramePropWithoutRes(pOut, pInputFrame);
         pOut->picstruct = RGY_PICSTRUCT_FRAME;
         ppOutputFrames[i] = pOut;
@@ -1005,6 +1023,7 @@ RGY_ERR RGYFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
 }
 
 void RGYFilterNnedi::close() {
+    m_directOutputFrame = { nullptr, nullptr };
     m_weights.reset();
     m_transformedWeights = RGYFilterNnediTransformedWeights();
     m_nnedi.clear();

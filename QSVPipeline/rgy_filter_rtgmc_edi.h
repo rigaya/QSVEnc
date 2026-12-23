@@ -143,7 +143,7 @@ protected:
         const RGYFilterParamRtgmcEdi &prm);
     RGY_ERR initNnediAdapterState(NnediAdapterState &state, const std::shared_ptr<RGYFilterParamRtgmcEdi> &prm, const bool chroma);
     RGY_ERR runNnediAdapterState(NnediAdapterState &state, const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
-        RGYFrameInfo **ppOutputFrame, const RGYFrameInfo **ppSelectedFrame,
+        RGYFrameInfo *pDirectOutputFrame, RGYFrameInfo **ppOutputFrame, const RGYFrameInfo **ppSelectedFrame,
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event,
         const RGYFilterParamRtgmcEdi &prm, const bool chroma);
     RGY_ERR runNnediAdapter(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pSourceInputFrame,
