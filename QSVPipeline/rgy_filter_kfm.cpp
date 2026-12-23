@@ -3528,11 +3528,22 @@ RGY_ERR RGYFilterKfm::clearPendingFMCounts() {
     RGY_ERR sts = RGY_ERR_NONE;
     for (auto& pending : m_pendingFMCounts) {
         RGY_ERR waitSts = RGY_ERR_NONE;
-        for (auto& ev : pending.waitEvents) {
-            if (ev() != nullptr) {
-                const auto evSts = ev.wait();
-                if (evSts != RGY_ERR_NONE && waitSts == RGY_ERR_NONE) {
-                    waitSts = evSts;
+        if (pending.countBuf && pending.countBuf->isMapped()) {
+            const auto evSts = pending.countBuf->mapEvent().wait();
+            if (evSts != RGY_ERR_NONE) {
+                waitSts = evSts;
+            }
+            const auto unmapSts = pending.countBuf->unmapBuffer();
+            if (unmapSts != RGY_ERR_NONE && waitSts == RGY_ERR_NONE) {
+                waitSts = unmapSts;
+            }
+        } else {
+            for (auto& ev : pending.waitEvents) {
+                if (ev() != nullptr) {
+                    const auto evSts = ev.wait();
+                    if (evSts != RGY_ERR_NONE && waitSts == RGY_ERR_NONE) {
+                        waitSts = evSts;
+                    }
                 }
             }
         }
@@ -4956,8 +4967,15 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             if (clean) slot->cleanReady = prevCountEvent;
         }
     }
-    // CL_MEM_ALLOC_HOST_PTRで確保済みのcountBufを使い、readbackFMCounts時に遅延マップで読み出す。
-    // submit時の非ピン留めclEnqueueReadBufferとqueue.flushによるホスト待機を排除する。
+    // CL_MEM_ALLOC_HOST_PTRで確保済みのcountBufをsubmit直後に非同期マップする。
+    // readbackFMCounts時にブロッキングマップすると、同一インオーダーキュー上に
+    // 後から積まれたRTGMCカーネル群の完了までホストが停止してしまうため、
+    // count_cmflags_clean直後の位置で非同期マップし、readback時はそのマップイベントのみ待つ。
+    auto mapSts = pending.countBuf->queueMapBuffer(queue, CL_MAP_READ, pairCountEvents, RGY_CL_MAP_BLOCK_NONE, "kfm.fmcount.cycle");
+    if (mapSts != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to queue async map for KFM FMCount buffer: %s.\n"), get_err_mes(mapSts));
+        return mapSts;
+    }
     pending.waitEvents = std::move(pairCountEvents);
     m_pendingFMCounts.push_back(std::move(pending));
     return RGY_ERR_NONE;
@@ -4973,10 +4991,14 @@ RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, 
 
     auto& pending = m_pendingFMCounts.front();
     counts = {};
-    auto mapSts = pending.countBuf->queueMapBuffer(queue, CL_MAP_READ, pending.waitEvents, RGY_CL_MAP_BLOCK_ALL, "kfm.fmcount.cycle");
-    if (mapSts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to map KFM FMCount buffer: %s.\n"), get_err_mes(mapSts));
-        return mapSts;
+    if (!pending.countBuf || !pending.countBuf->isMapped()) {
+        AddMessage(RGY_LOG_ERROR, _T("KFM FMCount buffer is not mapped.\n"));
+        return RGY_ERR_INVALID_CALL;
+    }
+    auto waitSts = pending.countBuf->mapEvent().wait();
+    if (waitSts != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM FMCount map: %s.\n"), get_err_mes(waitSts));
+        return waitSts;
     }
     // 読み戻しは周期順なので、直前周期の解決済み整数カウントを同期追加なしで補える。
     if (pending.reusePrevious && m_previousFMCountCycle + 1 != pending.cycle) {
