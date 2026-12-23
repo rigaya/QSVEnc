@@ -100,6 +100,61 @@ static inline short4 kfm_calc_combe_s4(
 static inline int kfm_hsum_s4(const short4 v) {
     return (int)v.x + (int)v.y + (int)v.z + (int)v.w;
 }
+
+// 8bit 4x8列(col4, by)の (combe0, move0, combe1, move1) 部分和を計算する。
+// same と mixed の共通の偶数/奇数行間差分を再利用し、diff8減算も+diff8の1回に整理する。
+static inline short4 kfm_analyze_col4_8bit(
+    const __global uchar4 *f0_4,
+    const __global uchar4 *f1_4,
+    const int pitch4,
+    const int parity,
+    const int col4,
+    const int by) {
+    const int yBase = by * 4;
+    const short4 a0 = convert_short4(f0_4[col4 + (yBase + 0) * pitch4]);
+    const short4 a1 = convert_short4(f0_4[col4 + (yBase + 1) * pitch4]);
+    const short4 a2 = convert_short4(f0_4[col4 + (yBase + 2) * pitch4]);
+    const short4 a3 = convert_short4(f0_4[col4 + (yBase + 3) * pitch4]);
+    const short4 a4 = convert_short4(f0_4[col4 + (yBase + 4) * pitch4]);
+    const short4 a5 = convert_short4(f0_4[col4 + (yBase + 5) * pitch4]);
+    const short4 a6 = convert_short4(f0_4[col4 + (yBase + 6) * pitch4]);
+    const short4 a7 = convert_short4(f0_4[col4 + (yBase + 7) * pitch4]);
+    const short4 b0 = convert_short4(f1_4[col4 + (yBase + 0) * pitch4]);
+    const short4 b1 = convert_short4(f1_4[col4 + (yBase + 1) * pitch4]);
+    const short4 b2 = convert_short4(f1_4[col4 + (yBase + 2) * pitch4]);
+    const short4 b3 = convert_short4(f1_4[col4 + (yBase + 3) * pitch4]);
+    const short4 b4 = convert_short4(f1_4[col4 + (yBase + 4) * pitch4]);
+    const short4 b5 = convert_short4(f1_4[col4 + (yBase + 5) * pitch4]);
+    const short4 b6 = convert_short4(f1_4[col4 + (yBase + 6) * pitch4]);
+    const short4 b7 = convert_short4(f1_4[col4 + (yBase + 7) * pitch4]);
+
+    // same: diffT - diffE - diffO = (|0-1|+|1-2|+...+|6-7|) - (|0-2|+|2-4|+|4-6|+|6-7|) - (|0-1|+|1-3|+|3-5|+|5-7|) + |0-7|
+    //     = |1-2|+|2-3|+|3-4|+|4-5|+|5-6| - (|0-2|+|2-4|+|4-6|) - (|1-3|+|3-5|+|5-7|) + |0-7|
+    // (|0-1|と|6-7|はdiffTとdiffO/diffEで相殺され、3回の-diff8は+diff8に簡約される! 整数厳密一致)
+    const short4 diffE_a = kfm_absdiff_s4(a0, a2) + kfm_absdiff_s4(a2, a4) + kfm_absdiff_s4(a4, a6);
+    const short4 diffO_a = kfm_absdiff_s4(a1, a3) + kfm_absdiff_s4(a3, a5) + kfm_absdiff_s4(a5, a7);
+    const short4 same =
+        kfm_absdiff_s4(a1, a2) + kfm_absdiff_s4(a2, a3) + kfm_absdiff_s4(a3, a4) +
+        kfm_absdiff_s4(a4, a5) + kfm_absdiff_s4(a5, a6) - diffE_a - diffO_a + kfm_absdiff_s4(a0, a7);
+    short4 mixed;
+    if (parity) {
+        // mixed = combe(b0, a1, b2, a3, b4, a5, b6, a7): diffO_aを共有
+        const short4 diffE_b = kfm_absdiff_s4(b0, b2) + kfm_absdiff_s4(b2, b4) + kfm_absdiff_s4(b4, b6);
+        mixed = kfm_absdiff_s4(a1, b2) + kfm_absdiff_s4(b2, a3) + kfm_absdiff_s4(a3, b4) +
+                kfm_absdiff_s4(b4, a5) + kfm_absdiff_s4(a5, b6) - diffE_b - diffO_a + kfm_absdiff_s4(b0, a7);
+    } else {
+        // mixed = combe(a0, b1, a2, b3, a4, b5, a6, b7): diffE_aを共有
+        const short4 diffO_b = kfm_absdiff_s4(b1, b3) + kfm_absdiff_s4(b3, b5) + kfm_absdiff_s4(b5, b7);
+        mixed = kfm_absdiff_s4(b1, a2) + kfm_absdiff_s4(a2, b3) + kfm_absdiff_s4(b3, a4) +
+                kfm_absdiff_s4(a4, b5) + kfm_absdiff_s4(b5, a6) - diffE_a - diffO_b + kfm_absdiff_s4(a0, b7);
+    }
+    const short4 move0 = kfm_absdiff_s4(a0, b0) + kfm_absdiff_s4(a2, b2) + kfm_absdiff_s4(a4, b4) + kfm_absdiff_s4(a6, b6);
+    const short4 move1 = kfm_absdiff_s4(a1, b1) + kfm_absdiff_s4(a3, b3) + kfm_absdiff_s4(a5, b5) + kfm_absdiff_s4(a7, b7);
+    const short4 combe0 = parity ? same : mixed;
+    const short4 combe1 = parity ? mixed : same;
+    // 最大絶対値 6*255*4 = 6120 (2列加算でも12240) のため short4 に余裕で収まる。
+    return (short4)((short)kfm_hsum_s4(combe0), (short)kfm_hsum_s4(move0), (short)kfm_hsum_s4(combe1), (short)kfm_hsum_s4(move1));
+}
 #endif
 
 static inline uchar4 kfm_analyze_block(
@@ -397,15 +452,39 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean(
     __global uchar4 *clean,
     const int cleanOffset) {
     (void)prevParity;
-    const int x = get_global_id(0);
-    const int y = get_global_id(1);
     const int lx = get_local_id(0);
     const int ly = get_local_id(1);
+    // 1グループ(横32スレッド)で31ブロック出力し、右端スレッド(lx==31)がhalo列を担当することで
+    // 全スレッドがちょうど1回だけ4x8列を計算する(サブグループ内の2回計算分岐をゼロ化)。
+    const int x = get_group_id(0) * 31 + lx;
+    const int y = get_global_id(1);
+    const bool validOut = (lx < 31) && (x < width) && (y < height);
 
     uint pack0 = 0u;
     uint pack1 = 0u;
-    if (x < width && y < height) {
+#if bit_depth == 8
+    // 8bit整列時は横隣ブロックと完全に重複する4x8列の計算結果をSLM(short4, 2KB)で共有し、
+    // グローバル読込とcombe/move演算をほぼ半減させる (出力完全一致)。
+    __local short4 lcol[8][32];
+    const bool fast8 = (pixelStep == 1 && pixelOffset == 0 && (curSrcPitch & 3) == 0);
+    if (fast8) {
+        const int pitch4 = curSrcPitch >> 2;
+        const __global uchar4 *f0_4 = (const __global uchar4 *)curSrc0;
+        const __global uchar4 *f1_4 = (const __global uchar4 *)curSrc1;
+        if (x <= width && y < height) {
+            lcol[ly][lx] = kfm_analyze_col4_8bit(f0_4, f1_4, pitch4, curParity, x, y);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#endif
+    if (validOut) {
+#if bit_depth == 8
+        const uchar4 curBlock = fast8
+            ? convert_uchar4(clamp((lcol[ly][lx] + lcol[ly][lx + 1]) >> (short4)4, (short4)0, (short4)255))
+            : kfm_analyze_block(curSrc0, curSrc1, curSrcPitch, curParity, pixelStep, pixelOffset, x, y);
+#else
         const uchar4 curBlock = kfm_analyze_block(curSrc0, curSrc1, curSrcPitch, curParity, pixelStep, pixelOffset, x, y);
+#endif
         uchar2 v0 = (uchar2)(curBlock.x, curBlock.y);
         uchar2 v1 = (uchar2)(curBlock.z, curBlock.w);
 

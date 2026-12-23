@@ -4871,7 +4871,7 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             const int cleanThresh = chroma ? KFM_CLEAN_THRESH_C : KFM_CLEAN_THRESH_Y;
             RGYOpenCLEvent countEvent;
             RGYWorkSize countLocal(32, 8);
-            RGYWorkSize countGlobal(gridWidth - 1, gridHeight - 1);
+            RGYWorkSize countGlobal(useFusedFMCount ? (divCeil(gridWidth - 1, 31) * 32) : (gridWidth - 1), gridHeight - 1);
             if (useFusedFMCount) {
                 sts = m_programs[KFM_PROG_ANALYZE].get()->kernel("kernel_kfm_analyze_count_cmflags_clean").config(queue, countLocal, countGlobal, { prevCountEvent }, &countEvent).launch(
                     (cl_mem)pending.countBuf->mem(),
