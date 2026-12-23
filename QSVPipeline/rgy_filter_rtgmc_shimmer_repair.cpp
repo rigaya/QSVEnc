@@ -443,6 +443,27 @@ RGY_ERR RGYFilterRtgmcShimmerRepair::launchRtgmcShimmerRepairStaged(
         && pPositiveCorrectionGateFrame != nullptr
         && pNegativeCorrectionGateFrame != nullptr;
     if (!fused && rtgmcShimmerRepairTileEnabled()) {
+        if (RGY_CSP_BIT_DEPTH[pOutputFrame->csp] <= 8) {
+            static constexpr int TILE_U8X4_W = 120;
+            static constexpr int TILE_U8X4_H = 16;
+            static constexpr int TILE_U8X4_LOCAL_X = 32;
+            static constexpr int TILE_U8X4_LOCAL_Y = 4;
+            const RGYWorkSize tileLocal(TILE_U8X4_LOCAL_X, TILE_U8X4_LOCAL_Y);
+            const RGYWorkSize tileGlobal(
+                (size_t)divCeil(outPlane.width, TILE_U8X4_W) * TILE_U8X4_LOCAL_X,
+                (size_t)divCeil(outPlane.height, TILE_U8X4_H) * TILE_U8X4_LOCAL_Y);
+            auto err = m_shimmerRepair.get()->kernel("kernel_rtgmc_shimmer_repair_staged_tile_u8x4").config(
+                queue, tileLocal, tileGlobal, wait_events, event).launch(
+                    (cl_mem)outPlane.ptr[0], outPlane.pitch[0],
+                    (cl_mem)inputPlane.ptr[0], inputPlane.pitch[0],
+                    (cl_mem)refPlane.ptr[0], refPlane.pitch[0],
+                    outPlane.width, outPlane.height);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_rtgmc_shimmer_repair_staged_tile_u8x4 (plane %d): %s.\n"),
+                    iplane, get_err_mes(err));
+            }
+            return err;
+        }
         // 中間バッファを使わず、タイル単位で3段をまとめて行う (出力は3段版と同じ)。
         const RGYWorkSize tileLocal(RTGMC_SHIMMER_REPAIR_TILE_W, RTGMC_SHIMMER_REPAIR_TILE_LOCAL_Y);
         const RGYWorkSize tileGlobal(

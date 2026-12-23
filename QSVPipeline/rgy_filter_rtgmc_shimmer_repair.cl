@@ -908,6 +908,262 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile(
 #endif
 }
 
+#if bit_depth <= 8
+#define RTGMC_SHIMMER_REPAIR_TILE_U8X4_W 120
+#define RTGMC_SHIMMER_REPAIR_TILE_U8X4_H 16
+#define RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_X 32
+#define RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_Y 4
+#define RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H (RTGMC_SHIMMER_REPAIR_TILE_U8X4_H + 6)
+#define RTGMC_SHIMMER_REPAIR_TILE_U8X4_L_H (RTGMC_SHIMMER_REPAIR_TILE_U8X4_H + 4)
+
+static inline uchar4 rtgmc_repair_delta_u4(const uint refU, const uint inU) {
+    const short4 d = clamp(
+        convert_short4(as_uchar4(refU)) - convert_short4(as_uchar4(inU)) + (short4)128,
+        (short4)0, (short4)255);
+    return convert_uchar4(d);
+}
+
+static inline uchar4 rtgmc_repair_delta_clamped_u4(
+    const __global uchar *input, const int inputPitch,
+    const __global uchar *reference, const int referencePitch,
+    const int xBase, const int y, const int width, const int height) {
+    const int cy = clamp(y, 0, height - 1);
+    const __global uchar *inRow = input + cy * inputPitch;
+    const __global uchar *refRow = reference + cy * referencePitch;
+    const int x0 = clamp(xBase + 0, 0, width - 1);
+    const int x1 = clamp(xBase + 1, 0, width - 1);
+    const int x2 = clamp(xBase + 2, 0, width - 1);
+    const int x3 = clamp(xBase + 3, 0, width - 1);
+    const uchar4 inV = (uchar4)(inRow[x0], inRow[x1], inRow[x2], inRow[x3]);
+    const uchar4 refV = (uchar4)(refRow[x0], refRow[x1], refRow[x2], refRow[x3]);
+    return rtgmc_repair_delta_u4(as_uint(refV), as_uint(inV));
+}
+
+static inline ushort4 rtgmc_repair_hsum3_u4(const uint prevU, const uint curU, const uint nextU) {
+    const uchar4 prev = as_uchar4(prevU);
+    const uchar4 cur  = as_uchar4(curU);
+    const uchar4 next = as_uchar4(nextU);
+    const uchar4 pL = (uchar4)(prev.w, cur.x, cur.y, cur.z);
+    const uchar4 pR = (uchar4)(cur.y, cur.z, cur.w, next.x);
+    return convert_ushort4(pL) + convert_ushort4(cur) + convert_ushort4(pR);
+}
+
+// 8bit向け4画素並列タイル版 (出力120x16, work-group 32x4 = 128スレッド):
+// 32レーン x 4画素 = 128画素 (左halo4B + 出力120B + 右halo4B) を1パスで4B整列uintロードし、
+// 従来64x4版の2周目遊休レーン(62/64アイドル)と1バイト細粒度メモリアクセスを解消する。
+__attribute__((reqd_work_group_size(RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_X, RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_Y, 1)))
+__kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
+    __global uchar *restrict pDst, const int dstPitch,
+    const __global uchar *pInput, const int inputPitch,
+    const __global uchar *pReference, const int referencePitch,
+    const int width,
+    const int height
+) {
+    __local uint verticalPos[RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H][RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_X];
+    __local uint verticalNeg[RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H][RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_X];
+    __local uint localPos[RTGMC_SHIMMER_REPAIR_TILE_U8X4_L_H][30];
+    __local uint localNeg[RTGMC_SHIMMER_REPAIR_TILE_U8X4_L_H][30];
+    __local uint origIn[RTGMC_SHIMMER_REPAIR_TILE_U8X4_H][30];
+    __local uint origDiff[RTGMC_SHIMMER_REPAIR_TILE_U8X4_H][30];
+
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x0 = (int)get_group_id(0) * RTGMC_SHIMMER_REPAIR_TILE_U8X4_W;
+    const int y0 = (int)get_group_id(1) * RTGMC_SHIMMER_REPAIR_TILE_U8X4_H;
+
+    const int fastInterior = (x0 >= 4) && (x0 + RTGMC_SHIMMER_REPAIR_TILE_U8X4_W + 4 <= width)
+        && (y0 >= 5) && (y0 + RTGMC_SHIMMER_REPAIR_TILE_U8X4_H + 5 <= height)
+        && (((inputPitch | referencePitch | dstPitch) & 3) == 0);
+
+    if (fastInterior) {
+        const int vRowsPerItem = 6;
+        const int vRowBegin = ly * vRowsPerItem;
+        const int vRowEnd = min(vRowBegin + vRowsPerItem, RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H);
+        const int wx = (x0 >> 2) - 1 + lx;
+        const int inPitch4 = inputPitch >> 2;
+        const int refPitch4 = referencePitch >> 2;
+        const __global uint *inCol = (const __global uint *)pInput + wx;
+        const __global uint *refCol = (const __global uint *)pReference + wx;
+        const int baseY = y0 - 5 + vRowBegin;
+        uchar4 d0 = rtgmc_repair_delta_u4(refCol[(baseY + 0) * refPitch4], inCol[(baseY + 0) * inPitch4]);
+        uchar4 d1 = rtgmc_repair_delta_u4(refCol[(baseY + 1) * refPitch4], inCol[(baseY + 1) * inPitch4]);
+        uchar4 d2 = rtgmc_repair_delta_u4(refCol[(baseY + 2) * refPitch4], inCol[(baseY + 2) * inPitch4]);
+        uchar4 d3 = rtgmc_repair_delta_u4(refCol[(baseY + 3) * refPitch4], inCol[(baseY + 3) * inPitch4]);
+        const int saveCol = (lx >= 1 && lx <= 30);
+        for (int iy = vRowBegin; iy < vRowEnd; iy++) {
+            const int curY = y0 - 1 + iy;
+            const uint inU = inCol[curY * inPitch4];
+            const uint refU = refCol[curY * refPitch4];
+            const uchar4 d4 = rtgmc_repair_delta_u4(refU, inU);
+            if (saveCol) {
+                const int oy = iy - 1;
+                if ((uint)oy < (uint)RTGMC_SHIMMER_REPAIR_TILE_U8X4_H) {
+                    origIn[oy][lx - 1] = inU;
+                    origDiff[oy][lx - 1] = as_uint(d4);
+                }
+            }
+            const uchar4 pos = min(min(min(d0, d1), min(d2, d3)), d4);
+            const uchar4 neg = max(max(max(d0, d1), max(d2, d3)), d4);
+            verticalPos[iy][lx] = as_uint(pos);
+            verticalNeg[iy][lx] = as_uint(neg);
+            d0 = d1; d1 = d2; d2 = d3; d3 = d4;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lx < 30) {
+            const int rowBegin = ly * 5;
+            const int rowEnd = rowBegin + 5;
+            ushort4 hp0 = rtgmc_repair_hsum3_u4(verticalPos[rowBegin + 0][lx], verticalPos[rowBegin + 0][lx + 1], verticalPos[rowBegin + 0][lx + 2]);
+            ushort4 hp1 = rtgmc_repair_hsum3_u4(verticalPos[rowBegin + 1][lx], verticalPos[rowBegin + 1][lx + 1], verticalPos[rowBegin + 1][lx + 2]);
+            ushort4 hn0 = rtgmc_repair_hsum3_u4(verticalNeg[rowBegin + 0][lx], verticalNeg[rowBegin + 0][lx + 1], verticalNeg[rowBegin + 0][lx + 2]);
+            ushort4 hn1 = rtgmc_repair_hsum3_u4(verticalNeg[rowBegin + 1][lx], verticalNeg[rowBegin + 1][lx + 1], verticalNeg[rowBegin + 1][lx + 2]);
+            for (int iy = rowBegin; iy < rowEnd; iy++) {
+                const ushort4 hp2 = rtgmc_repair_hsum3_u4(verticalPos[iy + 2][lx], verticalPos[iy + 2][lx + 1], verticalPos[iy + 2][lx + 2]);
+                const ushort4 hn2 = rtgmc_repair_hsum3_u4(verticalNeg[iy + 2][lx], verticalNeg[iy + 2][lx + 1], verticalNeg[iy + 2][lx + 2]);
+                const uchar4 cPos = as_uchar4(verticalPos[iy + 1][lx + 1]);
+                const uchar4 cNeg = as_uchar4(verticalNeg[iy + 1][lx + 1]);
+                const uint4 sumP = convert_uint4(hp0 + hp1 + hp2);
+                const uint4 sumN = convert_uint4(hn0 + hn1 + hn2);
+                const uchar4 meanPos = convert_uchar4(((sumP + 4u) * 7282u) >> 16u);
+                const uchar4 meanNeg = convert_uchar4(((sumN + 4u) * 7282u) >> 16u);
+                localPos[iy][lx] = as_uint(min(cPos, meanPos));
+                localNeg[iy][lx] = as_uint(max(cNeg, meanNeg));
+                hp0 = hp1; hp1 = hp2;
+                hn0 = hn1; hn1 = hn2;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lx < 30) {
+            const int dstPitch4 = dstPitch >> 2;
+            __global uint *dstCol = (__global uint *)pDst + (x0 >> 2) + lx;
+            const int iyBase = ly * 4;
+            uchar4 p0 = as_uchar4(localPos[iyBase + 0][lx]);
+            uchar4 p1 = as_uchar4(localPos[iyBase + 1][lx]);
+            uchar4 p2 = as_uchar4(localPos[iyBase + 2][lx]);
+            uchar4 p3 = as_uchar4(localPos[iyBase + 3][lx]);
+            uchar4 n0 = as_uchar4(localNeg[iyBase + 0][lx]);
+            uchar4 n1 = as_uchar4(localNeg[iyBase + 1][lx]);
+            uchar4 n2 = as_uchar4(localNeg[iyBase + 2][lx]);
+            uchar4 n3 = as_uchar4(localNeg[iyBase + 3][lx]);
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int iy = iyBase + k;
+                const uchar4 p4 = as_uchar4(localPos[iy + 4][lx]);
+                const uchar4 n4 = as_uchar4(localNeg[iy + 4][lx]);
+                const uchar4 in4 = as_uchar4(origIn[iy][lx]);
+                const uchar4 diff4 = as_uchar4(origDiff[iy][lx]);
+                const uchar4 upper = max(max(p0, p1), max(max(p2, p3), p4));
+                const uchar4 lower = min(min(n0, n1), min(min(n2, n3), n4));
+                uchar4 limDiff = select(diff4, max(upper, (uchar4)128), convert_uchar4(diff4 >= (uchar4)129));
+                limDiff = select(limDiff, min(lower, (uchar4)128), convert_uchar4(diff4 <= (uchar4)127));
+                const short4 outS = clamp(convert_short4(in4) + convert_short4(limDiff) - (short4)128, (short4)0, (short4)255);
+                dstCol[(y0 + iy) * dstPitch4] = as_uint(convert_uchar4(outS));
+                p0 = p1; p1 = p2; p2 = p3; p3 = p4;
+                n0 = n1; n1 = n2; n2 = n3; n3 = n4;
+            }
+        }
+        return;
+    }
+
+    // 端タイル用フォールバック (出力120x16, 境界clampと3x3除外条件を厳密一致させる)
+    {
+        const int vRowsPerItem = 6;
+        const int vRowBegin = ly * vRowsPerItem;
+        const int vRowEnd = min(vRowBegin + vRowsPerItem, RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H);
+        const int xBase = x0 - 4 + lx * 4;
+        const int baseY = y0 - 5 + vRowBegin;
+        uchar4 d0 = rtgmc_repair_delta_clamped_u4(pInput, inputPitch, pReference, referencePitch, xBase, baseY + 0, width, height);
+        uchar4 d1 = rtgmc_repair_delta_clamped_u4(pInput, inputPitch, pReference, referencePitch, xBase, baseY + 1, width, height);
+        uchar4 d2 = rtgmc_repair_delta_clamped_u4(pInput, inputPitch, pReference, referencePitch, xBase, baseY + 2, width, height);
+        uchar4 d3 = rtgmc_repair_delta_clamped_u4(pInput, inputPitch, pReference, referencePitch, xBase, baseY + 3, width, height);
+        for (int iy = vRowBegin; iy < vRowEnd; iy++) {
+            const uchar4 d4 = rtgmc_repair_delta_clamped_u4(pInput, inputPitch, pReference, referencePitch, xBase, y0 - 1 + iy, width, height);
+            verticalPos[iy][lx] = as_uint(min(min(min(d0, d1), min(d2, d3)), d4));
+            verticalNeg[iy][lx] = as_uint(max(max(max(d0, d1), max(d2, d3)), d4));
+            d0 = d1; d1 = d2; d2 = d3; d3 = d4;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lx < 30) {
+        const int x = x0 + lx * 4;
+        const uchar4 interiorX = (uchar4)(
+            (uchar)((x + 0 > 0 && x + 0 < width - 1) ? 0xFF : 0),
+            (uchar)((x + 1 > 0 && x + 1 < width - 1) ? 0xFF : 0),
+            (uchar)((x + 2 > 0 && x + 2 < width - 1) ? 0xFF : 0),
+            (uchar)((x + 3 > 0 && x + 3 < width - 1) ? 0xFF : 0));
+        const int rowBegin = ly * 5;
+        const int rowEnd = rowBegin + 5;
+        ushort4 hp0 = rtgmc_repair_hsum3_u4(verticalPos[rowBegin + 0][lx], verticalPos[rowBegin + 0][lx + 1], verticalPos[rowBegin + 0][lx + 2]);
+        ushort4 hp1 = rtgmc_repair_hsum3_u4(verticalPos[rowBegin + 1][lx], verticalPos[rowBegin + 1][lx + 1], verticalPos[rowBegin + 1][lx + 2]);
+        ushort4 hn0 = rtgmc_repair_hsum3_u4(verticalNeg[rowBegin + 0][lx], verticalNeg[rowBegin + 0][lx + 1], verticalNeg[rowBegin + 0][lx + 2]);
+        ushort4 hn1 = rtgmc_repair_hsum3_u4(verticalNeg[rowBegin + 1][lx], verticalNeg[rowBegin + 1][lx + 1], verticalNeg[rowBegin + 1][lx + 2]);
+        for (int iy = rowBegin; iy < rowEnd; iy++) {
+            const ushort4 hp2 = rtgmc_repair_hsum3_u4(verticalPos[iy + 2][lx], verticalPos[iy + 2][lx + 1], verticalPos[iy + 2][lx + 2]);
+            const ushort4 hn2 = rtgmc_repair_hsum3_u4(verticalNeg[iy + 2][lx], verticalNeg[iy + 2][lx + 1], verticalNeg[iy + 2][lx + 2]);
+            const uchar4 cPos = as_uchar4(verticalPos[iy + 1][lx + 1]);
+            const uchar4 cNeg = as_uchar4(verticalNeg[iy + 1][lx + 1]);
+            const int logicalY = y0 - 2 + iy;
+            uchar4 outPos = cPos;
+            uchar4 outNeg = cNeg;
+            if (logicalY > 0 && logicalY < height - 1) {
+                const uint4 sumP = convert_uint4(hp0 + hp1 + hp2);
+                const uint4 sumN = convert_uint4(hn0 + hn1 + hn2);
+                const uchar4 meanPos = convert_uchar4(((sumP + 4u) * 7282u) >> 16u);
+                const uchar4 meanNeg = convert_uchar4(((sumN + 4u) * 7282u) >> 16u);
+                outPos = select(cPos, min(cPos, meanPos), interiorX);
+                outNeg = select(cNeg, max(cNeg, meanNeg), interiorX);
+            }
+            localPos[iy][lx] = as_uint(outPos);
+            localNeg[iy][lx] = as_uint(outNeg);
+            hp0 = hp1; hp1 = hp2;
+            hn0 = hn1; hn1 = hn2;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lx < 30) {
+        const int x = x0 + lx * 4;
+        if (x >= width) return;
+        for (int iy = ly; iy < RTGMC_SHIMMER_REPAIR_TILE_U8X4_H; iy += RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_Y) {
+            const int y = y0 + iy;
+            if (y >= height) break;
+            uchar4 upper = as_uchar4(localPos[iy][lx]);
+            uchar4 lower = as_uchar4(localNeg[iy][lx]);
+            #pragma unroll
+            for (int dy = 1; dy < 5; dy++) {
+                upper = max(upper, as_uchar4(localPos[iy + dy][lx]));
+                lower = min(lower, as_uchar4(localNeg[iy + dy][lx]));
+            }
+            if (x + 3 < width && (((inputPitch | referencePitch | dstPitch) & 3) == 0)) {
+                const uint inU = ((const __global uint *)(pInput + y * inputPitch))[x >> 2];
+                const uint refU = ((const __global uint *)(pReference + y * referencePitch))[x >> 2];
+                const uchar4 diff4 = rtgmc_repair_delta_u4(refU, inU);
+                uchar4 limDiff = select(diff4, max(upper, (uchar4)128), convert_uchar4(diff4 >= (uchar4)129));
+                limDiff = select(limDiff, min(lower, (uchar4)128), convert_uchar4(diff4 <= (uchar4)127));
+                const short4 outS = clamp(convert_short4(as_uchar4(inU)) + convert_short4(limDiff) - (short4)128, (short4)0, (short4)255);
+                ((__global uint *)(pDst + y * dstPitch))[x >> 2] = as_uint(convert_uchar4(outS));
+            } else {
+                const uchar upArr[4] = { upper.x, upper.y, upper.z, upper.w };
+                const uchar loArr[4] = { lower.x, lower.y, lower.z, lower.w };
+                for (int c = 0; c < 4 && x + c < width; c++) {
+                    const int inV = (int)pInput[y * inputPitch + x + c];
+                    const int refV = (int)pReference[y * referencePitch + x + c];
+                    int diff = clamp(refV - inV + 128, 0, 255);
+                    if (diff >= 129) {
+                        diff = max((int)upArr[c], 128);
+                    } else if (diff <= 127) {
+                        diff = min((int)loArr[c], 128);
+                    }
+                    pDst[y * dstPitch + x + c] = (uchar)clamp(inV + diff - 128, 0, 255);
+                }
+            }
+        }
+    }
+}
+#endif
+
 __attribute__((reqd_work_group_size(rtgmc_shimmer_repair_block_x, rtgmc_shimmer_repair_block_y, 1)))
 __kernel void kernel_rtgmc_shimmer_repair_apply_fused_staged(
     __global Type *restrict pDst, const int dstPitch,
