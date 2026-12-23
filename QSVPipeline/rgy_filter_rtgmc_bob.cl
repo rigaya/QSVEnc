@@ -171,3 +171,94 @@ __kernel void kernel_rtgmc_bob(
         dstPix[0] = (Type)clamp(value, 0, max_val);
     }
 }
+
+#if bit_depth <= 8
+static inline uint rtgmc_bob_interp_u4(
+    const uint p0, const uint p1, const uint p2, const uint p3,
+    const float w0, const float w1, const float w2, const float w3, const float weightSum
+) {
+    float4 interp = convert_float4(as_uchar4(p0)) * w0;
+    interp += convert_float4(as_uchar4(p1)) * w1;
+    interp += convert_float4(as_uchar4(p2)) * w2;
+    interp += convert_float4(as_uchar4(p3)) * w3;
+    const int4 val = convert_int4(interp / weightSum + (float4)0.5f);
+    return as_uint(convert_uchar4(clamp(val, (int4)0, (int4)255)));
+}
+
+// YV12 8bit向け3プレーン融合・ペア2行x16画素(uint4) bobカーネル:
+// 1スレッドがコピー行と補間行のペア2行 x 横16画素 (計32画素) を一括処理し、
+// コピー行のソース読込を補間行タップと共有しつつ、Y/U/Vの3起動を1起動へ統合する。
+__attribute__((reqd_work_group_size(rtgmc_bob_block_x, rtgmc_bob_block_y, 1)))
+__kernel void kernel_rtgmc_bob_420_u8x16(
+    __global uchar *restrict dstY, __global uchar *restrict dstU, __global uchar *restrict dstV,
+    const int dstPitchY, const int dstPitchUV,
+    const __global uchar *restrict srcY, const __global uchar *restrict srcU, const __global uchar *restrict srcV,
+    const int srcPitchY, const int srcPitchUV,
+    const int widthY16,
+    const int heightY,
+    const int preservedParity,
+    const int phaseQuarter
+) {
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    const int pairHY = heightY >> 1;
+    const int pairHUV = heightY >> 2;
+    if (x >= widthY16 || y >= pairHY + pairHUV) {
+        return;
+    }
+
+    const int chroma = (y >= pairHY);
+    const int halfW16 = widthY16 >> 1;
+    const int isV = chroma && (x >= halfW16);
+    const int col = isV ? (x - halfW16) : x;
+    const int yPair = chroma ? (y - pairHY) : y;
+    const int planeH = chroma ? (heightY >> 1) : heightY;
+
+    __global uchar *pDst = chroma ? (isV ? dstV : dstU) : dstY;
+    const __global uchar *pSrc = chroma ? (isV ? srcV : srcU) : srcY;
+    const int dstPitch = chroma ? dstPitchUV : dstPitchY;
+    const int srcPitch = chroma ? srcPitchUV : srcPitchY;
+
+    const int copyY = (yPair << 1) + preservedParity;
+    const int interpY = (yPair << 1) + (1 - preservedParity);
+
+    const uint4 copyVal = ((const __global uint4 *)(pSrc + copyY * srcPitch))[col];
+    ((__global uint4 *)(pDst + copyY * dstPitch))[col] = copyVal;
+
+    const int sourceHeight = (planeH + 1 - preservedParity) >> 1;
+    const float cropStart = 0.25f * (float)phaseQuarter;
+    const float fieldPosRaw = cropStart - 0.25f + 0.5f * (float)interpY;
+    const float fieldPos = clamp(fieldPosRaw, 0.0f, (float)(sourceHeight - 1));
+    int endTapField = (int)(fieldPosRaw + 2.0f);
+    if (endTapField > sourceHeight - 1) {
+        endTapField = sourceHeight - 1;
+    }
+    int firstTapField = endTapField - 3;
+    if (firstTapField < 0) {
+        firstTapField = 0;
+    }
+
+    const int tapY0 = clamp(preservedParity + (firstTapField + 0) * 2, 0, planeH - 1);
+    const int tapY1 = clamp(preservedParity + (firstTapField + 1) * 2, 0, planeH - 1);
+    const int tapY2 = clamp(preservedParity + (firstTapField + 2) * 2, 0, planeH - 1);
+    const int tapY3 = clamp(preservedParity + (firstTapField + 3) * 2, 0, planeH - 1);
+
+    const float w0 = mitchell_netravali_weight((float)(firstTapField + 0) - fieldPos, 0.0f, 0.5f);
+    const float w1 = mitchell_netravali_weight((float)(firstTapField + 1) - fieldPos, 0.0f, 0.5f);
+    const float w2 = mitchell_netravali_weight((float)(firstTapField + 2) - fieldPos, 0.0f, 0.5f);
+    const float w3 = mitchell_netravali_weight((float)(firstTapField + 3) - fieldPos, 0.0f, 0.5f);
+    const float weightSum = w0 + w1 + w2 + w3;
+
+    const uint4 r0 = (tapY0 == copyY) ? copyVal : ((const __global uint4 *)(pSrc + tapY0 * srcPitch))[col];
+    const uint4 r1 = (tapY1 == copyY) ? copyVal : ((const __global uint4 *)(pSrc + tapY1 * srcPitch))[col];
+    const uint4 r2 = (tapY2 == copyY) ? copyVal : ((const __global uint4 *)(pSrc + tapY2 * srcPitch))[col];
+    const uint4 r3 = (tapY3 == copyY) ? copyVal : ((const __global uint4 *)(pSrc + tapY3 * srcPitch))[col];
+
+    const uint4 outVal = (uint4)(
+        rtgmc_bob_interp_u4(r0.x, r1.x, r2.x, r3.x, w0, w1, w2, w3, weightSum),
+        rtgmc_bob_interp_u4(r0.y, r1.y, r2.y, r3.y, w0, w1, w2, w3, weightSum),
+        rtgmc_bob_interp_u4(r0.z, r1.z, r2.z, r3.z, w0, w1, w2, w3, weightSum),
+        rtgmc_bob_interp_u4(r0.w, r1.w, r2.w, r3.w, w0, w1, w2, w3, weightSum));
+    ((__global uint4 *)(pDst + interpY * dstPitch))[col] = outVal;
+}
+#endif

@@ -138,6 +138,36 @@ RGY_ERR RGYFilterRtgmcBob::processFrame(RGYFrameInfo *pOutputFrame, const RGYFra
     RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     const char *kernelName = "kernel_rtgmc_bob";
     const int planes = RGY_CSP_PLANES[pInputFrame->csp];
+    if (RGY_CSP_BIT_DEPTH[pInputFrame->csp] <= 8 && planes == 3) {
+        const auto dstY = getPlane(pOutputFrame, RGY_PLANE_Y);
+        const auto dstU = getPlane(pOutputFrame, RGY_PLANE_U);
+        const auto dstV = getPlane(pOutputFrame, RGY_PLANE_V);
+        const auto srcY = getPlane(pInputFrame, RGY_PLANE_Y);
+        const auto srcU = getPlane(pInputFrame, RGY_PLANE_U);
+        const auto srcV = getPlane(pInputFrame, RGY_PLANE_V);
+        const bool canBob420 = dstY.width == dstU.width * 2 && dstY.height == dstU.height * 2
+            && dstU.width == dstV.width && dstU.height == dstV.height
+            && dstU.width >= 16 && (dstU.width & 15) == 0 && (dstU.height & 1) == 0
+            && dstU.pitch[0] == dstV.pitch[0] && srcU.pitch[0] == srcV.pitch[0]
+            && ((dstY.pitch[0] | dstU.pitch[0] | srcY.pitch[0] | srcU.pitch[0]) & 15) == 0;
+        if (canBob420) {
+            const int widthY16 = dstY.width >> 4;
+            const int totalPairH = (dstY.height >> 1) + (dstU.height >> 1);
+            RGYWorkSize local(RTGMC_BOB_BLOCK_X, RTGMC_BOB_BLOCK_Y);
+            RGYWorkSize global(widthY16, totalPairH);
+            auto err = m_rtgmcBob.get()->kernel("kernel_rtgmc_bob_420_u8x16").config(queue, local, global, wait_events, event).launch(
+                (cl_mem)dstY.ptr[0], (cl_mem)dstU.ptr[0], (cl_mem)dstV.ptr[0],
+                dstY.pitch[0], dstU.pitch[0],
+                (cl_mem)srcY.ptr[0], (cl_mem)srcU.ptr[0], (cl_mem)srcV.ptr[0],
+                srcY.pitch[0], srcU.pitch[0],
+                widthY16, dstY.height,
+                preservedParity, phaseQuarter);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_rtgmc_bob_420_u8x16: %s.\n"), get_err_mes(err));
+            }
+            return err;
+        }
+    }
     for (int iplane = 0; iplane < planes; iplane++) {
         const auto dstPlane = getPlane(pOutputFrame, (RGY_PLANE)iplane);
         const auto srcPlane = getPlane(pInputFrame, (RGY_PLANE)iplane);
