@@ -2934,7 +2934,7 @@ RGY_ERR RGYFilterKfm::runUcfNoisePreprocessFromSource(const RGYFrameInfo *pInput
         RGY_ERR err = RGY_ERR_NONE;
         if (useFast8) {
             err = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_preprocess_fast8")
-                .config(queue, RGYWorkSize(128, 1), RGYWorkSize(divCeil(dst.width, 120) * 128, divCeil(dst.height, 4)),
+                .config(queue, RGYWorkSize(64, 1), RGYWorkSize(divCeil(dst.width, 240) * 64, divCeil(dst.height, 4)),
                     waitHere, (!inOrder || iplane == lastPlane) ? &planeEvent : nullptr)
                 .launch((cl_mem)dst.ptr[0], dst.pitch[0], (cl_mem)src.ptr[0], src.pitch[0],
                     dst.width, dst.height, srcXOffset, srcYOffset, srcYStep,
