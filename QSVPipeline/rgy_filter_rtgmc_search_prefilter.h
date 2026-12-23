@@ -148,6 +148,21 @@ protected:
         std::unique_ptr<RGYCLBuf> buffer;
         RGYOpenCLEvent readyEvent;
     };
+    struct SceneChangeHistoryEntry {
+        int currentFrame;
+        const void *curPtr;
+        const void *nextPtr;
+        const void *next2Ptr;
+        int width;
+        int height;
+        int smoothRadius;
+        std::unique_ptr<RGYCLBuf> flagsBuf;
+        RGYOpenCLEvent readyEvent;
+
+        SceneChangeHistoryEntry() :
+            currentFrame(-1), curPtr(nullptr), nextPtr(nullptr), next2Ptr(nullptr),
+            width(0), height(0), smoothRadius(0), flagsBuf(), readyEvent() {}
+    };
     struct PendingSceneChangePlane {
         RGY_PLANE plane;
         tstring planeName;
@@ -204,7 +219,7 @@ protected:
         const RGYFrameInfo *prev2, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next, const RGYFrameInfo *next2);
     std::unique_ptr<RGYCLBuf> getSceneChangeBuffer(size_t requiredSize, RGYOpenCLEvent *readyEvent);
     void recycleSceneChangeBuffer(std::unique_ptr<RGYCLBuf> &&buf, const RGYOpenCLEvent &readyEvent);
-    RGY_ERR submitSceneChangePlane(PendingSceneChangePlane *pending,
+    RGY_ERR submitSceneChangePlane(PendingSceneChangePlane *pending, int currentFrame,
         const RGYFrameInfo *prev2, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next, const RGYFrameInfo *next2,
         RGY_PLANE plane, const TCHAR *planeName, int smoothRadius, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events);
     RGY_ERR checkSceneChangePlane(PendingSceneChangePlane *pending, int currentFrame, RGYOpenCLQueue &queue);
@@ -228,6 +243,7 @@ protected:
 
     std::array<std::shared_ptr<RGYCLFrame>, RTGMC_SEARCH_PREFILTER_CACHE_SIZE> m_cacheFrames;
     std::deque<SceneChangeBufferEntry> m_sceneChangeBufferPool;
+    std::array<std::array<SceneChangeHistoryEntry, 4>, 3> m_sceneChangeHistory;
     std::deque<PendingSearchPrefilterFrame> m_pendingSearchPrefilterFrames;
     std::array<SearchRefine1PlaneResources, 2> m_searchRefine1PlaneResources;
     std::array<SearchRefine2PlaneResources, 2> m_searchRefine2PlaneResources;

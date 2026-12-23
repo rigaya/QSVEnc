@@ -947,7 +947,7 @@ void RGYFilterRtgmcSearchPrefilter::recycleSceneChangeBuffer(std::unique_ptr<RGY
     }
 }
 
-RGY_ERR RGYFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChangePlane *pending,
+RGY_ERR RGYFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChangePlane *pending, const int currentFrame,
     const RGYFrameInfo *prev2, const RGYFrameInfo *prev, const RGYFrameInfo *cur, const RGYFrameInfo *next, const RGYFrameInfo *next2,
     const RGY_PLANE plane, const TCHAR *planeName, const int smoothRadius, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events) {
     if (!pending) {
@@ -981,33 +981,123 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::submitSceneChangePlane(PendingSceneChange
     pending->groupCount = groupCount;
     pending->sceneThreshold = 28ull * (uint64_t)cur->width * (uint64_t)cur->height;
 
-    const char *kernelName = "kernel_rtgmc_search_prefilter_scenechange";
+    const char *checkScene = std::getenv("RGY_RTGMC_SEARCH_SCENE_CHECK");
+    const bool sceneCheckEnabled = (checkScene && checkScene[0] != '0');
+    const int planeSlot = (plane == RGY_PLANE_Y) ? 0 : ((plane == RGY_PLANE_U) ? 1 : 2);
+    const int curHistSlot = currentFrame & 3;
+    const int prev1HistSlot = (currentFrame - 1) & 3;
+    const int prev2HistSlot = (currentFrame - 2) & 3;
+    auto &curHist = m_sceneChangeHistory[planeSlot][curHistSlot];
+    const auto &prev1Hist = m_sceneChangeHistory[planeSlot][prev1HistSlot];
+    const auto &prev2Hist = m_sceneChangeHistory[planeSlot][prev2HistSlot];
+
+    // 連続フレームでは prev<->cur が直前フレームの cur<->next と、
+    // prev2<->cur が2フレーム前の cur<->next2 と同一のため、前方ペアのみ計算して帯域を削減する。
+    const bool reusePrev1 = !sceneCheckEnabled
+        && prev1Hist.flagsBuf != nullptr
+        && prev1Hist.currentFrame == currentFrame - 1
+        && prev1Hist.curPtr == prev->ptr[0]
+        && prev1Hist.nextPtr == cur->ptr[0]
+        && prev1Hist.width == cur->width
+        && prev1Hist.height == cur->height
+        && prev1Hist.smoothRadius >= 1;
+    const bool reusePrev2 = !sceneCheckEnabled
+        && smoothRadius >= 2
+        && prev2Hist.flagsBuf != nullptr
+        && prev2Hist.currentFrame == currentFrame - 2
+        && prev2Hist.curPtr == prev2->ptr[0]
+        && prev2Hist.next2Ptr == cur->ptr[0]
+        && prev2Hist.width == cur->width
+        && prev2Hist.height == cur->height
+        && prev2Hist.smoothRadius >= 2;
+    const bool canForwardOnly = reusePrev1 && (smoothRadius < 2 || reusePrev2);
+
+    if (!sceneCheckEnabled && !curHist.flagsBuf) {
+        curHist.flagsBuf = m_cl->createBuffer(4 * sizeof(cl_uint), CL_MEM_READ_WRITE);
+        if (!curHist.flagsBuf) {
+            recycleSceneChangeBuffer(std::move(pending->partial), pending->readyEvent);
+            return RGY_ERR_MEMORY_ALLOC;
+        }
+    }
+
     auto dependencies = wait_events;
     if (pending->readyEvent() != nullptr) dependencies.push_back(pending->readyEvent);
     RGYOpenCLEvent sceneEvent;
-    auto err = m_prefilter.get()->kernel(kernelName).config(
-        queue,
-        RGYWorkSize(RTGMC_SEARCH_PREFILTER_BLOCK_X, RTGMC_SEARCH_PREFILTER_BLOCK_Y),
-        RGYWorkSize(groupCountX * RTGMC_SEARCH_PREFILTER_BLOCK_X, groupCountY * RTGMC_SEARCH_PREFILTER_BLOCK_Y),
-        dependencies,
-        &sceneEvent).launch(
-            (cl_mem)prev2->ptr[0],
-            (cl_mem)prev->ptr[0],
-            (cl_mem)cur->ptr[0],
-            (cl_mem)next->ptr[0],
-            (cl_mem)next2->ptr[0],
-            cur->pitch[0],
-            (cl_mem)pending->partial->mem(),
-            groupCount,
-            cur->width,
-            cur->height);
+    RGY_ERR err = RGY_ERR_NONE;
+    if (canForwardOnly) {
+        err = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_scenechange_forward").config(
+            queue,
+            RGYWorkSize(RTGMC_SEARCH_PREFILTER_BLOCK_X, RTGMC_SEARCH_PREFILTER_BLOCK_Y),
+            RGYWorkSize(groupCountX * RTGMC_SEARCH_PREFILTER_BLOCK_X, groupCountY * RTGMC_SEARCH_PREFILTER_BLOCK_Y),
+            dependencies,
+            &sceneEvent).launch(
+                (cl_mem)cur->ptr[0],
+                (cl_mem)next->ptr[0],
+                (cl_mem)next2->ptr[0],
+                cur->pitch[0],
+                (cl_mem)pending->partial->mem(),
+                groupCount,
+                cur->width,
+                cur->height);
+    } else {
+        err = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_scenechange").config(
+            queue,
+            RGYWorkSize(RTGMC_SEARCH_PREFILTER_BLOCK_X, RTGMC_SEARCH_PREFILTER_BLOCK_Y),
+            RGYWorkSize(groupCountX * RTGMC_SEARCH_PREFILTER_BLOCK_X, groupCountY * RTGMC_SEARCH_PREFILTER_BLOCK_Y),
+            dependencies,
+            &sceneEvent).launch(
+                (cl_mem)prev2->ptr[0],
+                (cl_mem)prev->ptr[0],
+                (cl_mem)cur->ptr[0],
+                (cl_mem)next->ptr[0],
+                (cl_mem)next2->ptr[0],
+                cur->pitch[0],
+                (cl_mem)pending->partial->mem(),
+                groupCount,
+                cur->width,
+                cur->height);
+    }
     if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at %s: %s.\n"), char_to_tstring(kernelName).c_str(), get_err_mes(err));
+        AddMessage(RGY_LOG_ERROR, _T("error at scenechange kernel: %s.\n"), get_err_mes(err));
         recycleSceneChangeBuffer(std::move(pending->partial), pending->readyEvent);
         return err;
     }
 
     pending->readyEvent = sceneEvent;
+    if (!sceneCheckEnabled && curHist.flagsBuf) {
+        std::vector<RGYOpenCLEvent> reduceWaits = { sceneEvent };
+        if (reusePrev1 && prev1Hist.readyEvent() != nullptr) reduceWaits.push_back(prev1Hist.readyEvent);
+        if (reusePrev2 && prev2Hist.readyEvent() != nullptr) reduceWaits.push_back(prev2Hist.readyEvent);
+        if (curHist.readyEvent() != nullptr) reduceWaits.push_back(curHist.readyEvent);
+        const cl_mem prev1Mem = reusePrev1 ? prev1Hist.flagsBuf->mem() : curHist.flagsBuf->mem();
+        const cl_mem prev2Mem = reusePrev2 ? prev2Hist.flagsBuf->mem() : curHist.flagsBuf->mem();
+        err = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_scenechange_reduce_history").config(
+            queue, RGYWorkSize(256), RGYWorkSize(256 * 4), reduceWaits, &pending->readyEvent).launch(
+                pending->partial->mem(),
+                curHist.flagsBuf->mem(),
+                prev1Mem,
+                prev2Mem,
+                groupCount,
+                (cl_ulong)pending->sceneThreshold,
+                smoothRadius,
+                canForwardOnly ? 1 : 0,
+                (canForwardOnly && smoothRadius >= 2) ? 1 : 0);
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to reduce rtgmc-search-prefilter scene change history: %s.\n"), get_err_mes(err));
+            recycleSceneChangeBuffer(std::move(pending->partial), sceneEvent);
+            return err;
+        }
+        curHist.currentFrame = currentFrame;
+        curHist.curPtr = cur->ptr[0];
+        curHist.nextPtr = next->ptr[0];
+        curHist.next2Ptr = next2->ptr[0];
+        curHist.width = cur->width;
+        curHist.height = cur->height;
+        curHist.smoothRadius = smoothRadius;
+        curHist.readyEvent = pending->readyEvent;
+        return RGY_ERR_NONE;
+    }
+
     err = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_scenechange_reduce").config(
         queue, RGYWorkSize(256), RGYWorkSize(256 * 4), { sceneEvent }, &pending->readyEvent).launch(
             pending->partial->mem(), groupCount, (cl_ulong)pending->sceneThreshold, smoothRadius);
@@ -1826,7 +1916,7 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::submitPendingSearchPrefilterFrame(const i
     const auto planeNext = getPlane(next, RGY_PLANE_Y);
     const auto planeNext2 = getPlane(next2, RGY_PLANE_Y);
     PendingSceneChangePlane lumaScene;
-    auto err = submitSceneChangePlane(&lumaScene,
+    auto err = submitSceneChangePlane(&lumaScene, currentFrame,
         &planePrev2, &planePrev, &planeCur, &planeNext, &planeNext2,
         RGY_PLANE_Y, _T("Y"), prm->tr0, queue, wait_events);
     if (err != RGY_ERR_NONE) {
@@ -1845,7 +1935,7 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::submitPendingSearchPrefilterFrame(const i
             const auto planeNextC = getPlane(next, (RGY_PLANE)iplane);
             const auto planeNext2C = getPlane(next2, (RGY_PLANE)iplane);
             PendingSceneChangePlane chromaScene;
-            err = submitSceneChangePlane(&chromaScene,
+            err = submitSceneChangePlane(&chromaScene, currentFrame,
                 &planePrev2C, &planePrevC, &planeCurC, &planeNextC, &planeNext2C,
                 (RGY_PLANE)iplane, planeName.c_str(), prm->tr0, queue, wait_events);
             if (err != RGY_ERR_NONE) {
@@ -1902,6 +1992,15 @@ void RGYFilterRtgmcSearchPrefilter::clearPendingSearchPrefilterFrames() {
         }
     }
     m_pendingSearchPrefilterFrames.clear();
+    for (auto &planeHist : m_sceneChangeHistory) {
+        for (auto &entry : planeHist) {
+            entry.currentFrame = -1;
+            entry.curPtr = nullptr;
+            entry.nextPtr = nullptr;
+            entry.next2Ptr = nullptr;
+            entry.readyEvent.reset();
+        }
+    }
 }
 
 RGY_ERR RGYFilterRtgmcSearchPrefilter::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
@@ -1970,6 +2069,11 @@ void RGYFilterRtgmcSearchPrefilter::resetTemporalState() {
 
 void RGYFilterRtgmcSearchPrefilter::close() {
     clearPendingSearchPrefilterFrames();
+    for (auto &planeHist : m_sceneChangeHistory) {
+        for (auto &entry : planeHist) {
+            entry.flagsBuf.reset();
+        }
+    }
     m_outputFrameOwners.clear();
     m_outputFrameInfos.clear();
     if (m_searchLumaDump.is_open()) {

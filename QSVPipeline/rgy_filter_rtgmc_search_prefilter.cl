@@ -568,6 +568,178 @@ __kernel void kernel_rtgmc_search_prefilter_scenechange_reduce(
     }
 }
 
+// 前フレームの next/next2 判定を再利用するための前方専用 scenechange カーネル。
+// prev/prev2 の読込とSAD計算を丸ごと省き、cur/next(/next2) のみから dir=1(,3) を集計する。
+__attribute__((reqd_work_group_size(rtgmc_search_prefilter_block_x, rtgmc_search_prefilter_block_y, 1)))
+__kernel void kernel_rtgmc_search_prefilter_scenechange_forward(
+    __global const uchar *cur,
+    __global const uchar *next,
+    __global const uchar *next2,
+    const int src_pitch,
+    __global uint *partial,
+    const int groupCount,
+    const int width,
+    const int height) {
+    const int y = (int)get_global_id(1);
+    const int lid = (int)get_local_id(1) * rtgmc_search_prefilter_block_x + (int)get_local_id(0);
+    const int groupIndex = (int)get_group_id(1) * (int)get_num_groups(0) + (int)get_group_id(0);
+
+    __local uint sadNext[RTGMC_SEARCH_PREFILTER_BLOCK_PIXELS];
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+    __local uint sadNext2[RTGMC_SEARCH_PREFILTER_BLOCK_PIXELS];
+#endif
+
+    uint diffNext = 0;
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+    uint diffNext2 = 0;
+#endif
+#if RTGMC_SEARCH_PREFILTER_PIXEL_MAX <= 255
+    const int x = (int)get_global_id(0) * 16;
+    if (y < height && x < width) {
+        if (x + 15 < width && (src_pitch & 15) == 0) {
+            const int off = y * src_pitch + x;
+            const uint4 vc = *(const __global uint4 *)(cur + off);
+            const uint4 vn = *(const __global uint4 *)(next + off);
+            diffNext = rtgmc_search_prefilter_sad_u16(vc, vn);
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+            const uint4 vn2 = *(const __global uint4 *)(next2 + off);
+            diffNext2 = rtgmc_search_prefilter_sad_u16(vc, vn2);
+#endif
+        } else {
+            const int rowOff = y * src_pitch;
+            for (int i = 0; i < 16 && x + i < width; i++) {
+                const int off = rowOff + x + i;
+                const int value = (int)cur[off];
+                diffNext += (uint)abs(value - (int)next[off]);
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+                diffNext2 += (uint)abs(value - (int)next2[off]);
+#endif
+            }
+        }
+    }
+#else
+    const int x = (int)get_global_id(0);
+    if (x < width && y < height) {
+        const int value = rtgmc_search_prefilter_pixel_load(cur, src_pitch, width, height, x, y);
+        diffNext = (uint)abs(value - rtgmc_search_prefilter_pixel_load(next, src_pitch, width, height, x, y));
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+        diffNext2 = (uint)abs(value - rtgmc_search_prefilter_pixel_load(next2, src_pitch, width, height, x, y));
+#endif
+    }
+#endif
+#if RTGMC_SEARCH_PREFILTER_SCENE_SUBGROUP
+    const int subgroup = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    uint sumNext = sub_group_reduce_add(diffNext);
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+    uint sumNext2 = sub_group_reduce_add(diffNext2);
+#endif
+    if (lane == 0) {
+        sadNext[subgroup] = sumNext;
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+        sadNext2[subgroup] = sumNext2;
+#endif
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (subgroup == 0) {
+        sumNext = 0;
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+        sumNext2 = 0;
+#endif
+        for (int i = lane; i < (int)get_num_sub_groups(); i += (int)get_sub_group_size()) {
+            sumNext += sadNext[i];
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+            sumNext2 += sadNext2[i];
+#endif
+        }
+        sumNext = sub_group_reduce_add(sumNext);
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+        sumNext2 = sub_group_reduce_add(sumNext2);
+#endif
+    }
+    const int writer = subgroup == 0 && lane == 0;
+#else
+    sadNext[lid] = diffNext;
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+    sadNext2[lid] = diffNext2;
+#endif
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int stride = RTGMC_SEARCH_PREFILTER_BLOCK_PIXELS >> 1; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            sadNext[lid] += sadNext[lid + stride];
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+            sadNext2[lid] += sadNext2[lid + stride];
+#endif
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const uint sumNext = sadNext[0];
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+    const uint sumNext2 = sadNext2[0];
+#endif
+    const int writer = lid == 0;
+#endif
+    if (writer && groupIndex < groupCount) {
+        partial[4 + groupIndex + groupCount * 1] = sumNext;
+#if RTGMC_SEARCH_PREFILTER_SCENE_RADIUS >= 2
+        partial[4 + groupIndex + groupCount * 3] = sumNext2;
+#endif
+    }
+}
+
+// 4方向の判定を確定しつつ、履歴リングへも書き出す。
+// reusePrev1!=0時はdir=0をprev1Flags[1]から、reusePrev2!=0時はdir=2をprev2Flags[3]から引き継ぐ。
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void kernel_rtgmc_search_prefilter_scenechange_reduce_history(
+    __global uint *state,
+    __global uint *histOut,
+    const __global uint *prev1Hist,
+    const __global uint *prev2Hist,
+    const int groupCount,
+    const ulong sceneThreshold,
+    const int smoothRadius,
+    const int reusePrev1,
+    const int reusePrev2) {
+    const int lid = (int)get_local_id(0);
+    const int direction = (int)get_group_id(0);
+    if (direction == 0 && reusePrev1) {
+        if (lid == 0) {
+            const uint f = (smoothRadius >= 1) ? prev1Hist[1] : 0u;
+            state[0] = f;
+            histOut[0] = f;
+        }
+        return;
+    }
+    if (direction == 2 && reusePrev2) {
+        if (lid == 0) {
+            const uint f = (smoothRadius >= 2) ? prev2Hist[3] : 0u;
+            state[2] = f;
+            histOut[2] = f;
+        }
+        return;
+    }
+    __local ulong sums[256];
+    ulong sum = 0;
+    if (smoothRadius >= 1 && (direction < 2 || smoothRadius >= 2)) {
+        for (int i = lid; i < groupCount; i += 256) {
+            sum += (ulong)state[4 + direction * groupCount + i];
+        }
+    }
+    sums[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            sums[lid] += sums[lid + stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        const uint f = (smoothRadius >= 1 && (direction < 2 || smoothRadius >= 2) && sums[0] >= sceneThreshold) ? 1u : 0u;
+        state[direction] = f;
+        histOut[direction] = f;
+    }
+}
+
 static inline int rtgmc_search_prefilter_to_full_range(
     const int value,
     const int planeMode) {
