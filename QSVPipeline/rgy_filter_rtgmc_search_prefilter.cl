@@ -1367,11 +1367,12 @@ static inline int4 rtgmc_search_prefilter_to_full_range4(const int4 value, const
     return value;
 }
 
-// 8bit向け4画素並列 refine2_tile (出力120x16, work-group 32x4 = 128スレッド):
-// 1) Stage 1: 32レーンx4画素=128画素を縦スライディング窓で3x3スムージングしuchar4パックuint SLMへ格納 (重複ロードを1/2.25化)
+// 8bit向け4画素並列 refine2_tile (出力120x16, work-group 32x8 = 256スレッド):
+// SLM 14.6KB(16KB枠=最大4WG/Xe-core)の制約下でlocal=256スレッドにしてOccupancy 100%(1024スレッド)を引き出す。
+// 1) Stage 1: 32レーンx4画素=128画素を3行ずつ縦スライディング窓で3x3スムージングしSLMへ格納
 // 2) Stage 2: 3回のSLM uintロードで4画素分の9-tap水平ガウスをfloat4並列計算
-// 3) Stage 3: 縦スライディング窓で4行分の9-tap垂直ガウス・motionGuide 4B整列ロード・4B一括ストアを実行
-__attribute__((reqd_work_group_size(32, 4, 1)))
+// 3) Stage 3: 縦スライディング窓で2行分の9-tap垂直ガウス・motionGuide 4B整列ロード・4B一括ストアを実行
+__attribute__((reqd_work_group_size(32, 8, 1)))
 __kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4(
     __global const uchar *motionGuide,
     const int pitch,
@@ -1389,12 +1390,12 @@ __kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4(
 
     const int fastInterior = (x0 >= 5) && (x0 + 125 <= width)
         && (y0 >= 5) && (y0 + 21 <= height) && ((pitch & 3) == 0);
-    const int tyBegin = ly * 6;
+    const int tyBegin = ly * 3;
     if (fastInterior) {
         const int sx = x0 - 4 + lx * 4;
         int4 h0 = rtgmc_search_prefilter_refine2_h121_4(motionGuide + (y0 - 4 + tyBegin - 1) * pitch, sx);
         int4 h1 = rtgmc_search_prefilter_refine2_h121_4(motionGuide + (y0 - 4 + tyBegin + 0) * pitch, sx);
-        for (int k = 0; k < 6; k++) {
+        for (int k = 0; k < 3; k++) {
             const int ty = tyBegin + k;
             const int4 h2 = rtgmc_search_prefilter_refine2_h121_4(motionGuide + (y0 - 4 + ty + 1) * pitch, sx);
             const int4 sm = (h0 + (h1 << 1) + h2 + (int4)8) >> (int4)4;
@@ -1404,7 +1405,7 @@ __kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4(
         }
     } else {
         const int sxBase = x0 - 4 + lx * 4;
-        for (int k = 0; k < 6; k++) {
+        for (int k = 0; k < 3; k++) {
             const int ty = tyBegin + k;
             const int sy = clamp(y0 - 4 + ty, 0, height - 1);
             const uchar4 sm = (uchar4)(
@@ -1419,7 +1420,7 @@ __kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4(
 
     if (lx >= 1 && lx <= 30) {
         const int col = lx - 1;
-        for (int k = 0; k < 6; k++) {
+        for (int k = 0; k < 3; k++) {
             const int hy = tyBegin + k;
             const float4 pL = convert_float4(as_uchar4(smoothTile[hy][lx - 1]));
             const float4 pC = convert_float4(as_uchar4(smoothTile[hy][lx    ]));
@@ -1446,7 +1447,7 @@ __kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4(
     if (x >= width) {
         return;
     }
-    const int iyBase = ly * 4;
+    const int iyBase = ly * 2;
     float4 g0 = gaussHTile[iyBase + 0][lx];
     float4 g1 = gaussHTile[iyBase + 1][lx];
     float4 g2 = gaussHTile[iyBase + 2][lx];
@@ -1457,7 +1458,7 @@ __kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4(
     float4 g7 = gaussHTile[iyBase + 7][lx];
     const int aligned4 = (x + 3 < width) && ((pitch & 3) == 0);
     #pragma unroll
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 2; k++) {
         const int iy = iyBase + k;
         const int y = y0 + iy;
         const float4 g8 = gaussHTile[iy + 8][lx];

@@ -1467,8 +1467,8 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
             if (RGY_CSP_BIT_DEPTH[planeDstSrc.csp] <= 8) {
                 sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_refine2_tile_u8x4").config(
                     queue,
-                    RGYWorkSize(32, 4),
-                    RGYWorkSize((size_t)divCeil(planeDstSrc.width, 120) * 32, (size_t)divCeil(planeDstSrc.height, 16) * 4),
+                    RGYWorkSize(32, 8),
+                    RGYWorkSize((size_t)divCeil(planeDstSrc.width, 120) * 32, (size_t)divCeil(planeDstSrc.height, 16) * 8),
                     { motionGuideEvent },
                     planeEvent).launch(
                         (cl_mem)planeMotionGuide.ptr[0], planeMotionGuide.pitch[0],
