@@ -1238,6 +1238,69 @@ __kernel void kernel_rtgmc_shimmer_repair_apply(
         clamp(inputValue + mergedDiff - range_half, 0, max_val));
 }
 
+#if bit_depth <= 8
+// 8bit色差プレーン(U/V)向け4画素並列・2プレーン融合版。
+// 色差は入力と参照が一致する画素が多いため、4バイト単位の比較で早期スキップし、
+// 起動回数とメモリ帯域を同時に削減する。
+__attribute__((reqd_work_group_size(rtgmc_shimmer_repair_block_x, rtgmc_shimmer_repair_block_y, 1)))
+__kernel void kernel_rtgmc_shimmer_repair_apply_uv_u8x4(
+    __global uchar *restrict pDstU, const int dstPitchU,
+    __global uchar *restrict pDstV, const int dstPitchV,
+    const __global uchar *pInputU, const int inputPitchU,
+    const __global uchar *pInputV, const int inputPitchV,
+    const __global uchar *pRefU, const int refPitchU,
+    const __global uchar *pRefV, const int refPitchV,
+    const int width,
+    const int height
+) {
+    const int gx = get_global_id(0);
+    const int gy = get_global_id(1);
+    const int x0 = gx * 4;
+    if (x0 >= width || gy >= height * 2) return;
+
+    const bool isV = (gy >= height);
+    const int iy = isV ? (gy - height) : gy;
+    __global uchar *dst = isV ? pDstV : pDstU;
+    const int dstPitch = isV ? dstPitchV : dstPitchU;
+    const __global uchar *input = isV ? pInputV : pInputU;
+    const int inputPitch = isV ? inputPitchV : inputPitchU;
+    const __global uchar *reference = isV ? pRefV : pRefU;
+    const int referencePitch = isV ? refPitchV : refPitchU;
+
+    if (x0 + 3 < width) {
+        const uint in4 = *(const __global uint *)(input + iy * inputPitch + x0);
+        const uint ref4 = *(const __global uint *)(reference + iy * referencePitch + x0);
+        if (in4 == ref4) {
+            *(__global uint *)(dst + iy * dstPitch + x0) = in4;
+            return;
+        }
+        uint out4 = in4;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int inVal = (int)((in4 >> (i * 8)) & 0xffu);
+            const int refVal = (int)((ref4 >> (i * 8)) & 0xffu);
+            if (inVal != refVal) {
+                const int mergedDiff = rtgmc_repair_limited_delta(input, inputPitch, reference, referencePitch, x0 + i, iy, width, height);
+                const uint res = (uint)clamp(inVal + mergedDiff - range_half, 0, max_val);
+                out4 = (out4 & ~(0xffu << (i * 8))) | (res << (i * 8));
+            }
+        }
+        *(__global uint *)(dst + iy * dstPitch + x0) = out4;
+    } else {
+        for (int ix = x0; ix < width; ix++) {
+            const int inVal = (int)input[iy * inputPitch + ix];
+            const int refVal = (int)reference[iy * referencePitch + ix];
+            if (inVal == refVal) {
+                dst[iy * dstPitch + ix] = (uchar)inVal;
+            } else {
+                const int mergedDiff = rtgmc_repair_limited_delta(input, inputPitch, reference, referencePitch, ix, iy, width, height);
+                dst[iy * dstPitch + ix] = (uchar)clamp(inVal + mergedDiff - range_half, 0, max_val);
+            }
+        }
+    }
+}
+#endif
+
 __attribute__((reqd_work_group_size(rtgmc_shimmer_repair_block_x, rtgmc_shimmer_repair_block_y, 1)))
 __kernel void kernel_rtgmc_shimmer_repair_apply_fused(
     __global Type *restrict pDst, const int dstPitch,

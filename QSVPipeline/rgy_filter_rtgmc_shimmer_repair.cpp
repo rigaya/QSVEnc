@@ -693,6 +693,39 @@ RGY_ERR RGYFilterRtgmcShimmerRepair::processFrame(RGYFrameInfo *pOutputFrame, co
 
         // 色差プレーンは diff==range_half の早期スキップ率が高く、無条件に全画素を計算するタイル経路より
         // 元の apply カーネルの方が高速なため(A380実測: apply 91ms vs tile +205ms)、タイル経路は輝度のみとする。
+        // 8bitのU/Vプレーンが揃っている場合は4画素並列の融合カーネルで早期スキップと起動削減を行う。
+        if (iplane == 1 && planes == 3 && prm.processChroma && !m_lumaDumpEnabled
+            && RGY_CSP_BIT_DEPTH[pOutputFrame->csp] <= 8) {
+            const auto outU = getPlane(pOutputFrame, RGY_PLANE_U);
+            const auto outV = getPlane(pOutputFrame, RGY_PLANE_V);
+            const auto inU = getPlane(pInputFrame, RGY_PLANE_U);
+            const auto inV = getPlane(pInputFrame, RGY_PLANE_V);
+            const auto refU = getPlane(pRefFrame, RGY_PLANE_U);
+            const auto refV = getPlane(pRefFrame, RGY_PLANE_V);
+            const bool canFuseUvU8x4 = outU.width == outV.width && outU.height == outV.height
+                && (outU.pitch[0] & 3) == 0 && (outV.pitch[0] & 3) == 0
+                && (inU.pitch[0] & 3) == 0 && (inV.pitch[0] & 3) == 0
+                && (refU.pitch[0] & 3) == 0 && (refV.pitch[0] & 3) == 0;
+            if (canFuseUvU8x4) {
+                RGYWorkSize local(RTGMC_SHIMMER_REPAIR_BLOCK_X, RTGMC_SHIMMER_REPAIR_BLOCK_Y);
+                RGYWorkSize global(divCeil(outU.width, 4), outU.height * 2);
+                auto err = m_shimmerRepair.get()->kernel("kernel_rtgmc_shimmer_repair_apply_uv_u8x4")
+                    .config(queue, local, global, waitHere, event).launch(
+                        (cl_mem)outU.ptr[0], outU.pitch[0],
+                        (cl_mem)outV.ptr[0], outV.pitch[0],
+                        (cl_mem)inU.ptr[0], inU.pitch[0],
+                        (cl_mem)inV.ptr[0], inV.pitch[0],
+                        (cl_mem)refU.ptr[0], refU.pitch[0],
+                        (cl_mem)refV.ptr[0], refV.pitch[0],
+                        outU.width, outU.height);
+                if (err != RGY_ERR_NONE) {
+                    AddMessage(RGY_LOG_ERROR, _T("error at kernel_rtgmc_shimmer_repair_apply_uv_u8x4: %s.\n"),
+                        get_err_mes(err));
+                    return err;
+                }
+                break;
+            }
+        }
         const auto planeEvent = (iplane == planes - 1) ? event : nullptr;
         auto err = m_useStagedThin4Pad0 && iplane == 0
             ? launchRtgmcShimmerRepairStaged(
