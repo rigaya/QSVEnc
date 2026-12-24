@@ -983,17 +983,18 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
         fusedCopied = true;
     }
     if (!fusedCopied) {
-        RGYOpenCLEvent copyEvent;
         auto dstY = getPlane(pOutFrameInfo, RGY_PLANE_Y);
         const auto srcY = getPlane(mainFrame, RGY_PLANE_Y);
-        auto err = m_cl->copyPlane(&dstY, &srcY, nullptr, queue,
-            (mainEvent() != nullptr) ? std::vector<RGYOpenCLEvent>{ mainEvent } : std::vector<RGYOpenCLEvent>(), &copyEvent);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi NNEDI adapter luma output: %s.\n"), get_err_mes(err));
-            return err;
+        if (dstY.ptr[0] == srcY.ptr[0] && dstY.pitch[0] == srcY.pitch[0]) {
+            finalCopyEvent = mainEvent;
+        } else {
+            auto err = m_cl->copyPlane(&dstY, &srcY, nullptr, queue,
+                (mainEvent() != nullptr) ? std::vector<RGYOpenCLEvent>{ mainEvent } : std::vector<RGYOpenCLEvent>(), &finalCopyEvent);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi NNEDI adapter luma output: %s.\n"), get_err_mes(err));
+                return err;
+            }
         }
-
-        finalCopyEvent = copyEvent;
         const int chromaPlanes = std::min(3, planes);
         for (int iplane = 1; iplane < chromaPlanes; iplane++) {
             auto dstPlane = getPlane(pOutFrameInfo, (RGY_PLANE)iplane);
@@ -1009,7 +1010,7 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapter(const RGYFrameInfo *pBobInputFrame, c
                 chromaWaitEvents.push_back(finalCopyEvent);
             }
             RGYOpenCLEvent planeEvent;
-            err = m_cl->copyPlane(&dstPlane, &srcPlane, nullptr, queue, chromaWaitEvents, &planeEvent);
+            auto err = m_cl->copyPlane(&dstPlane, &srcPlane, nullptr, queue, chromaWaitEvents, &planeEvent);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("failed to copy rtgmc-edi NNEDI chroma plane %d: %s.\n"), iplane, get_err_mes(err));
                 return err;

@@ -2984,7 +2984,12 @@ RGY_ERR RGYOpenCLContext::copyFrameField(RGYFrameInfo *dst, const RGYFrameInfo *
     RGY_ERR err = RGY_ERR_NONE;
     const bool copied = srcMode == RGYFrameCopyMode::FRAME && dstMode == RGYFrameCopyMode::FRAME && srcCrop == nullptr
         && copyFrameKernel(dst, src, queue, wait_events, event, perfLabel);
-    for (int i = 0; !copied && i < RGY_CSP_PLANES[dst->csp]; i++) {
+    // NNEDIがYを直接出力済みなら、プレーン別コピーでも最初の色差に入力待ちを引き継ぐ。
+    const int firstPlane = !copied && srcMode == RGYFrameCopyMode::FRAME && dstMode == RGYFrameCopyMode::FRAME
+        && !srcCrop && RGY_CSP_PLANES[dst->csp] == 3 && src->mem_type == RGY_MEM_TYPE_GPU && dst->mem_type == RGY_MEM_TYPE_GPU
+        && !src->singleAlloc && !dst->singleAlloc && src->width == dst->width && src->height == dst->height
+        && src->ptr[0] && src->ptr[0] == dst->ptr[0] && src->pitch[0] == dst->pitch[0] ? 1 : 0;
+    for (int i = firstPlane; !copied && i < RGY_CSP_PLANES[dst->csp]; i++) {
         auto planeDst = getPlane(dst, (RGY_PLANE)i);
         auto planeSrc = getPlane(src, (RGY_PLANE)i);
         sInputCrop planeCrop = initCrop();
@@ -3023,7 +3028,7 @@ RGY_ERR RGYOpenCLContext::copyFrameField(RGYFrameInfo *dst, const RGYFrameInfo *
             }
         } else {
             err = copyPlaneField(&planeDst, &planeSrc, srcMode, dstMode, &planeCrop, queue,
-                (i == 0) ? wait_events : std::vector<RGYOpenCLEvent>(),
+                (i == firstPlane) ? wait_events : std::vector<RGYOpenCLEvent>(),
                 (i + 1 == RGY_CSP_PLANES[dst->csp]) ? event : nullptr,
                 perfLabel);
             if (err != RGY_ERR_NONE) {
