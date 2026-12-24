@@ -8921,6 +8921,14 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
             }
         }
         recordVfrRunStats();
+        if (event && *pOutputFrameNum > 0 && !m_outputSharedSlots.empty()) {
+            // 最後がゼロコピー出力の場合、キャッシュ生成時のイベントでは今回の他の出力完了を保証できない。
+            const auto *last = ppOutputFrames[*pOutputFrameNum - 1];
+            if (std::any_of(m_outputSharedSlots.begin(), m_outputSharedSlots.end(),
+                [last](const KfmOutputSharedSlot& slot) { return &slot.info == last; })) {
+                return queue.getmarker(*event);
+            }
+        }
         return RGY_ERR_NONE;
     }
 
