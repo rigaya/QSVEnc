@@ -5000,12 +5000,6 @@ RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, 
         AddMessage(RGY_LOG_ERROR, _T("failed to wait KFM FMCount map: %s.\n"), get_err_mes(waitSts));
         return waitSts;
     }
-    // 読み戻しは周期順なので、直前周期の解決済み整数カウントを同期追加なしで補える。
-    if (pending.reusePrevious && m_previousFMCountCycle + 1 != pending.cycle) {
-        pending.countBuf->unmapBuffer(queue);
-        AddMessage(RGY_LOG_ERROR, _T("KFM previous FMCount cycle is missing.\n"));
-        return RGY_ERR_INVALID_CALL;
-    }
     const auto *mappedCounts = reinterpret_cast<const RGYKFM::FMCount *>(pending.countBuf->mappedPtr());
     for (int pair = 0; pair < KFM_FMCOUNT_PAIRS; pair++) {
         const int countFrameIndex = pending.cycle * 5 - 3 + pair + 1;
@@ -5014,7 +5008,18 @@ RGY_ERR RGYFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts, 
             counts[pair * 2 + 1] = mappedCounts[pair * 2 + 1];
         }
     }
-    pending.countBuf->unmapBuffer(queue);
+    const auto unmapSts = pending.countBuf->unmapBuffer(queue);
+    if (unmapSts != RGY_ERR_NONE) {
+        // 終了処理でもマップ解除に失敗したバッファをプールへ戻さない。
+        pending.countBuf.reset();
+        AddMessage(RGY_LOG_ERROR, _T("failed to unmap KFM FMCount buffer: %s.\n"), get_err_mes(unmapSts));
+        return unmapSts;
+    }
+    // 読み戻しは周期順なので、直前周期の解決済み整数カウントを同期追加なしで補える。
+    if (pending.reusePrevious && m_previousFMCountCycle + 1 != pending.cycle) {
+        AddMessage(RGY_LOG_ERROR, _T("KFM previous FMCount cycle is missing.\n"));
+        return RGY_ERR_INVALID_CALL;
+    }
     if (pending.reusePrevious) {
         std::copy_n(m_previousFMCounts.begin() + 10, 8, counts.begin());
     }
