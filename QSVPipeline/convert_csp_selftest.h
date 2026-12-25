@@ -379,6 +379,10 @@ static int run(const tstring& options = {}) {
             check({ 1456, 232, 232, 0, 0, 32, 4 });
             check({ 1792, 64, 64, 4, 4, 0, 8 });
             check({ 1440, 240, 240, 0, 0, 0, 4 });
+            // 4:2:0の色差幅が奇数になる実用幅を、余白なしと余白ありの両方で検査する。
+            check({ 1918, 0, 0, 0, 0, 0, 4 });
+            check({ 1458, 230, 232, 4, 4, 0, 8 });
+            check({ 1366, 0, 0, 0, 0, 32, 4, 32 });
             const auto chroma = RGY_CSP_CHROMA_FORMAT[entry.csp_to];
             const int unit = resample || chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422 ? 2 : 1;
             if (resample) {
