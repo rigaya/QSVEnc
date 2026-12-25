@@ -1799,24 +1799,26 @@ static RGY_FORCEINLINE void gather_y_u_v_to_yc48(__m256i& y0, __m256i& y1, __m25
 #pragma warning (disable: 4100)
 #pragma warning (disable: 4127)
 void convert_yc48_to_p010_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    int x, y;
+    int y;
     short *dst_Y = (short *)dst[0];
     short *dst_C = (short *)dst[1];
     const void  *pixel = src[0];
-    const short *ycp, *ycpw;
-    short *Y = NULL, *C = NULL;
     const __m256i yC_pw_one = _mm256_set1_epi16(1);
     const __m256i yC_YCC = _mm256_set1_epi32(1<<LSFT_YCC_16);
     const int dst_y_pitch = dst_y_pitch_byte >> 1;
     const int src_y_pitch = src_y_pitch_byte >> 1;
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
     __m256i y0, y1, y2, y3;
-    for (y = y_range.start_src; y < (y_range.start_src + y_range.len); y += 2) {
-        ycp = (short*)pixel + src_y_pitch * y;
-        ycpw= ycp + src_y_pitch;
-        Y   = (short*)dst_Y + dst_y_pitch * y;
-        C   = (short*)dst_C + dst_y_pitch * y / 2;
-        for (x = 0; x < width; x += 16, ycp += 48, ycpw += 48) {
+    for (y = 0; y < y_range.len; y += 2) {
+        const int row = y;
+        const auto srcRow = (const short *)pixel + src_y_pitch * (y_range.start_src + row) + 3 * left;
+        auto dstRow = dst_Y + dst_y_pitch * (y_range.start_dst + row);
+        auto uv = dst_C + dst_y_pitch * ((y_range.start_dst + y) / 2);
+        csp_yc48_p010<16>(pixels, srcRow, srcRow + src_y_pitch, dstRow, dstRow + dst_y_pitch, uv,
+            [&](const short *ycp, const short *ycpw, short *Y, short *Yw, short *C) {
             y1 = _mm256_loadu_si256((__m256i *)(ycp +  0)); // 128, 0
             y2 = _mm256_loadu_si256((__m256i *)(ycp + 16)); // 384, 256
             y3 = _mm256_loadu_si256((__m256i *)(ycp + 32)); // 640, 512
@@ -1824,7 +1826,7 @@ void convert_yc48_to_p010_avx2(void **dst, const void **src, int width, int src_
             gather_y_uv_from_yc48(y1, y2, y3);
             y0 = y2;
 
-            _mm256_storeu_si256((__m256i *)(Y + x), convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
+            _mm256_storeu_si256((__m256i *)Y, convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
 
             y1 = _mm256_loadu_si256((__m256i *)(ycpw +  0));
             y2 = _mm256_loadu_si256((__m256i *)(ycpw + 16));
@@ -1832,34 +1834,36 @@ void convert_yc48_to_p010_avx2(void **dst, const void **src, int width, int src_
 
             gather_y_uv_from_yc48(y1, y2, y3);
 
-            _mm256_storeu_si256((__m256i *)(Y + x + dst_y_pitch), convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
+            _mm256_storeu_si256((__m256i *)Yw, convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
 
-            _mm256_storeu_si256((__m256i *)(C + x), convert_uv_range_from_yc48_yuv420p(y0, y2,  _mm256_set1_epi16(UV_OFFSET_x2), yC_UV_L_MA_16_420P, UV_L_RSH_16_420P, yC_YCC, yC_pw_one));
-        }
+            _mm256_storeu_si256((__m256i *)C, convert_uv_range_from_yc48_yuv420p(y0, y2,  _mm256_set1_epi16(UV_OFFSET_x2), yC_UV_L_MA_16_420P, UV_L_RSH_16_420P, yC_YCC, yC_pw_one));
+        });
     }
     _mm256_zeroupper();
 }
 
 void convert_yc48_to_p010_i_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    int x, y, i;
+    int y, i;
     short *dst_Y = (short *)dst[0];
     short *dst_C = (short *)dst[1];
     const void  *pixel = src[0];
-    const short *ycp, *ycpw;
-    short *Y = NULL, *C = NULL;
     const __m256i yC_pw_one = _mm256_set1_epi16(1);
     const __m256i yC_YCC = _mm256_set1_epi32(1<<LSFT_YCC_16);
     const int dst_y_pitch = dst_y_pitch_byte >> 1;
     const int src_y_pitch = src_y_pitch_byte >> 1;
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
     __m256i y0, y1, y2, y3;
-    for (y = y_range.start_src; y < (y_range.start_src + y_range.len); y += 4) {
+    for (y = 0; y < y_range.len; y += 4) {
         for (i = 0; i < 2; i++) {
-            ycp = (short*)pixel + src_y_pitch * (y + i);
-            ycpw= ycp + src_y_pitch*2;
-            Y   = (short*)dst_Y + dst_y_pitch * (y + i);
-            C   = (short*)dst_C + dst_y_pitch * (y + i*2) / 2;
-            for (x = 0; x < width; x += 16, ycp += 48, ycpw += 48) {
+            const int row = y + i;
+            const auto srcRow = (const short *)pixel + src_y_pitch * (y_range.start_src + row) + 3 * left;
+            auto dstRow = dst_Y + dst_y_pitch * (y_range.start_dst + row);
+            auto uv = dst_C + dst_y_pitch * ((y_range.start_dst + y) / 2 + i);
+            csp_yc48_p010<16>(pixels, srcRow, srcRow + 2 * src_y_pitch, dstRow, dstRow + 2 * dst_y_pitch, uv,
+                [&](const short *ycp, const short *ycpw, short *Y, short *Yw, short *C) {
                 y1 = _mm256_loadu_si256((__m256i *)(ycp +  0)); // 128, 0
                 y2 = _mm256_loadu_si256((__m256i *)(ycp + 16)); // 384, 256
                 y3 = _mm256_loadu_si256((__m256i *)(ycp + 32)); // 640, 512
@@ -1867,7 +1871,7 @@ void convert_yc48_to_p010_i_avx2(void **dst, const void **src, int width, int sr
                 gather_y_uv_from_yc48(y1, y2, y3);
                 y0 = y2;
 
-                _mm256_storeu_si256((__m256i *)(Y + x), convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
+                _mm256_storeu_si256((__m256i *)Y, convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
 
                 y1 = _mm256_loadu_si256((__m256i *)(ycpw +  0));
                 y2 = _mm256_loadu_si256((__m256i *)(ycpw + 16));
@@ -1875,30 +1879,30 @@ void convert_yc48_to_p010_i_avx2(void **dst, const void **src, int width, int sr
 
                 gather_y_uv_from_yc48(y1, y2, y3);
 
-                _mm256_storeu_si256((__m256i *)(Y + x + dst_y_pitch*2), convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
+                _mm256_storeu_si256((__m256i *)Yw, convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
 
-                _mm256_storeu_si256((__m256i *)(C + x), convert_uv_range_from_yc48_420i(y0, y2, _mm256_set1_epi16(UV_OFFSET_x1), yC_UV_L_MA_16_420I(i), yC_UV_L_MA_16_420I((i+1)&0x01), UV_L_RSH_16_420I, yC_YCC, yC_pw_one));
-            }
+                _mm256_storeu_si256((__m256i *)C, convert_uv_range_from_yc48_420i(y0, y2, _mm256_set1_epi16(UV_OFFSET_x1), yC_UV_L_MA_16_420I(i), yC_UV_L_MA_16_420I((i+1)&0x01), UV_L_RSH_16_420I, yC_YCC, yC_pw_one));
+            });
         }
     }
     _mm256_zeroupper();
 }
 
 void convert_yc48_to_yuv444_16bit_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
     char *Y_line = (char *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     char *U_line = (char *)dst[1] + dst_y_pitch_byte * y_range.start_dst;
     char *V_line = (char *)dst[2] + dst_y_pitch_byte * y_range.start_dst;
-    char *pixel = (char *)src[0] + src_y_pitch_byte * y_range.start_src;
+    char *pixel = (char *)src[0] + src_y_pitch_byte * y_range.start_src + 6 * left;
     const __m256i yC_pw_one = _mm256_set1_epi16(1);
     const __m256i yC_YCC = _mm256_set1_epi32(1<<LSFT_YCC_16);
     __m256i y1, y2, y3;
     for (int y = 0; y < y_range.len; y++, pixel += src_y_pitch_byte, Y_line += dst_y_pitch_byte, U_line += dst_y_pitch_byte, V_line += dst_y_pitch_byte) {
-        short *Y = (short *)Y_line;
-        short *U = (short *)U_line;
-        short *V = (short *)V_line;
-        short *const ycp_fin = (short *)pixel + width * 3;
-        for (short *ycp = (short *)pixel; ycp < ycp_fin; ycp += 48, Y += 16, U += 16, V += 16) {
+        csp_yc48_444<16, false>(pixels, (short *)pixel, (short *)Y_line, (short *)U_line, (short *)V_line,
+            [&](short *ycp, auto Y, auto U, auto V) {
             y1 = _mm256_loadu_si256((__m256i *)(ycp +  0));
             y2 = _mm256_loadu_si256((__m256i *)(ycp + 16));
             y3 = _mm256_loadu_si256((__m256i *)(ycp + 32));
@@ -1908,24 +1912,24 @@ void convert_yc48_to_yuv444_16bit_avx2(void **dst, const void **src, int width, 
             _mm256_storeu_si256((__m256i *)Y, convert_y_range_from_yc48(y1, yC_Y_L_MA_16, Y_L_RSH_16, yC_YCC, yC_pw_one));
             _mm256_storeu_si256((__m256i *)U, convert_uv_range_from_yc48(y2, _mm256_set1_epi16(UV_OFFSET_x1), yC_UV_L_MA_16_444, UV_L_RSH_16_444, yC_YCC, yC_pw_one));
             _mm256_storeu_si256((__m256i *)V, convert_uv_range_from_yc48(y3, _mm256_set1_epi16(UV_OFFSET_x1), yC_UV_L_MA_16_444, UV_L_RSH_16_444, yC_YCC, yC_pw_one));
-        }
+        });
     }
     _mm256_zeroupper();
 }
 
 void convert_yuv444_16bit_to_yc48_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const auto y_range = thread_y_range(0, height, thread_id, thread_n);
-    char *Y_line = (char *)src[0] + src_y_pitch_byte * y_range.start_src;
-    char *U_line = (char *)src[1] + src_y_pitch_byte * y_range.start_src;
-    char *V_line = (char *)src[2] + src_y_pitch_byte * y_range.start_src;
+    const int left = crop ? crop[0] : 0;
+    const int top = crop ? crop[1] : 0;
+    const int pixels = width - left - (crop ? crop[2] : 0);
+    const auto y_range = thread_y_range(top, height - (crop ? crop[3] : 0), thread_id, thread_n);
+    char *Y_line = (char *)src[0] + src_y_pitch_byte * y_range.start_src + 2 * left;
+    char *U_line = (char *)src[1] + src_y_pitch_byte * y_range.start_src + 2 * left;
+    char *V_line = (char *)src[2] + src_y_pitch_byte * y_range.start_src + 2 * left;
     char *pixel = (char *)dst[0] + dst_y_pitch_byte * y_range.start_dst;
     __m256i y1, y2, y3;
     for (int y = 0; y < y_range.len; y++, pixel += dst_y_pitch_byte, Y_line += src_y_pitch_byte, U_line += src_y_pitch_byte, V_line += src_y_pitch_byte) {
-        short *Y = (short *)Y_line;
-        short *U = (short *)U_line;
-        short *V = (short *)V_line;
-        short *const ycp_fin = (short *)pixel + width * 3;
-        for (short *ycp = (short *)pixel; ycp < ycp_fin; ycp += 48, Y += 16, U += 16, V += 16) {
+        csp_yc48_444<16, true>(pixels, (short *)pixel, (short *)Y_line, (short *)U_line, (short *)V_line,
+            [&](short *ycp, auto Y, auto U, auto V) {
             y1 = _mm256_loadu_si256((__m256i *)(Y));
             y2 = _mm256_loadu_si256((__m256i *)(U));
             y3 = _mm256_loadu_si256((__m256i *)(V));
@@ -1936,7 +1940,7 @@ void convert_yuv444_16bit_to_yc48_avx2(void **dst, const void **src, int width, 
             _mm256_storeu_si256((__m256i *)(ycp +  0), y1);
             _mm256_storeu_si256((__m256i *)(ycp + 16), y2);
             _mm256_storeu_si256((__m256i *)(ycp + 32), y3);
-        }
+        });
     }
 }
 

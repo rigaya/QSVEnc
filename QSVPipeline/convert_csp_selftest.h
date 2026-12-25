@@ -60,9 +60,9 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     const bool subsampled = half || RGY_CSP_CHROMA_FORMAT[simd.csp_from] == RGY_CHROMAFMT_YUV422;
     const bool planarSrc = simd.csp_from != RGY_CSP_NV12 && simd.csp_from != RGY_CSP_P010;
     const int depth = RGY_CSP_BIT_DEPTH[simd.csp_from];
-    const int srcBytes = packed422 || depth > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_from));
+    const int srcBytes = simd.csp_from == RGY_CSP_YC48 ? 6 : packed422 || depth > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_from));
     const int srcPlanes = RGY_CSP_PLANES[simd.csp_from];
-    const int dstBytes = (simd.csp_to == RGY_CSP_VUYA || simd.csp_to == RGY_CSP_Y410) ? 4 : RGY_CSP_BIT_DEPTH[simd.csp_to] > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_to));
+    const int dstBytes = simd.csp_to == RGY_CSP_YC48 ? 6 : (simd.csp_to == RGY_CSP_VUYA || simd.csp_to == RGY_CSP_Y410) ? 4 : RGY_CSP_BIT_DEPTH[simd.csp_to] > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_to));
     const int planes = RGY_CSP_PLANES[simd.csp_to];
     const int width = c.width + c.left + c.right;
     constexpr int outHeight = 36;
@@ -79,9 +79,10 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
         const int samples = width * height / (p && subsampled ? (half && planarSrc ? 4 : 2) : 1);
         input[p].resize(samples * srcBytes + 2 * guard);
         const unsigned mask = (1u << depth) - 1;
-        for (int i = 0; i < samples * (depth == 8 ? srcBytes : 1); i++) {
+        for (int i = 0; i < samples * (depth == 8 ? srcBytes : srcBytes / 2); i++) {
             const unsigned v = i % 17 == 0 ? mask : i % 17 == 1 ? 0 : ((i * 7919u + p * 353u) & mask);
-            if (depth == 8) input[p][guard + i] = (uint8_t)v;
+            if (simd.csp_from == RGY_CSP_YC48) ((int16_t *)(input[p].data() + guard))[i] = (int16_t)((i * 73 % 4097) - (i % 3 ? 2048 : 0));
+            else if (depth == 8) input[p][guard + i] = (uint8_t)v;
             else ((uint16_t *)(input[p].data() + guard))[i] = (uint16_t)v;
         }
         src[p] = input[p].data() + guard;
@@ -109,7 +110,29 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
         cropped[p] = (const uint8_t *)src[p] + (reverse ? c.bottom : y) * (p ? uvPitch : srcPitch) + x * srcBytes;
     }
     int noCrop[4] = {};
-    if (simd.csp_to == RGY_CSP_VUYA) {
+    if (simd.csp_from == RGY_CSP_YC48 || simd.csp_to == RGY_CSP_YC48) {
+        // YC48にはスカラー実装がないので、端数もcropもないSSE2版と比較する。
+        const int aligned = (c.width + 15) & ~15;
+        Output srcAligned, dstAligned;
+        const void *in[3] = {};
+        void *out[3] = {};
+        for (int p = 0; p < srcPlanes; p++) {
+            srcAligned[p].resize(aligned * srcBytes * outHeight);
+            in[p] = srcAligned[p].data();
+            for (int y = 0; y < outHeight; y++)
+                memcpy(srcAligned[p].data() + y * aligned * srcBytes, (const uint8_t *)cropped[p] + y * srcPitch, c.width * srcBytes);
+        }
+        for (int p = 0; p < planes; p++) {
+            dstAligned[p].resize(aligned * dstBytes * outHeight);
+            out[p] = dstAligned[p].data();
+        }
+        scalar->func[field](out, in, aligned, aligned * srcBytes, aligned * srcBytes, aligned * dstBytes, aligned * dstBytes,
+            outHeight, outHeight, 0, 1, noCrop);
+        for (int p = 0; p < planes; p++) {
+            for (int y = 0; y < (p && dstHalf ? outHeight / 2 : outHeight); y++)
+                memcpy(reference[p].data() + guard + y * pitches[0], dstAligned[p].data() + y * aligned * dstBytes, c.width * dstBytes);
+        }
+    } else if (simd.csp_to == RGY_CSP_VUYA) {
         auto dst = (uint8_t *)pointers(reference)[0];
         const int shift = depth - 8;
         for (int y = 0; y < outHeight; y++) {
@@ -184,13 +207,18 @@ static int run() {
         const auto& entry = list[i];
         if (entry.simd == RGY_SIMD::NONE || (available & entry.simd) != entry.simd) continue;
         const auto from = entry.csp_from;
-        if (from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48) continue;
+        const bool yc48 = from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48;
         const bool rgb = packedRGBBytes(from) || packedRGBBytes(entry.csp_to) || entry.csp_to == RGY_CSP_RGB;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
-        const auto scalar = get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
+        auto scalar = get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
+        if (yc48) {
+            for (size_t j = 0; j < count; j++) {
+                if (list[j].csp_from == from && list[j].csp_to == entry.csp_to && list[j].simd == RGY_SIMD::SSE2) scalar = &list[j];
+            }
+        }
         bool ok = scalar != nullptr || rgb || entry.csp_to == RGY_CSP_VUYA;
         for (int field = 0; ok && field < 2; field++) {
-            if (scalar && entry.func[field] == scalar->func[field]) continue;
+            if (!yc48 && scalar && entry.func[field] == scalar->func[field]) continue;
             if (field && entry.func[0] == entry.func[1] && (!scalar || scalar->func[0] == scalar->func[1])) continue;
             auto check = [&](Case c) {
                 if (ok) ok = checkPlanes(entry, scalar, c, field);

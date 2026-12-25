@@ -57,3 +57,42 @@ static RGY_FORCEINLINE void csp_short_444_packed(Dst *dst, const Src *y, const S
         }
     }
 }
+
+// YC48の範囲変換を小幅用に二重実装しないよう、1ブロック未満だけ局所配列で処理する。
+template<int step, bool toYC48, typename T, typename Block>
+static RGY_FORCEINLINE void csp_yc48_444(int width, short *packed, T *y, T *u, T *v, Block block) {
+    csp_simd_loop<step>(width, [&](int x) {
+        block(packed + 3 * x, y + x, u + x, v + x);
+    }, [&]() {
+        alignas(32) short buf[3 * step] = {};
+        alignas(32) T planes[3][step] = {};
+        T *rows[] = { y, u, v };
+        if constexpr (toYC48) {
+            for (int p = 0; p < 3; p++) memcpy(planes[p], rows[p], width * sizeof(T));
+        } else {
+            memcpy(buf, packed, width * 6);
+        }
+        block(buf, planes[0], planes[1], planes[2]);
+        if constexpr (toYC48) {
+            memcpy(packed, buf, width * 6);
+        } else {
+            for (int p = 0; p < 3; p++) memcpy(rows[p], planes[p], width * sizeof(T));
+        }
+    });
+}
+
+template<int step, typename Block>
+static RGY_FORCEINLINE void csp_yc48_p010(int width, const short *a, const short *b, short *y, short *yw, short *uv, Block block) {
+    csp_simd_loop<step>(width, [&](int x) {
+        block(a + 3 * x, b + 3 * x, y + x, yw + x, uv + x);
+    }, [&]() {
+        alignas(32) short src[2][3 * step] = {};
+        alignas(32) short dst[3][step];
+        memcpy(src[0], a, width * 6);
+        memcpy(src[1], b, width * 6);
+        block(src[0], src[1], dst[0], dst[1], dst[2]);
+        memcpy(y, dst[0], width * 2);
+        memcpy(yw, dst[1], width * 2);
+        memcpy(uv, dst[2], width * 2);
+    });
+}
