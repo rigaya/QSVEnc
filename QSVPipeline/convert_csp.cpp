@@ -2431,6 +2431,8 @@ void convert_rgb_to_gbr32_c(void **dst, const void **src, int width, int src_y_p
 #pragma warning (pop)
 
 #if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)
+template<int from, int to, bool expand, bool semi, bool field, bool packed = false>
+void convert_chroma_avx512(void **dst, const void **src, int width, int srcPitch, int uvPitch, int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop);
 template<int inDepth, int outDepth, bool split>
 void convert_nv12_avx512(void **dst, const void **src, int width, int srcPitch, int uvPitch, int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop);
 template<int depth, bool p010, bool uvOnly = false>
@@ -2457,6 +2459,16 @@ void convert_yv12_avx512(void **dst, const void **src, int width, int srcPitch, 
 #define NONE  (RGY_SIMD::NONE)
 
 static const ConvertCSP funcList[] = {
+#if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)
+#define CHROMA_PAIR(full, depth, half, bits, semi) \
+    { full, half, false, { convert_chroma_avx512<depth, bits, false, semi, false>, convert_chroma_avx512<depth, bits, false, semi, true> }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW }, \
+    { half, full, false, { convert_chroma_avx512<bits, depth, true, semi, false>, convert_chroma_avx512<bits, depth, true, semi, true> }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW },
+#define PACKED_444(full, depth, half, bits, semi) \
+    { half, full, false, { convert_chroma_avx512<bits, depth, true, semi, false, true>, convert_chroma_avx512<bits, depth, true, semi, true, true> }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW },
+#include "convert_csp_avx512_pairs.inc"
+#undef PACKED_444
+#undef CHROMA_PAIR
+#endif
 #if !FOR_AUO
     FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_NV12,      false,  copy_nv12_to_nv12_avx2,              copy_nv12_to_nv12_avx2,              AVX2|AVX)
     FUNC_SSE(  RGY_CSP_NV12,      RGY_CSP_NV12,      false,  copy_nv12_to_nv12_sse2,              copy_nv12_to_nv12_sse2,              SSE2 )

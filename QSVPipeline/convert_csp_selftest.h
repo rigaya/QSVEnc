@@ -54,6 +54,85 @@ static void referenceRGB(RGY_CSP from, RGY_CSP to, const void **src, int srcPitc
     }
 }
 
+static bool packed444(RGY_CSP csp) {
+    return csp == RGY_CSP_VUYA || csp == RGY_CSP_Y410;
+}
+
+static bool is444(RGY_CSP csp) {
+    return csp == RGY_CSP_YUV444 || (csp >= RGY_CSP_YUV444_09 && csp <= RGY_CSP_YUV444_16);
+}
+
+static bool is420(RGY_CSP csp) {
+    return csp == RGY_CSP_NV12 || csp == RGY_CSP_P010 || csp == RGY_CSP_YV12
+        || (csp >= RGY_CSP_YV12_09 && csp <= RGY_CSP_YV12_16);
+}
+
+// スカラー版がない組では、出力座標ごとに参照画素とフィールドの重みを求める。
+static void referenceChroma(const ConvertCSP& entry, const void **src, void **dst, int pitch, int uvPitch,
+    const int *outPitch, int w, int h, bool field) {
+    const int from = RGY_CSP_BIT_DEPTH[entry.csp_from], to = RGY_CSP_BIT_DEPTH[entry.csp_to];
+    const bool expand = is420(entry.csp_from);
+    const auto read = [&](int plane, int x, int y) {
+        if (plane && RGY_CSP_PLANES[entry.csp_from] == 2) {
+            x = x * 2 + plane - 1;
+            plane = 1;
+        }
+        const auto row = (const uint8_t *)src[plane] + y * (plane ? uvPitch : pitch);
+        return from == 8 ? (int)row[x] : (int)((const uint16_t *)row)[x];
+    };
+    const auto scale = [&](int sum, int divisor) {
+        const int denom = divisor << from;
+        return (int)std::min<int64_t>((1 << to) - 1, (((int64_t)sum << to) + denom / 2) / denom);
+    };
+    for (int c = 0; c < 3; c++) {
+        const bool packed = c && RGY_CSP_PLANES[entry.csp_to] == 2;
+        for (int y = 0; y < (c && !expand ? h / 2 : h); y++) {
+            const bool single = packed444(entry.csp_to);
+            auto row = (uint8_t *)dst[single ? 0 : packed ? 1 : c] + y * outPitch[!single && c != 0];
+            for (int x = 0; x < (c && !expand ? w / 2 : w); x++) {
+                int val;
+                if (!c) {
+                    val = scale(read(0, x, y), 1);
+                } else if (expand) {
+                    const auto vertical = [&](int col) {
+                        // 各フィールドの先頭と末尾では同一フィールドの端を複製する。
+                        const int line = field ? y / 4 * 2 + y % 2 : y / 2;
+                        const int prev = field ? line - 2 : line - 1;
+                        const int next = field ? line + 2 : line + 1;
+                        const int b = read(c, col, line);
+                        const int a = prev < 0 ? b : read(c, col, prev);
+                        const int d = next >= h / 2 ? b : read(c, col, next);
+                        if (!field) return scale(3 * b + (y % 2 ? d : a), 4);
+                        switch (y % 4) {
+                        case 0: return scale(a + 7 * b, 8);
+                        case 1: return scale(3 * a + 5 * b, 8);
+                        case 2: return scale(5 * b + 3 * d, 8);
+                        default: return scale(7 * b + d, 8);
+                        }
+                    };
+                    val = vertical(x / 2);
+                    if (x % 2 && x + 1 < w) val = (val + vertical(x / 2 + 1) + 1) / 2;
+                } else {
+                    const int first = field ? y / 2 * 4 + y % 2 : 2 * y;
+                    const int a = read(c, 2 * x, first);
+                    const int b = read(c, 2 * x, first + (field ? 2 : 1));
+                    val = field ? scale(y % 2 ? a + 3 * b : 3 * a + b, 4) : scale(a + b, 2);
+                }
+                if (single) {
+                    auto pixel = (uint32_t *)row + x;
+                    if (!c) *pixel = 0;
+                    const int shifts[] = { 10, 0, 20 };
+                    *pixel |= (uint32_t)val << (to == 8 ? (2 - c) * 8 : shifts[c]);
+                    continue;
+                }
+                const int pos = packed ? 2 * x + c - 1 : x;
+                if (to == 8) row[pos] = (uint8_t)val;
+                else ((uint16_t *)row)[pos] = (uint16_t)val;
+            }
+        }
+    }
+}
+
 // 先頭スレッドだけでも次の担当範囲への書き込みを検出できるよう、各担当を独立に検査する。
 static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const Case& c, int field) {
     const bool half = RGY_CSP_CHROMA_FORMAT[simd.csp_from] == RGY_CHROMAFMT_YUV420;
@@ -140,6 +219,8 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
             for (int y = 0; y < (p && dstHalf ? outHeight / 2 : outHeight); y++)
                 memcpy(reference[p].data() + guard + y * pitches[0], dstAligned[p].data() + y * aligned * dstBytes, c.width * dstBytes);
         }
+    } else if (half && packed444(simd.csp_to)) {
+        referenceChroma(simd, cropped, pointers(reference).data(), srcPitch, uvPitch, pitches, c.width, outHeight, field != 0);
     } else if (simd.csp_to == RGY_CSP_VUYA) {
         auto dst = (uint8_t *)pointers(reference)[0];
         const int shift = depth - 8;
@@ -152,6 +233,8 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
                 }
             }
         }
+    } else if ((is444(simd.csp_from) || is444(simd.csp_to)) && (!scalar || (half && outHeight == 2))) {
+        referenceChroma(simd, cropped, pointers(reference).data(), srcPitch, uvPitch, pitches, c.width, outHeight, field != 0);
     } else if (scalar) {
         // YUY2のスカラー版はYの直後にUVを出力する。
         if (packed422) reference[0].resize(reference[0].size() + pitches[1] * outHeight / 2);
@@ -180,7 +263,7 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
             actual[p] = expected[p];
             if (simd.uv_only && p == 0) continue;
             const bool sharedRows = dstHalf && !half && p != 0;
-            const auto range = thread_y_range(0, outHeight >> (half && p != 0), id, c.threads);
+            const auto range = thread_y_range(0, outHeight >> (half && dstHalf && p != 0 ? 1 : 0), id, c.threads);
             const int step = sharedRows ? 2 : 1;
             for (int y = range.start_dst; y < range.start_dst + range.len; y += step) {
                 const int offset = guard + (sharedRows ? y / 2 : y) * pitches[p != 0];
@@ -209,24 +292,26 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
 // 同一の入力を繰り返して計測し、初回を除く5回の中央値を返す。
 static double benchmark(const ConvertCSP& entry, int width, int height) {
     const int pitch = width * (RGY_CSP_BIT_DEPTH[entry.csp_from] > 8 ? 2 : 1);
-    const int outPitch = width * (RGY_CSP_BIT_DEPTH[entry.csp_to] > 8 ? 2 : 1);
+    const int outPitch = width * (packed444(entry.csp_to) ? 4 : RGY_CSP_BIT_DEPTH[entry.csp_to] > 8 ? 2 : 1);
     const int size = pitch * height;
     const int outSize = outPitch * height;
-    const int srcUVPitch = RGY_CSP_PLANES[entry.csp_from] == 3 ? pitch / 2 : pitch;
-    const int dstUVPitch = RGY_CSP_PLANES[entry.csp_to] == 3 ? outPitch / 2 : outPitch;
+    const int srcC = is444(entry.csp_from) ? size : size / 4;
+    const int dstC = packed444(entry.csp_to) ? 0 : is444(entry.csp_to) ? outSize : outSize / 4;
+    const int srcUVPitch = is444(entry.csp_from) || RGY_CSP_PLANES[entry.csp_from] == 2 ? pitch : pitch / 2;
+    const int dstUVPitch = is444(entry.csp_to) || RGY_CSP_PLANES[entry.csp_to] == 2 ? outPitch : outPitch / 2;
     // 4Kは複数面を巡回し、同一フレームのキャッシュ再利用を避ける。
     const int frames = height >= 2160 ? 8 : 1;
-    std::vector<uint8_t> input(size * 3 / 2 * frames, 1), output(outSize * 3 / 2 * frames);
+    std::vector<uint8_t> input((size + 2 * srcC) * frames, 1), output((outSize + 2 * dstC) * frames);
     int crop[4] = {};
     const int loops = std::max(frames, 16000000 / (width * height));
     std::array<double, 5> times;
     for (int i = -1; i < (int)times.size(); i++) {
         const auto start = std::chrono::steady_clock::now();
         for (int j = 0; j < loops; j++) {
-            auto in = input.data() + (j % frames) * size * 3 / 2;
-            auto out = output.data() + (j % frames) * outSize * 3 / 2;
-            const void *src[] = { in, in + size, in + size * 5 / 4 };
-            void *dst[] = { out, out + outSize, out + outSize * 5 / 4 };
+            auto in = input.data() + (j % frames) * (size + 2 * srcC);
+            auto out = output.data() + (j % frames) * (outSize + 2 * dstC);
+            const void *src[] = { in, in + size, in + size + srcC };
+            void *dst[] = { out, out + outSize, out + outSize + dstC };
             entry.func[0](dst, src, width, pitch, srcUVPitch, outPitch, dstUVPitch, height, height, 0, 1, crop);
         }
         if (i >= 0) times[i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / loops;
@@ -263,13 +348,8 @@ static int run(const tstring& options = {}) {
         if ((!input.empty() && _tcsicmp(input.c_str(), RGY_CSP_NAMES[from]))
             || (!output.empty() && _tcsicmp(output.c_str(), RGY_CSP_NAMES[entry.csp_to]))
             || (!simd.empty() && _tcsicmp(simd.c_str(), get_simd_str(entry.simd)))) continue;
-        if (bench) {
-            const auto supported = [](RGY_CSP csp) {
-                return csp == RGY_CSP_NV12 || csp == RGY_CSP_P010 || csp == RGY_CSP_YV12
-                    || (csp >= RGY_CSP_YV12_09 && csp <= RGY_CSP_YV12_16);
-            };
-            if (from == entry.csp_to || !supported(from) || !supported(entry.csp_to)) continue;
-        }
+        const bool resample = (is444(from) && is420(entry.csp_to)) || (is420(from) && (is444(entry.csp_to) || packed444(entry.csp_to)));
+        if (bench && !resample && (from == entry.csp_to || !is420(from) || !is420(entry.csp_to))) continue;
         const bool yc48 = from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48;
         const bool rgb = packedRGBBytes(from) || packedRGBBytes(entry.csp_to) || entry.csp_to == RGY_CSP_RGB;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
@@ -279,7 +359,7 @@ static int run(const tstring& options = {}) {
                 if (list[j].csp_from == from && list[j].csp_to == entry.csp_to && list[j].simd == RGY_SIMD::SSE2) scalar = &list[j];
             }
         }
-        bool ok = scalar != nullptr || rgb || entry.csp_to == RGY_CSP_VUYA;
+        bool ok = scalar != nullptr || resample || rgb || entry.csp_to == RGY_CSP_VUYA;
         for (int field = 0; ok && field < 2; field++) {
             if (!yc48 && scalar && entry.func[field] == scalar->func[field]) continue;
             if (field && entry.func[0] == entry.func[1] && (!scalar || scalar->func[0] == scalar->func[1])) continue;
@@ -290,14 +370,21 @@ static int run(const tstring& options = {}) {
             check({ 1792, 64, 64, 4, 4, 0, 8 });
             check({ 1440, 240, 240, 0, 0, 0, 4 });
             const auto chroma = RGY_CSP_CHROMA_FORMAT[entry.csp_to];
-            const int unit = chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422 ? 2 : 1;
+            const int unit = resample || chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422 ? 2 : 1;
+            if (resample) {
+                if (!field) {
+                    check({ 34, 2, 4, 2, 2, 8, 4, 8, 4, 2 });
+                    check({ 62, 4, 2, 2, 0, 0, 3, 0, 0, 10 });
+                }
+                check({ 66, 0, 0, 0, 0, 0, 4, 0, 0, 8 });
+            }
             for (int w : { unit, 32 - unit, 64 + unit, 128 - unit, 256 + unit }) {
                 check({ w, unit, 2 * unit, 4, 4, 12, 8, 24, 4, 4 });
                 check({ w, 0, 0, 0, 0, 0, 2, 12, 12, 12 });
             }
             for (int w = unit; w <= 130; w += unit) {
                 check({ w, 0, 0, 0, 0, 0, 1 });
-                check({ w, unit, 0, 4, 0, entry.csp_to == RGY_CSP_Y410 ? 4 : 2, 3 });
+                check({ w, unit, 0, 4, 0, packed444(entry.csp_to) ? 4 : 2, 3 });
                 check({ w, 0, 6, 0, 4, 128, 4 });
             }
         }
