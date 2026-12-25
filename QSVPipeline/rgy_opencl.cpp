@@ -2617,6 +2617,17 @@ static bool copyBufferFits(const RGYFrameInfo& plane, uint64_t offset, size_t ro
         && rows - 1 <= (bytes - offset - rowBytes) / plane.pitch[0];
 }
 
+// 幅は画素数、高さはフィールド分離後の行数。pitchの余白やImageの確保幅は含めない。
+static std::pair<int, int> copyPlaneExtent(int srcWidth, int srcHeight, int dstWidth, int dstHeight, const sInputCrop& crop) {
+    const int64_t width = (int64_t)srcWidth - crop.e.left - crop.e.right;
+    const int64_t height = (int64_t)srcHeight - crop.e.up - crop.e.bottom;
+    if (crop.e.left < 0 || crop.e.right < 0 || crop.e.up < 0 || crop.e.bottom < 0
+        || width <= 0 || width > dstWidth || height <= 0 || dstHeight <= 0) {
+        return { 0, 0 };
+    }
+    return { (int)width, std::min((int)height, dstHeight) };
+}
+
 //src/dstで独立にフィールドモードを指定できるコピー。copyPlane()は両者に同じモードを渡すだけの薄いラッパ。
 //フィールド分離/合成(FIELD_TOP/BOTTOM <-> FRAME)では、コピー元とコピー先で1行おき/連続が食い違うため、src/dstを分ける必要がある。
 RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFrameInfo *planeSrcOrg, RGYFrameCopyMode srcMode, RGYFrameCopyMode dstMode, const sInputCrop *planeCrop, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event, const char *perfLabel) {
@@ -2629,7 +2640,8 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
     RGYOpenCLEvent perf_event_local;
     cl_event *event_ptr = (event) ? event->reset_ptr() : (perf_enabled ? perf_event_local.reset_ptr() : nullptr);
 
-    const int pixel_size = RGY_CSP_BIT_DEPTH[planeDstOrg->csp] > 8 ? 2 : 1;
+    const int srcPixelSize = RGY_CSP_BIT_DEPTH[planeSrcOrg->csp] > 8 ? 2 : 1;
+    const int dstPixelSize = RGY_CSP_BIT_DEPTH[planeDstOrg->csp] > 8 ? 2 : 1;
     RGYFrameInfo planeDst = *planeDstOrg;
     RGYFrameInfo planeSrc = *planeSrcOrg;
     const bool dstImage = planeDst.mem_type == RGY_MEM_TYPE_GPU_IMAGE || planeDst.mem_type == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
@@ -2652,15 +2664,18 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
     //image側のみkernelに行間隔を渡して y*2 でアクセスさせる。buffer側はpitchの2倍化で対応済みなので常に1
     const int dstLineStep = (dstImage && dstMode != RGYFrameCopyMode::FRAME) ? 2 : 1;
     const int srcLineStep = (srcImage && srcMode != RGYFrameCopyMode::FRAME) ? 2 : 1;
-    if (planeCrop) {
-        if (planeCrop->e.left < 0 || planeCrop->e.right < 0 || planeCrop->e.up < 0 || planeCrop->e.bottom < 0) {
-            return RGY_ERR_INVALID_PARAM;
-        }
-        src_origin[0] += (size_t)planeCrop->e.left * pixel_size;
-        src_origin[1] += planeCrop->e.up;
+    const auto crop = planeCrop ? *planeCrop : initCrop();
+    const auto [copyWidth, copyHeight] = copyPlaneExtent(planeSrc.width, planeSrc.height, planeDst.width, planeDst.height, crop);
+    // フィールド時も横幅の上限は元の1行分。倍化したpitchは行送りにだけ使う。
+    if (copyWidth <= 0 || (!srcImage && copyWidth + crop.e.left > planeSrcOrg->pitch[0] / srcPixelSize)
+        || (!dstImage && copyWidth > planeDstOrg->pitch[0] / dstPixelSize)) {
+        return RGY_ERR_INVALID_PARAM;
     }
-    //src/dstでモードが異なると高さも異なりうる(例: フィールド分離ではsrcはフレーム高さの半分、dstは分離先の全高)。小さい方に合わせないとはみ出す
-    size_t region[3] = { (size_t)planeSrc.width * pixel_size, (size_t)std::min(planeSrc.height, planeDst.height), 1 };
+    src_origin[0] += (size_t)crop.e.left * (srcImage ? 1 : srcPixelSize);
+    src_origin[1] += (size_t)crop.e.up * srcLineStep;
+    const int srcOffsetX = (int)(src_origin[0] / (srcImage ? 1 : srcPixelSize));
+    const int dstOffsetX = (int)(dst_origin[0] / (dstImage ? 1 : dstPixelSize));
+    const size_t region[3] = { (size_t)copyWidth * (srcImage || dstImage ? 1 : dstPixelSize), (size_t)copyHeight, 1 };
     if (planeSrc.mem_type == RGY_MEM_TYPE_GPU) {
         if (planeDst.mem_type == RGY_MEM_TYPE_GPU) {
             // バッファ間で画素サイズと領域が同一なら、CSPが異なっても単純な2次元コピーでよい。
@@ -2669,17 +2684,6 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                     && planeDst.width == planeSrc.width
                     && planeDst.height == planeSrc.height);
             if (canCopyBufferRect) {
-                // フィールド分離時も横幅の上限は元の1行分。倍化したピッチは行送りにだけ使う。
-                const auto crop = planeCrop ? *planeCrop : initCrop();
-                const int64_t width = (int64_t)planeSrc.width - crop.e.left - crop.e.right;
-                const int64_t height = (int64_t)planeSrc.height - crop.e.up - crop.e.bottom;
-                if (width <= 0 || width > planeDst.width || height <= 0 || planeDst.height <= 0
-                    || width + crop.e.left > planeSrcOrg->pitch[0] / pixel_size
-                    || width > planeDstOrg->pitch[0] / pixel_size) {
-                    return RGY_ERR_INVALID_PARAM;
-                }
-                region[0] = (size_t)width * pixel_size;
-                region[1] = (size_t)std::min<int64_t>(height, planeDst.height);
                 bool copiedByKernel = false;
                 // Intel OpenCLのclEnqueueCopyBufferRectは実効帯域が極めて低い(Arc A380で約20GB/s)ため、
                 // 非重複GPUバッファ間の2Dコピーはuint4整列コピーカーネルを優先使用する。
@@ -2732,11 +2736,11 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                     return RGY_ERR_OPENCL_CRUSH;
                 }
                 RGYWorkSize local(32, 8);
-                RGYWorkSize global(planeSrc.width, (int)region[1]);
+                RGYWorkSize global(copyWidth, copyHeight);
                 auto rgy_err = copyProgram->kernel("kernel_copy_plane").config(queue, local, global, wait_events, event).launch(
-                    (cl_mem)planeDst.ptr[0], planeDst.pitch[0], (int)dst_origin[0] / pixel_size, (int)dst_origin[1], dstLineStep,
-                    (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], (int)src_origin[0] / pixel_size, (int)src_origin[1], srcLineStep,
-                    planeSrc.width, (int)region[1]);
+                    (cl_mem)planeDst.ptr[0], planeDst.pitch[0], dstOffsetX, (int)dst_origin[1], dstLineStep,
+                    (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], srcOffsetX, (int)src_origin[1], srcLineStep,
+                    copyWidth, copyHeight);
                 err = err_rgy_to_cl(rgy_err);
             }
         } else if (planeDst.mem_type == RGY_MEM_TYPE_GPU_IMAGE || planeDst.mem_type == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED) {
@@ -2747,11 +2751,11 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
             }
             // GPU imageへの書き込みはtile形状への依存が強く、B580では16x16が32x8比で26.7%高速。
             RGYWorkSize local(16, 16);
-            RGYWorkSize global(planeSrc.width, (int)region[1]);
+            RGYWorkSize global(copyWidth, copyHeight);
             auto rgy_err = copyProgram->kernel("kernel_copy_plane").config(queue, local, global, wait_events, event).launch(
-                (cl_mem)planeDst.ptr[0], planeDst.pitch[0], (int)dst_origin[0] / pixel_size, (int)dst_origin[1], dstLineStep,
-                (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], (int)src_origin[0] / pixel_size, (int)src_origin[1], srcLineStep,
-                planeSrc.width, (int)region[1]);
+                (cl_mem)planeDst.ptr[0], planeDst.pitch[0], dstOffsetX, (int)dst_origin[1], dstLineStep,
+                (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], srcOffsetX, (int)src_origin[1], srcLineStep,
+                copyWidth, copyHeight);
             err = err_rgy_to_cl(rgy_err);
         } else if (planeDst.mem_type == RGY_MEM_TYPE_CPU
 #if ENCODER_MPP
@@ -2778,24 +2782,22 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                 return RGY_ERR_OPENCL_CRUSH;
             }
             RGYWorkSize local(32, 8);
-            const int dstOffsetX = (int)dst_origin[0] / pixel_size;
             // 出力オフセットが4画素境界なら、bufferへの書き込みを4画素単位にまとめる。
-            RGYWorkSize global((dstOffsetX & 3) == 0 ? (planeSrc.width + 3) / 4 : planeSrc.width, (int)region[1]);
+            RGYWorkSize global((dstOffsetX & 3) == 0 ? divCeil(copyWidth, 4) : copyWidth, copyHeight);
             auto rgy_err = copyProgram->kernel("kernel_copy_plane").config(queue, local, global, wait_events, event).launch(
                 (cl_mem)planeDst.ptr[0], planeDst.pitch[0], dstOffsetX, (int)dst_origin[1], dstLineStep,
-                (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], (int)src_origin[0] / pixel_size, (int)src_origin[1], srcLineStep,
-                planeSrc.width, (int)region[1]);
+                (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], srcOffsetX, (int)src_origin[1], srcLineStep,
+                copyWidth, copyHeight);
             err = err_rgy_to_cl(rgy_err);
         } else if (planeDst.mem_type == RGY_MEM_TYPE_GPU_IMAGE || planeDst.mem_type == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED) {
             //image間の直接コピーは1行おきのアクセスを表現できないため、フィールドが絡む場合はkernel経由に落とす
             if (planeDst.csp == planeSrc.csp && srcMode == RGYFrameCopyMode::FRAME && dstMode == RGYFrameCopyMode::FRAME) {
-                clGetImageInfo((cl_mem)planeDst.ptr[0], CL_IMAGE_WIDTH, sizeof(region[0]), &region[0], nullptr);
                 const auto host_start = rgy_cl_perf_begin(perf_enabled);
                 err = clEnqueueCopyImage(queue.get(), (cl_mem)planeSrc.ptr[0], (cl_mem)planeDst.ptr[0], src_origin, dst_origin, region, wait_count, wait_list, event_ptr);
                 const auto host_time = rgy_cl_perf_end(perf_enabled, host_start);
                 if (perf_enabled && err == CL_SUCCESS) {
                     RGYOpenCLEvent& ev_ref = event ? *event : perf_event_local;
-                    perf_collector.recordCommand("clEnqueueCopyImage", (uint64_t)region[0] * region[1] * region[2] * pixel_size, host_time, ev_ref,
+                    perf_collector.recordCommand("clEnqueueCopyImage", (uint64_t)region[0] * region[1] * region[2] * dstPixelSize, host_time, ev_ref,
                         host_start, host_start + host_time, (uint64_t)(uintptr_t)queue.get());
                 }
             } else {
@@ -2805,11 +2807,11 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                     return RGY_ERR_OPENCL_CRUSH;
                 }
                 RGYWorkSize local(32, 8);
-                RGYWorkSize global(planeSrc.width, (int)region[1]);
+                RGYWorkSize global(copyWidth, copyHeight);
                 auto rgy_err = copyProgram->kernel("kernel_copy_plane").config(queue, local, global, wait_events, event).launch(
-                    (cl_mem)planeDst.ptr[0], planeDst.pitch[0], (int)dst_origin[0] / pixel_size, (int)dst_origin[1], dstLineStep,
-                    (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], (int)src_origin[0] / pixel_size, (int)src_origin[1], srcLineStep,
-                    planeSrc.width, (int)region[1]);
+                    (cl_mem)planeDst.ptr[0], planeDst.pitch[0], dstOffsetX, (int)dst_origin[1], dstLineStep,
+                    (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], srcOffsetX, (int)src_origin[1], srcLineStep,
+                    copyWidth, copyHeight);
                 err = err_rgy_to_cl(rgy_err);
             }
         } else if (planeDst.mem_type == RGY_MEM_TYPE_CPU
@@ -2822,14 +2824,13 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                 CL_LOG(RGY_LOG_ERROR, _T("field copy from OpenCL image to host memory is not supported.\n"));
                 return RGY_ERR_UNSUPPORTED;
             }
-            clGetImageInfo((cl_mem)planeSrc.ptr[0], CL_IMAGE_WIDTH, sizeof(region[0]), &region[0], nullptr);
             const auto host_start = rgy_cl_perf_begin(perf_enabled);
-            err = clEnqueueReadImage(queue.get(), (cl_mem)planeSrc.ptr[0], false, dst_origin,
+            err = clEnqueueReadImage(queue.get(), (cl_mem)planeSrc.ptr[0], false, src_origin,
                 region, planeDst.pitch[0], 0, planeDst.ptr[0], wait_count, wait_list, event_ptr);
             const auto host_time = rgy_cl_perf_end(perf_enabled, host_start);
             if (perf_enabled && err == CL_SUCCESS) {
                 RGYOpenCLEvent& ev_ref = event ? *event : perf_event_local;
-                perf_collector.recordCommand("clEnqueueReadImage", (uint64_t)region[0] * region[1] * region[2] * pixel_size, host_time, ev_ref,
+                perf_collector.recordCommand("clEnqueueReadImage", (uint64_t)region[0] * region[1] * region[2] * dstPixelSize, host_time, ev_ref,
                     host_start, host_start + host_time, (uint64_t)(uintptr_t)queue.get());
             }
         } else {
@@ -2856,14 +2857,13 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
                 CL_LOG(RGY_LOG_ERROR, _T("field copy from host memory to OpenCL image is not supported.\n"));
                 return RGY_ERR_UNSUPPORTED;
             }
-            clGetImageInfo((cl_mem)planeDst.ptr[0], CL_IMAGE_WIDTH, sizeof(region[0]), &region[0], nullptr);
             const auto host_start = rgy_cl_perf_begin(perf_enabled);
-            err = clEnqueueWriteImage(queue.get(), (cl_mem)planeDst.ptr[0], false, src_origin,
-                region, planeSrc.pitch[0], 0, (void *)planeSrc.ptr[0], wait_count, wait_list, event_ptr);
+            err = clEnqueueWriteImage(queue.get(), (cl_mem)planeDst.ptr[0], false, dst_origin,
+                region, planeSrc.pitch[0], 0, planeSrc.ptr[0] + src_origin[1] * planeSrc.pitch[0] + src_origin[0], wait_count, wait_list, event_ptr);
             const auto host_time = rgy_cl_perf_end(perf_enabled, host_start);
             if (perf_enabled && err == CL_SUCCESS) {
                 RGYOpenCLEvent& ev_ref = event ? *event : perf_event_local;
-                perf_collector.recordCommand("clEnqueueWriteImage", (uint64_t)region[0] * region[1] * region[2] * pixel_size, host_time, ev_ref,
+                perf_collector.recordCommand("clEnqueueWriteImage", (uint64_t)region[0] * region[1] * region[2] * dstPixelSize, host_time, ev_ref,
                     host_start, host_start + host_time, (uint64_t)(uintptr_t)queue.get());
             }
         } else if (planeDst.mem_type == RGY_MEM_TYPE_CPU
@@ -3011,16 +3011,22 @@ RGY_ERR RGYOpenCLContext::copyFrameField(RGYFrameInfo *dst, const RGYFrameInfo *
             //フィールドモード側は実効の高さが半分になる。src/dstでモードが異なると高さも異なるので小さい方に合わせる
             const int srcHeight = (srcMode == RGYFrameCopyMode::FRAME) ? planeSrc.height : planeSrc.height >> 1;
             const int dstHeight = (dstMode == RGYFrameCopyMode::FRAME) ? planeDst.height : planeDst.height >> 1;
-            const int copyHeight = std::min(srcHeight, dstHeight);
-            RGYWorkSize global(planeDst.width >> 1, copyHeight);
+            const auto [copyWidth, copyHeight] = copyPlaneExtent(planeSrc.width, srcHeight, planeDst.width, dstHeight, planeCrop);
+            if (copyWidth <= 0 || (copyWidth & 1) || (planeCrop.e.left & 1)) {
+                return RGY_ERR_INVALID_PARAM;
+            }
+            // ワークグループ単位に切り上げられた末尾も、コピー先のUV組数で制限する。
+            const int uvWidth = copyWidth / 2;
+            // planeCropの上端は既に色差行単位。輝度行単位を想定するLOAD側で再度半減させない。
+            const int srcStep = srcMode == RGYFrameCopyMode::FRAME ? 1 : 2;
+            const int srcLine = planeCrop.e.up * srcStep + (srcMode == RGYFrameCopyMode::FIELD_BOTTOM ? 1 : 0);
+            RGYWorkSize global(uvWidth, copyHeight);
             err = copyProgram->kernel("kernel_copy_plane_nv12").config(queue, local, global, wait_events, event).launch(
                 //nv12の色差はkernel側でLOAD/STOREマクロがpitch計算を行うため、行のオフセット(bottom fieldなら1)と行間隔(フィールドなら2)をそのまま渡す
                 (cl_mem)planeDst.ptr[0], planeDst.pitch[0],
                 dstMode == RGYFrameCopyMode::FIELD_BOTTOM ? 1 : 0, dstMode == RGYFrameCopyMode::FRAME ? 1 : 2,
                 (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0],
-                srcMode == RGYFrameCopyMode::FIELD_BOTTOM ? 1 : 0, srcMode == RGYFrameCopyMode::FRAME ? 1 : 2,
-                planeSrc.width >> 1, copyHeight,
-                planeCrop.e.left, planeCrop.e.up);
+                srcLine, srcStep, uvWidth, copyHeight, planeCrop.e.left, 0);
             if (err != RGY_ERR_NONE) {
                 CL_LOG(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromNV12(C)(%s -> %s)): %s.\n"),
                     RGY_CSP_NAMES[planeSrc.csp], RGY_CSP_NAMES[planeDst.csp], get_err_mes(err));

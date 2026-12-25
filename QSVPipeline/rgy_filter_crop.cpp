@@ -127,7 +127,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromNV12(RGYFrameInfo *pOutputFrame, const R
         //LineOffset=0, LineStep=1 はフィールド分離を行わない通常のフレーム単位コピーを意味する(フィールド指定はcopyPlaneField経由でのみ使用)
         auto err = copyProgram->kernel("kernel_copy_plane_nv12").config(queue, local, global, wait_events, event).launch(
             (cl_mem)planeDst.ptr[0], planeDst.pitch[0], 0, 1,
-            (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], 0, 1, planeSrc.width >> 1, planeSrc.height,
+            (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], 0, 1, planeDst.width >> 1, planeDst.height,
             pCropParam->crop.e.left, pCropParam->crop.e.up);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromNV12(C)(%s -> %s)): %s.\n"),
@@ -271,7 +271,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
         auto err = copyProgram->kernel("kernel_copy_plane").config(queue, local, global, wait_events, event).launch(
             (cl_mem)planeDst.ptr[0], planeDst.pitch[0], 0, 0, 1,
             (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], pCropParam->crop.e.left, pCropParam->crop.e.up, 1,
-            planeSrc.width, planeSrc.height);
+            planeDst.width, planeDst.height);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromYV12(Y)(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -307,7 +307,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
             auto err = copyProgram->kernel("kernel_copy_plane").config(queue, local, global, wait_events, event).launch(
                 (cl_mem)planeDst.ptr[0], planeDst.pitch[0], 0, 0, 1,
                 (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], pCropParam->crop.e.left >> 1, pCropParam->crop.e.up >> 1, 1,
-                planeSrc.width, planeSrc.height);
+                planeDst.width, planeDst.height);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromYV12(U)(%s -> %s)): %s.\n"),
                     RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -486,7 +486,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYUV444(RGYFrameInfo *pOutputFrame, const
         auto err = copyProgram->kernel("kernel_copy_plane").config(queue, local, global, wait_events, event).launch(
             (cl_mem)planeDst.ptr[0], planeDst.pitch[0], 0, 0, 1,
             (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], pCropParam->crop.e.left, pCropParam->crop.e.up, 1,
-            planeSrc.width, planeSrc.height);
+            planeDst.width, planeDst.height);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromYUV444(Y)(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -501,7 +501,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYUV444(RGYFrameInfo *pOutputFrame, const
             auto planeDst = getPlane(pOutputFrame, (RGY_PLANE)i);
             auto planeSrc = getPlane(pInputFrame, (RGY_PLANE)i);
             RGYWorkSize local(32, 8);
-            RGYWorkSize global(planeSrc.width, planeSrc.height);
+            RGYWorkSize global(planeDst.width, planeDst.height);
             auto err = (pOutputFrame->csp == RGY_CSP_YUV444_F32)
                 ? copyProgram->kernel("kernel_crop_plane_to_yuv444_f32").config(queue, local, global, wait_events, event).launch(
                     (cl_mem)planeDst.ptr[0], planeDst.pitch[0],
@@ -513,9 +513,9 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYUV444(RGYFrameInfo *pOutputFrame, const
                         (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], planeDst.width, planeDst.height,
                         pCropParam->crop.e.left, pCropParam->crop.e.up)
                     : copyProgram->kernel("kernel_copy_plane").config(queue, local, global, wait_events, event).launch(
-                        (cl_mem)planeDst.ptr[0], planeDst.pitch[0], planeDst.width, planeDst.height, 1,
-                        (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], planeSrc.width, planeSrc.height, 1,
-                        pCropParam->crop.e.left, pCropParam->crop.e.up);
+                        (cl_mem)planeDst.ptr[0], planeDst.pitch[0], 0, 0, 1,
+                        (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], pCropParam->crop.e.left, pCropParam->crop.e.up, 1,
+                        planeDst.width, planeDst.height);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromYUV444(U)(%s -> %s)): %s.\n"),
                     RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
