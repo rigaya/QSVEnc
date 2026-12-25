@@ -13,13 +13,53 @@ struct Case {
     int width, left, right, top, bottom, padding, threads;
 };
 
+static int packedRGBBytes(RGY_CSP csp) {
+    switch (csp) {
+    case RGY_CSP_RGB24: case RGY_CSP_BGR24: case RGY_CSP_BGR24R: return 3;
+    case RGY_CSP_RGB32: case RGY_CSP_BGR32: case RGY_CSP_BGR32R:
+    case RGY_CSP_ARGB32: case RGY_CSP_ABGR32: return 4;
+    default: return 0;
+    }
+}
+
+// スカラー登録がないRGB変換は画素ごとにチャンネル順を検査する。
+static void referenceRGB(RGY_CSP from, RGY_CSP to, const void **src, int srcPitch, void **dst, int dstPitch, int w, int h) {
+    const int in = packedRGBBytes(from);
+    const int out = packedRGBBytes(to);
+    const bool reverse = from == RGY_CSP_BGR24R || from == RGY_CSP_BGR32R;
+    const bool bgr = reverse || from == RGY_CSP_BGR24 || from == RGY_CSP_BGR32 || from == RGY_CSP_ABGR32;
+    const int first = from == RGY_CSP_ARGB32 || from == RGY_CSP_ABGR32;
+    for (int y = 0; y < h; y++) {
+        const int offset = (reverse ? h - 1 - y : y) * srcPitch;
+        for (int x = 0; x < w; x++) {
+            const auto pixel = (const uint8_t *)src[0] + offset + x * in;
+            if (out) {
+                auto d = (uint8_t *)dst[0] + y * dstPitch + x * out;
+                const int r = to == RGY_CSP_BGR24 || to == RGY_CSP_BGR32 ? 0 : 2;
+                d[0] = pixel[r];
+                d[1] = pixel[1];
+                d[2] = pixel[2 - r];
+                if (out == 4) d[3] = in == 4 ? pixel[3] : 0;
+            } else {
+                for (int c = 0; c < 3; c++) {
+                    const int plane = from == RGY_CSP_GBR ? (c + 2) % 3 : c;
+                    ((uint8_t *)dst[c])[y * dstPitch + x] = in ? pixel[first + (bgr ? 2 - c : c)]
+                        : ((const uint8_t *)src[plane])[offset + x];
+                }
+                if (to == RGY_CSP_RGBA) ((uint8_t *)dst[3])[y * dstPitch + x] = pixel[first ? 0 : 3];
+            }
+        }
+    }
+}
+
 // 先頭スレッドだけでも次の担当範囲への書き込みを検出できるよう、各担当を独立に検査する。
-static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP& scalar, const Case& c, int field) {
+static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const Case& c, int field) {
     const bool half = RGY_CSP_CHROMA_FORMAT[simd.csp_from] == RGY_CHROMAFMT_YUV420;
     const bool planarSrc = simd.csp_from != RGY_CSP_NV12 && simd.csp_from != RGY_CSP_P010;
     const int depth = RGY_CSP_BIT_DEPTH[simd.csp_from];
-    const int srcBytes = depth > 8 ? 2 : 1;
-    const int dstBytes = RGY_CSP_BIT_DEPTH[simd.csp_to] > 8 ? 2 : 1;
+    const int srcBytes = depth > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_from));
+    const int srcPlanes = RGY_CSP_PLANES[simd.csp_from];
+    const int dstBytes = RGY_CSP_BIT_DEPTH[simd.csp_to] > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_to));
     const int planes = RGY_CSP_PLANES[simd.csp_to];
     const int width = c.width + c.left + c.right;
     constexpr int outHeight = 36;
@@ -27,44 +67,51 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP& scalar, const 
     const int rowBytes[] = { c.width * dstBytes, c.width * dstBytes / (half && planes == 3 ? 2 : 1) };
     const int pitches[] = { rowBytes[0] + c.padding, rowBytes[1] + c.padding };
     int crop[] = { c.left, c.top, c.right, c.bottom };
-    constexpr int guard = 1024;
+    const int guard = 1024 + 4 * pitches[0];
     constexpr uint8_t sentinel = 0xcd;
     using Buffer = std::vector<uint8_t>;
-    std::array<Buffer, 3> input;
-    const void *src[3] = {};
-    for (int p = 0; p < (planarSrc ? 3 : 2); p++) {
+    std::array<Buffer, 4> input;
+    const void *src[4] = {};
+    for (int p = 0; p < srcPlanes; p++) {
         const int samples = width * height / (p && half ? (planarSrc ? 4 : 2) : 1);
-        input[p].resize(samples * srcBytes + guard);
+        input[p].resize(samples * srcBytes + 2 * guard);
         const unsigned mask = (1u << depth) - 1;
-        for (int i = 0; i < samples; i++) {
+        for (int i = 0; i < samples * (depth == 8 ? srcBytes : 1); i++) {
             const unsigned v = i % 17 == 0 ? mask : i % 17 == 1 ? 0 : ((i * 7919u + p * 353u) & mask);
-            if (srcBytes == 1) input[p][i] = (uint8_t)v;
-            else ((uint16_t *)input[p].data())[i] = (uint16_t)v;
+            if (depth == 8) input[p][guard + i] = (uint8_t)v;
+            else ((uint16_t *)(input[p].data() + guard))[i] = (uint16_t)v;
         }
-        src[p] = input[p].data();
+        src[p] = input[p].data() + guard;
     }
     const auto original = input;
-    using Output = std::array<Buffer, 3>;
+    using Output = std::array<Buffer, 4>;
     Output reference;
     for (int p = 0; p < planes; p++) {
         reference[p].resize(2 * guard + pitches[p != 0] * (p && half ? outHeight / 2 : outHeight));
     }
     auto pointers = [&](Output& out) {
-        return std::array<void *, 3> { out[0].data() + guard, out[1].data() + guard, planes == 3 ? out[2].data() + guard : nullptr };
+        std::array<void *, 4> ptr = {};
+        for (int p = 0; p < planes; p++) ptr[p] = out[p].data() + guard;
+        return ptr;
     };
     // スカラー版のP010入力には左cropをバイト単位で加算する経路がある。
     // 比較側だけ入力位置を先に合わせ、cropなしの変換で期待値を作る。
     const int srcPitch = width * srcBytes;
     const int uvPitch = srcPitch / (half && planarSrc ? 2 : 1);
-    const void *cropped[3] = {};
-    for (int p = 0; p < (planarSrc ? 3 : 2); p++) {
+    const void *cropped[4] = {};
+    for (int p = 0; p < srcPlanes; p++) {
         const int y = p && half ? c.top / 2 : c.top;
         const int x = p && half && planarSrc ? c.left / 2 : c.left;
-        cropped[p] = input[p].data() + y * (p ? uvPitch : srcPitch) + x * srcBytes;
+        const bool reverse = simd.csp_from == RGY_CSP_BGR24R || simd.csp_from == RGY_CSP_BGR32R;
+        cropped[p] = (const uint8_t *)src[p] + (reverse ? c.bottom : y) * (p ? uvPitch : srcPitch) + x * srcBytes;
     }
     int noCrop[4] = {};
-    scalar.func[field](pointers(reference).data(), cropped, c.width, srcPitch, uvPitch, pitches[0], pitches[1],
-        outHeight, outHeight, 0, 1, noCrop);
+    if (scalar) {
+        scalar->func[field](pointers(reference).data(), cropped, c.width, srcPitch, uvPitch, pitches[0], pitches[1],
+            outHeight, outHeight, 0, 1, noCrop);
+    } else {
+        referenceRGB(simd.csp_from, simd.csp_to, cropped, srcPitch, pointers(reference).data(), pitches[0], c.width, outHeight);
+    }
     for (int id = 0; id < c.threads; id++) {
         Output expected, actual;
         for (int p = 0; p < planes; p++) {
@@ -88,8 +135,8 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP& scalar, const 
             const int i = (int)(std::mismatch(expected[p].begin(), expected[p].end(), actual[p].begin()).first - expected[p].begin());
             const int offset = i - guard;
             const int pitch = pitches[p != 0];
-            _ftprintf(stderr, _T("幅=%d crop=%d,%d,%d,%d pitch=%d 担当=%d/%d %s 行=%d 行内バイト=%d 期待=%02x 実際=%02x\n"),
-                width, c.left, c.top, c.right, c.bottom, pitch, id, c.threads, p == 0 ? _T("Y") : planes == 2 ? _T("UV") : p == 1 ? _T("U") : _T("V"), offset / pitch, offset % pitch, expected[p][i], actual[p][i]);
+            _ftprintf(stderr, _T("幅=%d crop=%d,%d,%d,%d pitch=%d 担当=%d/%d 面=%d 行=%d 行内バイト=%d 期待=%02x 実際=%02x\n"),
+                width, c.left, c.top, c.right, c.bottom, pitch, id, c.threads, p, offset / pitch, offset % pitch, expected[p][i], actual[p][i]);
             return false;
         }
     }
@@ -113,15 +160,16 @@ static int run() {
             return csp == RGY_CSP_YUV444 || (csp >= RGY_CSP_YUV444_09 && csp <= RGY_CSP_YUV444_16);
         };
         auto isGBR = [](RGY_CSP csp) { return csp == RGY_CSP_GBR || csp == RGY_CSP_GBR_16; };
-        if (!(is420(from) && is420(entry.csp_to)) && !(is444(from) && is444(entry.csp_to))
+        const bool rgb = packedRGBBytes(from) || packedRGBBytes(entry.csp_to) || entry.csp_to == RGY_CSP_RGB;
+        if (!rgb && !(is420(from) && is420(entry.csp_to)) && !(is444(from) && is444(entry.csp_to))
             && !(isGBR(from) && isGBR(entry.csp_to))) continue;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
         const auto scalar = get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
-        bool ok = scalar != nullptr;
+        bool ok = scalar != nullptr || rgb;
         for (int field = 0; ok && field < 2; field++) {
-            if (field && entry.func[0] == entry.func[1] && scalar->func[0] == scalar->func[1]) continue;
+            if (field && entry.func[0] == entry.func[1] && (!scalar || scalar->func[0] == scalar->func[1])) continue;
             auto check = [&](Case c) {
-                if (ok) ok = checkPlanes(entry, *scalar, c, field);
+                if (ok) ok = checkPlanes(entry, scalar, c, field);
             };
             check({ 1456, 232, 232, 0, 0, 32, 4 });
             check({ 1440, 240, 240, 0, 0, 0, 4 });
