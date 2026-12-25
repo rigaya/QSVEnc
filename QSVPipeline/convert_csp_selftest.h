@@ -18,11 +18,13 @@ static bool check420(const ConvertCSP& simd, const ConvertCSP& scalar, const Cas
     const bool planarSrc = simd.csp_from != RGY_CSP_NV12 && simd.csp_from != RGY_CSP_P010;
     const int depth = RGY_CSP_BIT_DEPTH[simd.csp_from];
     const int srcBytes = depth > 8 ? 2 : 1;
-    const int dstBytes = simd.csp_to == RGY_CSP_P010 ? 2 : 1;
+    const int dstBytes = RGY_CSP_BIT_DEPTH[simd.csp_to] > 8 ? 2 : 1;
+    const int planes = RGY_CSP_PLANES[simd.csp_to];
     const int width = c.width + c.left + c.right;
     constexpr int outHeight = 36;
     const int height = outHeight + c.top + c.bottom;
-    const int pitch = c.width * dstBytes + c.padding;
+    const int rowBytes[] = { c.width * dstBytes, c.width * dstBytes / (planes == 3 ? 2 : 1) };
+    const int pitches[] = { rowBytes[0] + c.padding, rowBytes[1] + c.padding };
     int crop[] = { c.left, c.top, c.right, c.bottom };
     constexpr int guard = 1024;
     constexpr uint8_t sentinel = 0xcd;
@@ -41,36 +43,52 @@ static bool check420(const ConvertCSP& simd, const ConvertCSP& scalar, const Cas
         src[p] = input[p].data();
     }
     const auto original = input;
-    using Output = std::array<Buffer, 2>;
-    Output reference = { Buffer(2 * guard + pitch * outHeight, 0), Buffer(2 * guard + pitch * (outHeight / 2), 0) };
-    auto run = [&](funcConvertCSP func, Output& out, int id, int threads) {
-        void *dst[] = { out[0].data() + guard, out[1].data() + guard };
-        func(dst, src, width, width * srcBytes, width * srcBytes / (planarSrc ? 2 : 1), pitch, pitch, height, outHeight, id, threads, crop);
+    using Output = std::array<Buffer, 3>;
+    Output reference;
+    for (int p = 0; p < planes; p++) {
+        reference[p].resize(2 * guard + pitches[p != 0] * (p ? outHeight / 2 : outHeight));
+    }
+    auto pointers = [&](Output& out) {
+        return std::array<void *, 3> { out[0].data() + guard, out[1].data() + guard, planes == 3 ? out[2].data() + guard : nullptr };
     };
-    run(scalar.func[field], reference, 0, 1);
+    // スカラー版のP010入力には左cropをバイト単位で加算する経路がある。
+    // 比較側だけ入力位置を先に合わせ、cropなしの変換で期待値を作る。
+    const int srcPitch = width * srcBytes;
+    const int uvPitch = srcPitch / (planarSrc ? 2 : 1);
+    const void *cropped[3] = {};
+    for (int p = 0; p < (planarSrc ? 3 : 2); p++) {
+        const int y = p ? c.top / 2 : c.top;
+        const int x = p && planarSrc ? c.left / 2 : c.left;
+        cropped[p] = input[p].data() + y * (p ? uvPitch : srcPitch) + x * srcBytes;
+    }
+    int noCrop[4] = {};
+    scalar.func[field](pointers(reference).data(), cropped, c.width, srcPitch, uvPitch, pitches[0], pitches[1],
+        outHeight, outHeight, 0, 1, noCrop);
     for (int id = 0; id < c.threads; id++) {
         Output expected, actual;
-        for (int p = 0; p < 2; p++) {
+        for (int p = 0; p < planes; p++) {
             expected[p].assign(reference[p].size(), sentinel);
             actual[p] = expected[p];
             if (simd.uv_only && p == 0) continue;
-            const auto range = thread_y_range(0, outHeight >> p, id, c.threads);
+            const auto range = thread_y_range(0, outHeight >> (p != 0), id, c.threads);
             for (int y = range.start_dst; y < range.start_dst + range.len; y++) {
-                const int offset = guard + y * pitch;
-                memcpy(expected[p].data() + offset, reference[p].data() + offset, c.width * dstBytes);
+                const int offset = guard + y * pitches[p != 0];
+                memcpy(expected[p].data() + offset, reference[p].data() + offset, rowBytes[p != 0]);
             }
         }
-        run(simd.func[field], actual, id, c.threads);
+        simd.func[field](pointers(actual).data(), src, width, srcPitch, uvPitch, pitches[0], pitches[1],
+            height, outHeight, id, c.threads, crop);
         if (input != original) {
             _ftprintf(stderr, _T("入力バッファが変更されました。\n"));
             return false;
         }
-        for (int p = 0; p < 2; p++) {
+        for (int p = 0; p < planes; p++) {
             if (expected[p] == actual[p]) continue;
             const int i = (int)(std::mismatch(expected[p].begin(), expected[p].end(), actual[p].begin()).first - expected[p].begin());
             const int offset = i - guard;
+            const int pitch = pitches[p != 0];
             _ftprintf(stderr, _T("幅=%d crop=%d,%d,%d,%d pitch=%d 担当=%d/%d %s 行=%d 行内バイト=%d 期待=%02x 実際=%02x\n"),
-                width, c.left, c.top, c.right, c.bottom, pitch, id, c.threads, p ? _T("UV") : _T("Y"), offset / pitch, offset % pitch, expected[p][i], actual[p][i]);
+                width, c.left, c.top, c.right, c.bottom, pitch, id, c.threads, p == 0 ? _T("Y") : planes == 2 ? _T("UV") : p == 1 ? _T("U") : _T("V"), offset / pitch, offset % pitch, expected[p][i], actual[p][i]);
             return false;
         }
     }
@@ -86,8 +104,11 @@ static int run() {
         const auto& entry = list[i];
         if (entry.simd == RGY_SIMD::NONE || (available & entry.simd) != entry.simd) continue;
         const auto from = entry.csp_from;
-        if (from != RGY_CSP_NV12 && from != RGY_CSP_P010 && from != RGY_CSP_YV12 && !(from >= RGY_CSP_YV12_09 && from <= RGY_CSP_YV12_16)) continue;
-        if (entry.csp_to != RGY_CSP_P010 && entry.csp_to != RGY_CSP_NV12) continue;
+        auto is420 = [](RGY_CSP csp) {
+            return csp == RGY_CSP_NV12 || csp == RGY_CSP_P010 || csp == RGY_CSP_YV12
+                || (csp >= RGY_CSP_YV12_09 && csp <= RGY_CSP_YV12_16);
+        };
+        if (!is420(from) || !is420(entry.csp_to)) continue;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
         const auto scalar = get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
         bool ok = scalar != nullptr;
@@ -109,7 +130,7 @@ static int run() {
         _ftprintf(stderr, _T("%s %s→%s %s%s\n"), ok ? _T("OK") : _T("NG"), RGY_CSP_NAMES[from],
             RGY_CSP_NAMES[entry.csp_to], get_simd_str(entry.simd), entry.uv_only ? _T(" UVのみ") : _T(""));
     }
-    _ftprintf(stderr, _T("420系→NV12/P010 検査=%d 失敗=%d\n"), tested, failed);
+    _ftprintf(stderr, _T("420系 検査=%d 失敗=%d\n"), tested, failed);
     return tested && !failed ? 1 : -1;
 }
 }

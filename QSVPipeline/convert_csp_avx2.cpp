@@ -741,6 +741,15 @@ void RGY_FORCEINLINE copy_y_plane(void *dst, int dst_y_pitch_byte, const void*sr
     }
 }
 
+// 1ブロック未満の幅ではUVの組を個別に分離する。
+template<int depth, typename Src, typename Dst>
+static RGY_FORCEINLINE void split_short_uv(const Src *src, Dst *u, Dst *v, int width) {
+    for (int x = 0; x < width; x++) {
+        u[x] = (Dst)conv_bit_depth_<depth, sizeof(Src) * 8, 0>(src[2 * x]);
+        v[x] = (Dst)conv_bit_depth_<depth, sizeof(Src) * 8, 0>(src[2 * x + 1]);
+    }
+}
+
 void convert_nv12_to_yv12_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     const int crop_left   = crop[0];
     const int crop_up     = crop[1];
@@ -759,10 +768,10 @@ void convert_nv12_to_yv12_avx2(void **dst, const void **src, int width, int src_
     uint8_t *dstUline = (uint8_t *)dst[1] + dst_uv_pitch_byte * uv_range.start_dst;
     uint8_t *dstVline = (uint8_t *)dst[2] + dst_uv_pitch_byte * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcUVline += src_uv_pitch_byte, dstUline += dst_uv_pitch_byte, dstVline += dst_uv_pitch_byte) {
-        const uint8_t *srcUV = srcUVline;
-        uint8_t *dstU = dstUline;
-        uint8_t *dstV = dstVline;
-        for (int x = 0; x < uv_width; x += 32, dstU += 32, dstV += 32, srcUV += 64) {
+        csp_simd_loop<32>(uv_width, [&](int x) {
+            const auto srcUV = srcUVline + 2 * x;
+            auto dstU = dstUline + x;
+            auto dstV = dstVline + x;
             // 64バイト（32バイト*2）をロード
             __m256i uv0 = _mm256_loadu_si256((const __m256i *)(srcUV +  0));  // | 128 |   0 |
             __m256i uv1 = _mm256_loadu_si256((const __m256i *)(srcUV + 32));  // | 384 | 256 |
@@ -780,7 +789,9 @@ void convert_nv12_to_yv12_avx2(void **dst, const void **src, int width, int src_
             // ストア
             _mm256_storeu_si256((__m256i *)dstU, u0);
             _mm256_storeu_si256((__m256i *)dstV, v0);
-        }
+        }, [&]() {
+            split_short_uv<8>(srcUVline, dstUline, dstVline, uv_width);
+        });
     }
     _mm256_zeroupper();
 }
@@ -804,10 +815,10 @@ void convert_p010_to_yv12_avx2(void **dst, const void **src, int width, int src_
     uint8_t *dstUline = (uint8_t *)dst[1] + dst_uv_pitch_byte * uv_range.start_dst;
     uint8_t *dstVline = (uint8_t *)dst[2] + dst_uv_pitch_byte * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcUVline += (src_uv_pitch_byte / 2), dstUline += dst_uv_pitch_byte, dstVline += dst_uv_pitch_byte) {
-        const uint16_t *srcUV = srcUVline;
-        uint8_t *dstU = dstUline;
-        uint8_t *dstV = dstVline;
-        for (int x = 0; x < uv_width; x += 32, dstU += 32, dstV += 32, srcUV += 64) {
+        csp_simd_loop<32>(uv_width, [&](int x) {
+            const auto srcUV = srcUVline + 2 * x;
+            auto dstU = dstUline + x;
+            auto dstV = dstVline + x;
             __m256i uv0 = _mm256_loadu_si256((const __m256i *)(srcUV +  0));  // | 128 |   0 |
             __m256i uv1 = _mm256_loadu_si256((const __m256i *)(srcUV + 16));  // | 384 | 256 |
             __m256i uv2 = _mm256_loadu_si256((const __m256i *)(srcUV + 32));  // | 640 | 512 |
@@ -819,18 +830,19 @@ void convert_p010_to_yv12_avx2(void **dst, const void **src, int width, int src_
             __m256i uv01 = _mm256_packus_epi16(uv0, uv1);  // | 384 | 128 | 256 |   0 |
             __m256i uv23 = _mm256_packus_epi16(uv2, uv3);  // | 896 | 640 | 768 | 512 |
 
-            __m256i u0 = _mm256_packus_epi16( // | 896 | 384 | 640 | 128 | 768 | 256 | 512 |   0 |
-                _mm256_and_si256(uv0, _mm256_set1_epi16(0x00FF)),  // | 384 | 128 | 256 |   0 |
-                _mm256_and_si256(uv1, _mm256_set1_epi16(0x00FF))); // | 896 | 640 | 768 | 512 |
-            __m256i v0 = _mm256_packus_epi16(_mm256_srli_epi16(uv0, 8), _mm256_srli_epi16(uv1, 8));
-
-            alignas(32) int perm[8] = {0, 4, 2, 6, 1, 5, 3, 7};
-            u0 = _mm256_permutevar8x32_epi32(u0, _mm256_load_si256((const __m256i *)perm));
-            v0 = _mm256_permutevar8x32_epi32(v0, _mm256_load_si256((const __m256i *)perm));
+            // 2回のpackで4画素ずつの並びが0,2,4,6,1,3,5,7になるため、元の順に戻す。
+            const auto mask = _mm256_set1_epi16(0x00ff);
+            auto u0 = _mm256_packus_epi16(_mm256_and_si256(uv01, mask), _mm256_and_si256(uv23, mask));
+            auto v0 = _mm256_packus_epi16(_mm256_srli_epi16(uv01, 8), _mm256_srli_epi16(uv23, 8));
+            const auto perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            u0 = _mm256_permutevar8x32_epi32(u0, perm);
+            v0 = _mm256_permutevar8x32_epi32(v0, perm);
 
             _mm256_storeu_si256((__m256i *)dstU, u0);
             _mm256_storeu_si256((__m256i *)dstV, v0);
-        }
+        }, [&]() {
+            split_short_uv<8>(srcUVline, dstUline, dstVline, uv_width);
+        });
     }
 }
 
@@ -854,16 +866,18 @@ void convert_nv12_to_yuv420_high_avx2(void **dst, const void **src, int width, i
     uint16_t *dstUline = (uint16_t *)dst[1] + (dst_uv_pitch_byte / 2) * uv_range.start_dst;
     uint16_t *dstVline = (uint16_t *)dst[2] + (dst_uv_pitch_byte / 2) * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcUVline += src_uv_pitch_byte, dstUline += (dst_uv_pitch_byte / 2), dstVline += (dst_uv_pitch_byte / 2)) {
-        const uint8_t *srcUV = srcUVline;
-        uint16_t *dstU = dstUline;
-        uint16_t *dstV = dstVline;
-        for (int x = 0; x < uv_width; x += 16, dstU += 16, dstV += 16, srcUV += 32) {
+        csp_simd_loop<16>(uv_width, [&](int x) {
+            const auto srcUV = srcUVline + 2 * x;
+            auto dstU = dstUline + x;
+            auto dstV = dstVline + x;
             __m256i uv = _mm256_loadu_si256((const __m256i *)(srcUV));
             __m256i u16 = _mm256_slli_epi16(_mm256_and_si256(uv, _mm256_set1_epi16(0x00FF)), conv_bit_depth_lsft_<out_bit_depth, 8, 0>());
             __m256i v16 = _mm256_slli_epi16(_mm256_srli_epi16(uv, 8),                        conv_bit_depth_lsft_<out_bit_depth, 8, 0>());
             _mm256_storeu_si256((__m256i *)dstU, u16);
             _mm256_storeu_si256((__m256i *)dstV, v16);
-        }
+        }, [&]() {
+            split_short_uv<out_bit_depth>(srcUVline, dstUline, dstVline, uv_width);
+        });
     }
 }
 
@@ -903,10 +917,10 @@ void convert_p010_to_yuv420_high_avx2(void **dst, const void **src, int width, i
     uint16_t *dstUline = (uint16_t *)dst[1] + (dst_uv_pitch_byte / 2) * uv_range.start_dst;
     uint16_t *dstVline = (uint16_t *)dst[2] + (dst_uv_pitch_byte / 2) * uv_range.start_dst;
     for (int y = 0; y < uv_range.len; y++, srcUVline += (src_uv_pitch_byte / 2), dstUline += (dst_uv_pitch_byte / 2), dstVline += (dst_uv_pitch_byte / 2)) {
-        const uint16_t *srcUV = srcUVline;
-        uint16_t *dstU = dstUline;
-        uint16_t *dstV = dstVline;
-        for (int x = 0; x < uv_width; x += 16, dstU += 16, dstV += 16, srcUV += 32) {
+        csp_simd_loop<16>(uv_width, [&](int x) {
+            const auto srcUV = srcUVline + 2 * x;
+            auto dstU = dstUline + x;
+            auto dstV = dstVline + x;
             __m256i uv0 = _mm256_loadu_si256((const __m256i *)(srcUV +  0));
             __m256i uv1 = _mm256_loadu_si256((const __m256i *)(srcUV + 16));
             if (out_bit_depth < 16) {
@@ -926,7 +940,9 @@ void convert_p010_to_yuv420_high_avx2(void **dst, const void **src, int width, i
 
             _mm256_storeu_si256((__m256i *)dstU, u0);
             _mm256_storeu_si256((__m256i *)dstV, v0);
-        }
+        }, [&]() {
+            split_short_uv<out_bit_depth>(srcUVline, dstUline, dstVline, uv_width);
+        });
     }
 }
 
