@@ -209,11 +209,14 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
 // 同一の入力を繰り返して計測し、初回を除く5回の中央値を返す。
 static double benchmark(const ConvertCSP& entry, int width, int height) {
     const int pitch = width * (RGY_CSP_BIT_DEPTH[entry.csp_from] > 8 ? 2 : 1);
-    const int outPitch = width * (entry.csp_to == RGY_CSP_P010 ? 2 : 1);
+    const int outPitch = width * (RGY_CSP_BIT_DEPTH[entry.csp_to] > 8 ? 2 : 1);
     const int size = pitch * height;
+    const int outSize = outPitch * height;
+    const int srcUVPitch = RGY_CSP_PLANES[entry.csp_from] == 3 ? pitch / 2 : pitch;
+    const int dstUVPitch = RGY_CSP_PLANES[entry.csp_to] == 3 ? outPitch / 2 : outPitch;
     // 4Kは複数面を巡回し、同一フレームのキャッシュ再利用を避ける。
     const int frames = height >= 2160 ? 8 : 1;
-    std::vector<uint8_t> input(size * 3 / 2 * frames, 1), output(outPitch * height * 3 / 2 * frames);
+    std::vector<uint8_t> input(size * 3 / 2 * frames, 1), output(outSize * 3 / 2 * frames);
     int crop[4] = {};
     const int loops = std::max(frames, 16000000 / (width * height));
     std::array<double, 5> times;
@@ -221,10 +224,10 @@ static double benchmark(const ConvertCSP& entry, int width, int height) {
         const auto start = std::chrono::steady_clock::now();
         for (int j = 0; j < loops; j++) {
             auto in = input.data() + (j % frames) * size * 3 / 2;
-            auto out = output.data() + (j % frames) * outPitch * height * 3 / 2;
+            auto out = output.data() + (j % frames) * outSize * 3 / 2;
             const void *src[] = { in, in + size, in + size * 5 / 4 };
-            void *dst[] = { out, out + outPitch * height };
-            entry.func[0](dst, src, width, pitch, pitch / 2, outPitch, outPitch, height, height, 0, 1, crop);
+            void *dst[] = { out, out + outSize, out + outSize * 5 / 4 };
+            entry.func[0](dst, src, width, pitch, srcUVPitch, outPitch, dstUVPitch, height, height, 0, 1, crop);
         }
         if (i >= 0) times[i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / loops;
     }
@@ -260,8 +263,13 @@ static int run(const tstring& options = {}) {
         if ((!input.empty() && _tcsicmp(input.c_str(), RGY_CSP_NAMES[from]))
             || (!output.empty() && _tcsicmp(output.c_str(), RGY_CSP_NAMES[entry.csp_to]))
             || (!simd.empty() && _tcsicmp(simd.c_str(), get_simd_str(entry.simd)))) continue;
-        if (bench && (entry.uv_only || (from != RGY_CSP_YV12 && !(from >= RGY_CSP_YV12_09 && from <= RGY_CSP_YV12_16))
-            || (entry.csp_to != RGY_CSP_NV12 && entry.csp_to != RGY_CSP_P010))) continue;
+        if (bench) {
+            const auto supported = [](RGY_CSP csp) {
+                return csp == RGY_CSP_NV12 || csp == RGY_CSP_P010 || csp == RGY_CSP_YV12
+                    || (csp >= RGY_CSP_YV12_09 && csp <= RGY_CSP_YV12_16);
+            };
+            if (from == entry.csp_to || !supported(from) || !supported(entry.csp_to)) continue;
+        }
         const bool yc48 = from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48;
         const bool rgb = packedRGBBytes(from) || packedRGBBytes(entry.csp_to) || entry.csp_to == RGY_CSP_RGB;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。

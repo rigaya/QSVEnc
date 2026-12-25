@@ -96,3 +96,12 @@ static RGY_FORCEINLINE void csp_yc48_p010(int width, const short *a, const short
         memcpy(uv, dst[2], width * 2);
     });
 }
+
+// 1ブロック未満の幅ではUVの組を個別に分離する。
+template<int depth, typename Src, typename Dst>
+static RGY_FORCEINLINE void split_short_uv(const Src *src, Dst *u, Dst *v, int width) {
+    for (int x = 0; x < width; x++) {
+        u[x] = (Dst)conv_bit_depth_<depth, sizeof(Src) * 8, 0>(src[2 * x]);
+        v[x] = (Dst)conv_bit_depth_<depth, sizeof(Src) * 8, 0>(src[2 * x + 1]);
+    }
+}

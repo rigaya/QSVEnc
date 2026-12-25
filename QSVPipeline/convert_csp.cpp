@@ -70,11 +70,13 @@ void convert_p010_to_yuv420_16_avx2(void **dst, const void **src, int width, int
 void convert_p010_to_yuv420_14_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void convert_p010_to_yuv420_12_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void convert_p010_to_yuv420_10_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
+void convert_p010_to_yuv420_09_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 
 void convert_nv12_to_yuv420_16_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void convert_nv12_to_yuv420_14_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void convert_nv12_to_yuv420_12_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void convert_nv12_to_yuv420_10_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
+void convert_nv12_to_yuv420_09_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 
 void convert_rgb24_to_rgb_ssse3(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void convert_bgr24_to_rgb_ssse3(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
@@ -452,6 +454,10 @@ void convert_nv12_to_yuv420_10_c(void **dst, const void **src, int width, int sr
     convert_nv12_to_yv12_c_base<uint8_t, 8, uint16_t, 10, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
 
+void convert_nv12_to_yuv420_09_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
+    convert_nv12_to_yv12_c_base<uint8_t, 8, uint16_t, 9, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
+}
+
 void convert_p010_to_yv12_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     convert_nv12_to_yv12_c_base<uint16_t, 16, uint8_t, 8, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
@@ -470,6 +476,13 @@ void convert_p010_to_yuv420_12_c(void **dst, const void **src, int width, int sr
 
 void convert_p010_to_yuv420_10_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     convert_nv12_to_yv12_c_base<uint16_t, 16, uint16_t, 10, false>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
+}
+
+void convert_p010_to_yuv420_09_c(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
+    // 既存のスカラー実装は左端をバイト単位で加算するため、先に画素単位で合わせる。
+    const void *planes[] = { (const uint16_t *)src[0] + crop[0], (const uint16_t *)src[1] + crop[0] };
+    int adjusted[] = { 0, crop[1], crop[2], crop[3] };
+    convert_nv12_to_yv12_c_base<uint16_t, 16, uint16_t, 9, false>(dst, planes, width - crop[0], src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, adjusted);
 }
 
 template<typename Tin, int in_bit_depth, typename Tout, int out_bit_depth, bool uv_only>
@@ -2418,14 +2431,16 @@ void convert_rgb_to_gbr32_c(void **dst, const void **src, int width, int src_y_p
 #pragma warning (pop)
 
 #if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)
-template<int depth, bool p010>
+template<int inDepth, int outDepth, bool split>
+void convert_nv12_avx512(void **dst, const void **src, int width, int srcPitch, int uvPitch, int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop);
+template<int depth, bool p010, bool uvOnly = false>
 void convert_yv12_avx512(void **dst, const void **src, int width, int srcPitch, int uvPitch, int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop);
-#define FUNC_AVX512(from, to, depth, p010) { from, to, false, { convert_yv12_avx512<depth, p010>, convert_yv12_avx512<depth, p010> }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW },
+#define FUNC_AVX512(from, to, uv, ...) { from, to, uv, { __VA_ARGS__, __VA_ARGS__ }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW },
 #define FUNC_AVX2(from, to, uv_only, funcp, funci, simd) { from, to, uv_only, { funcp, funci }, simd },
 #define FUNC_AVX(from, to, uv_only, funcp, funci, simd) { from, to, uv_only, { funcp, funci }, simd },
 #define FUNC_SSE(from, to, uv_only, funcp, funci, simd) { from, to, uv_only, { funcp, funci }, simd },
 #else
-#define FUNC_AVX512(from, to, depth, p010)
+#define FUNC_AVX512(from, to, uv, ...)
 #define FUNC_AVX2(from, to, uv_only, funcp, funci, simd)
 #define FUNC_AVX(from, to, uv_only, funcp, funci, simd)
 #define FUNC_SSE(from, to, uv_only, funcp, funci, simd)
@@ -2449,8 +2464,10 @@ static const ConvertCSP funcList[] = {
     FUNC_AVX2( RGY_CSP_P010,      RGY_CSP_P010,      false,  copy_p010_to_p010_avx2,              copy_p010_to_p010_avx2,              AVX2|AVX)
     FUNC_SSE(  RGY_CSP_P010,      RGY_CSP_P010,      false,  copy_p010_to_p010_sse2,              copy_p010_to_p010_sse2,              SSE2 )
     FUNC__C_(  RGY_CSP_P010,      RGY_CSP_P010,      false,  copy_p010_to_p010_c,                 copy_p010_to_p010_c,                 NONE)
+    FUNC_AVX512(RGY_CSP_NV12, RGY_CSP_P010, false, convert_nv12_avx512<8, 16, false>)
     FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_P010,      false,  copy_nv12_to_p010_avx2,              copy_nv12_to_p010_avx2,              AVX2|AVX)
     FUNC__C_(  RGY_CSP_NV12,      RGY_CSP_P010,      false,  copy_nv12_to_p010_c,                 copy_nv12_to_p010_c,                 NONE)
+    FUNC_AVX512(RGY_CSP_P010, RGY_CSP_NV12, false, convert_nv12_avx512<16, 8, false>)
     FUNC_AVX2( RGY_CSP_P010,      RGY_CSP_NV12,      false,  copy_p010_to_nv12_avx2,              copy_p010_to_nv12_avx2,              AVX2|AVX)
     FUNC__C_(  RGY_CSP_P010,      RGY_CSP_NV12,      false,  copy_p010_to_nv12_c,                 copy_p010_to_nv12_c,                 NONE)
 #endif
@@ -2465,12 +2482,13 @@ static const ConvertCSP funcList[] = {
     FUNC__C_(  RGY_CSP_UYVY,      RGY_CSP_YUV444,    false,  convert_uyvy_to_yuv444,              convert_uyvy_to_yuv444,              NONE )
 #endif
 #if ENABLE_AVSW_READER || ENABLE_AVI_READER || ENABLE_AVISYNTH_READER || ENABLE_VAPOURSYNTH_READER || ENABLE_AVI_READER || ENABLE_RAW_READER
-    FUNC_AVX512(RGY_CSP_YV12, RGY_CSP_NV12, 8, false)
+    FUNC_AVX512(RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_avx512<8, false>)
     FUNC_AVX2( RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_avx2,     convert_yv12_to_nv12_avx2,     AVX2|AVX)
     FUNC_AVX(  RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_avx,      convert_yv12_to_nv12_avx,      AVX )
     FUNC_SSE(  RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_sse2,     convert_yv12_to_nv12_sse2,     SSE2 )
     FUNC__C_(  RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_c,        convert_yv12_to_nv12_c,        NONE )
     FUNC__C_(  RGY_CSP_YV12, RGY_CSP_YUV444, false, convert_yv12_p_to_yuv444,    convert_yv12_i_to_yuv444,      NONE )
+    FUNC_AVX512(RGY_CSP_YV12, RGY_CSP_NV12, true, convert_yv12_avx512<8, false, true>)
     FUNC_AVX2( RGY_CSP_YV12, RGY_CSP_NV12, true,  convert_uv_yv12_to_nv12_avx2,  convert_uv_yv12_to_nv12_avx2,  AVX2|AVX )
     FUNC_AVX(  RGY_CSP_YV12, RGY_CSP_NV12, true,  convert_uv_yv12_to_nv12_avx,   convert_uv_yv12_to_nv12_avx,   AVX )
     FUNC_SSE(  RGY_CSP_YV12, RGY_CSP_NV12, true,  convert_uv_yv12_to_nv12_sse2,  convert_uv_yv12_to_nv12_sse2,  SSE2 )
@@ -2563,73 +2581,89 @@ static const ConvertCSP funcList[] = {
     FUNC_AVX2( RGY_CSP_BGR24R, RGY_CSP_BGR24, false, convert_bgr24r_to_bgr24_avx2,     convert_bgr24r_to_bgr24_avx2,     AVX2|AVX)
     FUNC_SSE(  RGY_CSP_BGR24R, RGY_CSP_BGR24, false, convert_bgr24r_to_bgr24_sse2,     convert_bgr24r_to_bgr24_sse2,     SSE2 )
 
-    FUNC_AVX512(RGY_CSP_YV12, RGY_CSP_P010, 8, true)
+    FUNC_AVX512(RGY_CSP_YV12, RGY_CSP_P010, false, convert_yv12_avx512<8, true>)
     FUNC_AVX2( RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010_avx2,           convert_yv12_to_p010_avx2,    AVX2|AVX )
     FUNC_AVX(  RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010_avx,            convert_yv12_to_p010_avx,     AVX )
     FUNC_SSE(  RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010_sse2,           convert_yv12_to_p010_sse2,    SSE2 )
     FUNC__C_(  RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010,                convert_yv12_to_p010,         NONE )
     FUNC__C_(  RGY_CSP_YV12,      RGY_CSP_YUV444_16, false, convert_yv12_p_to_yuv444_16bit,      convert_yv12_i_to_yuv444_16bit, NONE )
-    FUNC_AVX512(RGY_CSP_YV12_16, RGY_CSP_NV12, 16, false)
+    FUNC_AVX512(RGY_CSP_YV12_16, RGY_CSP_NV12, false, convert_yv12_avx512<16, false>)
     FUNC_AVX2( RGY_CSP_YV12_16,   RGY_CSP_NV12,      false, convert_yv12_16_to_nv12_avx2,        convert_yv12_16_to_nv12_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_16,   RGY_CSP_NV12,      false, convert_yv12_16_to_nv12_sse2,        convert_yv12_16_to_nv12_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_NV12,      false, convert_yv12_16_to_nv12_c,           convert_yv12_16_to_nv12_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_14, RGY_CSP_NV12, 14, false)
+    FUNC_AVX512(RGY_CSP_YV12_14, RGY_CSP_NV12, false, convert_yv12_avx512<14, false>)
     FUNC_AVX2( RGY_CSP_YV12_14,   RGY_CSP_NV12,      false, convert_yv12_14_to_nv12_avx2,        convert_yv12_14_to_nv12_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_14,   RGY_CSP_NV12,      false, convert_yv12_14_to_nv12_sse2,        convert_yv12_14_to_nv12_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_14,   RGY_CSP_NV12,      false, convert_yv12_14_to_nv12_c,           convert_yv12_14_to_nv12_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_12, RGY_CSP_NV12, 12, false)
+    FUNC_AVX512(RGY_CSP_YV12_12, RGY_CSP_NV12, false, convert_yv12_avx512<12, false>)
     FUNC_AVX2( RGY_CSP_YV12_12,   RGY_CSP_NV12,      false, convert_yv12_12_to_nv12_avx2,        convert_yv12_12_to_nv12_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_12,   RGY_CSP_NV12,      false, convert_yv12_12_to_nv12_sse2,        convert_yv12_12_to_nv12_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_12,   RGY_CSP_NV12,      false, convert_yv12_12_to_nv12_c,           convert_yv12_12_to_nv12_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_10, RGY_CSP_NV12, 10, false)
+    FUNC_AVX512(RGY_CSP_YV12_10, RGY_CSP_NV12, false, convert_yv12_avx512<10, false>)
     FUNC_AVX2( RGY_CSP_YV12_10,   RGY_CSP_NV12,      false, convert_yv12_10_to_nv12_avx2,        convert_yv12_10_to_nv12_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_10,   RGY_CSP_NV12,      false, convert_yv12_10_to_nv12_sse2,        convert_yv12_10_to_nv12_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_10,   RGY_CSP_NV12,      false, convert_yv12_10_to_nv12_c,           convert_yv12_10_to_nv12_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_09, RGY_CSP_NV12, 9, false)
+    FUNC_AVX512(RGY_CSP_YV12_09, RGY_CSP_NV12, false, convert_yv12_avx512<9, false>)
     FUNC_AVX2( RGY_CSP_YV12_09,   RGY_CSP_NV12,      false, convert_yv12_09_to_nv12_avx2,        convert_yv12_09_to_nv12_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_09,   RGY_CSP_NV12,      false, convert_yv12_09_to_nv12_sse2,        convert_yv12_09_to_nv12_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_09,   RGY_CSP_NV12,      false, convert_yv12_09_to_nv12_c,           convert_yv12_09_to_nv12_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_16, RGY_CSP_P010, 16, true)
+    FUNC_AVX512(RGY_CSP_YV12_16, RGY_CSP_P010, false, convert_yv12_avx512<16, true>)
     FUNC_AVX2( RGY_CSP_YV12_16,   RGY_CSP_P010,      false, convert_yv12_16_to_p010_avx2,        convert_yv12_16_to_p010_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_16,   RGY_CSP_P010,      false, convert_yv12_16_to_p010_sse2,        convert_yv12_16_to_p010_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_P010,      false, convert_yv12_16_to_p010_c,           convert_yv12_16_to_p010_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_14, RGY_CSP_P010, 14, true)
+    FUNC_AVX512(RGY_CSP_YV12_14, RGY_CSP_P010, false, convert_yv12_avx512<14, true>)
     FUNC_AVX2( RGY_CSP_YV12_14,   RGY_CSP_P010,      false, convert_yv12_14_to_p010_avx2,        convert_yv12_14_to_p010_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_14,   RGY_CSP_P010,      false, convert_yv12_14_to_p010_sse2,        convert_yv12_14_to_p010_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_14,   RGY_CSP_P010,      false, convert_yv12_14_to_p010_c,           convert_yv12_14_to_p010_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_12, RGY_CSP_P010, 12, true)
+    FUNC_AVX512(RGY_CSP_YV12_12, RGY_CSP_P010, false, convert_yv12_avx512<12, true>)
     FUNC_AVX2( RGY_CSP_YV12_12,   RGY_CSP_P010,      false, convert_yv12_12_to_p010_avx2,        convert_yv12_12_to_p010_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_12,   RGY_CSP_P010,      false, convert_yv12_12_to_p010_sse2,        convert_yv12_12_to_p010_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_12,   RGY_CSP_P010,      false, convert_yv12_12_to_p010_c,           convert_yv12_12_to_p010_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_10, RGY_CSP_P010, 10, true)
+    FUNC_AVX512(RGY_CSP_YV12_10, RGY_CSP_P010, false, convert_yv12_avx512<10, true>)
     FUNC_AVX2( RGY_CSP_YV12_10,   RGY_CSP_P010,      false, convert_yv12_10_to_p010_avx2,        convert_yv12_10_to_p010_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_10,   RGY_CSP_P010,      false, convert_yv12_10_to_p010_sse2,        convert_yv12_10_to_p010_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_10,   RGY_CSP_P010,      false, convert_yv12_10_to_p010_c,           convert_yv12_10_to_p010_c,    NONE )
-    FUNC_AVX512(RGY_CSP_YV12_09, RGY_CSP_P010, 9, true)
+    FUNC_AVX512(RGY_CSP_YV12_09, RGY_CSP_P010, false, convert_yv12_avx512<9, true>)
     FUNC_AVX2( RGY_CSP_YV12_09,   RGY_CSP_P010,      false, convert_yv12_09_to_p010_avx2,        convert_yv12_09_to_p010_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YV12_09,   RGY_CSP_P010,      false, convert_yv12_09_to_p010_sse2,        convert_yv12_09_to_p010_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_YV12_09,   RGY_CSP_P010,      false, convert_yv12_09_to_p010_c,           convert_yv12_09_to_p010_c,    NONE )
 
+    FUNC_AVX512(RGY_CSP_NV12, RGY_CSP_YV12, false, convert_nv12_avx512<8, 8, true>)
     FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_YV12,      false, convert_nv12_to_yv12_avx2,      convert_nv12_to_yv12_avx2,      AVX2|AVX )
     FUNC__C_(  RGY_CSP_NV12,      RGY_CSP_YV12,      false, convert_nv12_to_yv12_c,         convert_nv12_to_yv12_c,         NONE )
+    FUNC_AVX512(RGY_CSP_NV12, RGY_CSP_YV12_16, false, convert_nv12_avx512<8, 16, true>)
     FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_YV12_16,   false, convert_nv12_to_yuv420_16_avx2, convert_nv12_to_yuv420_16_avx2, AVX2|AVX )
     FUNC__C_(  RGY_CSP_NV12,      RGY_CSP_YV12_16,   false, convert_nv12_to_yuv420_16_c,    convert_nv12_to_yuv420_16_c,    NONE )
+    FUNC_AVX512(RGY_CSP_NV12, RGY_CSP_YV12_14, false, convert_nv12_avx512<8, 14, true>)
     FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_YV12_14,   false, convert_nv12_to_yuv420_14_avx2, convert_nv12_to_yuv420_14_avx2, AVX2|AVX )
     FUNC__C_(  RGY_CSP_NV12,      RGY_CSP_YV12_14,   false, convert_nv12_to_yuv420_14_c,    convert_nv12_to_yuv420_14_c,    NONE )
+    FUNC_AVX512(RGY_CSP_NV12, RGY_CSP_YV12_12, false, convert_nv12_avx512<8, 12, true>)
     FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_YV12_12,   false, convert_nv12_to_yuv420_12_avx2, convert_nv12_to_yuv420_12_avx2, AVX2|AVX )
     FUNC__C_(  RGY_CSP_NV12,      RGY_CSP_YV12_12,   false, convert_nv12_to_yuv420_12_c,    convert_nv12_to_yuv420_12_c,    NONE )
+    FUNC_AVX512(RGY_CSP_NV12, RGY_CSP_YV12_10, false, convert_nv12_avx512<8, 10, true>)
     FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_YV12_10,   false, convert_nv12_to_yuv420_10_avx2, convert_nv12_to_yuv420_10_avx2, AVX2|AVX )
     FUNC__C_(  RGY_CSP_NV12,      RGY_CSP_YV12_10,   false, convert_nv12_to_yuv420_10_c,    convert_nv12_to_yuv420_10_c,    NONE )
+    FUNC_AVX512(RGY_CSP_NV12, RGY_CSP_YV12_09, false, convert_nv12_avx512<8, 9, true>)
+    FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_YV12_09,   false, convert_nv12_to_yuv420_09_avx2, convert_nv12_to_yuv420_09_avx2, AVX2|AVX )
+    FUNC__C_(  RGY_CSP_NV12,      RGY_CSP_YV12_09,   false, convert_nv12_to_yuv420_09_c,    convert_nv12_to_yuv420_09_c,    NONE )
+    FUNC_AVX512(RGY_CSP_P010, RGY_CSP_YV12, false, convert_nv12_avx512<16, 8, true>)
     FUNC_AVX2( RGY_CSP_P010,      RGY_CSP_YV12,      false, convert_p010_to_yv12_avx2,      convert_p010_to_yv12_avx2,      AVX2|AVX ) 
     FUNC__C_(  RGY_CSP_P010,      RGY_CSP_YV12,      false, convert_p010_to_yv12_c,         convert_p010_to_yv12_c,         NONE )
+    FUNC_AVX512(RGY_CSP_P010, RGY_CSP_YV12_16, false, convert_nv12_avx512<16, 16, true>)
     FUNC_AVX2( RGY_CSP_P010,      RGY_CSP_YV12_16,   false, convert_p010_to_yuv420_16_avx2, convert_p010_to_yuv420_16_avx2, AVX2|AVX )
     FUNC__C_(  RGY_CSP_P010,      RGY_CSP_YV12_16,   false, convert_p010_to_yuv420_16_c,    convert_p010_to_yuv420_16_c,    NONE )
+    FUNC_AVX512(RGY_CSP_P010, RGY_CSP_YV12_14, false, convert_nv12_avx512<16, 14, true>)
     FUNC_AVX2( RGY_CSP_P010,      RGY_CSP_YV12_14,   false, convert_p010_to_yuv420_14_avx2, convert_p010_to_yuv420_14_avx2, AVX2|AVX )
     FUNC__C_(  RGY_CSP_P010,      RGY_CSP_YV12_14,   false, convert_p010_to_yuv420_14_c,    convert_p010_to_yuv420_14_c,    NONE )
+    FUNC_AVX512(RGY_CSP_P010, RGY_CSP_YV12_12, false, convert_nv12_avx512<16, 12, true>)
     FUNC_AVX2( RGY_CSP_P010,      RGY_CSP_YV12_12,   false, convert_p010_to_yuv420_12_avx2, convert_p010_to_yuv420_12_avx2, AVX2|AVX )
     FUNC__C_(  RGY_CSP_P010,      RGY_CSP_YV12_12,   false, convert_p010_to_yuv420_12_c,    convert_p010_to_yuv420_12_c,    NONE )
+    FUNC_AVX512(RGY_CSP_P010, RGY_CSP_YV12_10, false, convert_nv12_avx512<16, 10, true>)
     FUNC_AVX2( RGY_CSP_P010,      RGY_CSP_YV12_10,   false, convert_p010_to_yuv420_10_avx2, convert_p010_to_yuv420_10_avx2, AVX2|AVX )
     FUNC__C_(  RGY_CSP_P010,      RGY_CSP_YV12_10,   false, convert_p010_to_yuv420_10_c,    convert_p010_to_yuv420_10_c,    NONE )
+    FUNC_AVX512(RGY_CSP_P010, RGY_CSP_YV12_09, false, convert_nv12_avx512<16, 9, true>)
+    FUNC_AVX2( RGY_CSP_P010,      RGY_CSP_YV12_09,   false, convert_p010_to_yuv420_09_avx2, convert_p010_to_yuv420_09_avx2, AVX2|AVX )
+    FUNC__C_(  RGY_CSP_P010,      RGY_CSP_YV12_09,   false, convert_p010_to_yuv420_09_c,    convert_p010_to_yuv420_09_c,    NONE )
 
     FUNC__C_(  RGY_CSP_YV12,      RGY_CSP_YV12,      false, convert_yv12_to_yv12_c,              convert_yv12_to_yv12_c,              NONE )
     FUNC__C_(  RGY_CSP_YV12,      RGY_CSP_YV12_16,   false, convert_yv12_to_yuv420_16_c,         convert_yv12_to_yuv420_16_c,         NONE )
