@@ -741,7 +741,7 @@ static int parse_one_nnedi_param(VppNnedi& nnedi, const tstring& param_arg, cons
         return 0;
     }
     if (param_arg == _T("prec")) {
-#if ENCODER_QSV
+#if ENCODER_QSV || ENCODER_VCEENC
         if (allowFieldPlanes) {
             int value = 0;
             if (!get_list_value(list_vpp_fp_prec, param_val.c_str(), &value)) {
@@ -861,8 +861,8 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
             for (size_t ielem = 0; ielem < _countof(paramsResizeBicubic); ielem++) {
                 paramList.push_back(paramsResizeBicubic[ielem]);
             }
-            // 無効なlibplaceboの候補は除き、共通のalgoだけは残す。
             for (size_t ielem = 0; ielem < _countof(paramsResizeLibPlacebo); ielem++) {
+                // libplacebo無効時はalgoだけを候補に残す。
                 if (ENABLE_LIBPLACEBO || std::string(paramsResizeLibPlacebo[ielem]) == "algo") {
                     paramList.push_back(paramsResizeLibPlacebo[ielem]);
                 }
@@ -6195,7 +6195,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
 
         const auto paramList = std::vector<std::string>{
             "enable", "model", "modelfile", "provider", "device",
-#if ENCODER_NVENC
+#if ENCODER_NVENC || ENCODER_MPP
             "interop",
 #endif
             "precision",
@@ -6237,7 +6237,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     vpp->onnx.device = touppercase(param_val);
                     continue;
                 }
-#if ENCODER_NVENC
+#if ENCODER_NVENC || ENCODER_MPP
                 if (param_arg == _T("interop")) {
                     const tstring v = tolowercase(param_val);
                     if (v == _T("auto") || v == _T("ocl") || v == _T("host")) {
@@ -14458,7 +14458,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             ADD_LST(_T("nsize"), nnedi.nsize, list_vpp_nnedi_nsize);
             ADD_LST(_T("nns"), nnedi.nns, list_vpp_nnedi_nns);
             ADD_LST(_T("quality"), nnedi.quality, list_vpp_nnedi_quality);
-#if ENCODER_QSV
+#if ENCODER_QSV || ENCODER_VCEENC
             ADD_LST(_T("prec"), nnedi.precision, list_vpp_fp_prec);
 #endif
             ADD_NUM(_T("prescreen"), nnedi.prescreen);
@@ -15083,7 +15083,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
                 tmp << _T(",model=") << param->onnx.modelFile;
             }
             tmp << _T(",device=") << param->onnx.device;
-#if ENCODER_NVENC
+#if ENCODER_NVENC || ENCODER_MPP
             tmp << _T(",interop=") << param->onnx.interop;
 #endif
             tmp << _T(",prec=") << param->onnx.precision;
@@ -17470,6 +17470,9 @@ tstring gen_cmd_help_vpp() {
 #if ENCODER_QSV
     str += _T("      prec=<string>               Calculation precision; fp16 requires Intel XMX, 8-bit, fast/slow. (default: auto)\n");
     str += rgy_cmd_help_values(list_vpp_fp_prec);
+#elif ENCODER_VCEENC
+    str += _T("      prec=<string>               Calculation precision; fp16 requires AMD RDNA 3/4 WMMA, 8-bit, fast/slow. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_fp_prec);
 #else
     str += _T("      prec=<string>               Accepted for compatibility and ignored.\n");
 #endif
@@ -18000,6 +18003,8 @@ tstring gen_cmd_help_vpp() {
 #if ENABLE_OPENVINO
     str += _T("      device=<string> OpenVINO device; shared-GPU operation is required (default: GPU.0)\n");
     str += _T("        values: GPU.0, GPU, AUTO\n");
+#elif ENCODER_VCEENC
+    str += _T("      device=<string> Compatibility argument; use the encoder DirectML GPU (default: GPU.0)\n");
 #endif
     str += _T("      precision=<string> Inference precision (default: fp32)\n");
     str += _T("        values: fp32, auto\n");
