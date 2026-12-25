@@ -534,10 +534,10 @@ static void RGY_FORCEINLINE convert_rgb32_to_rgba_simd(void **dst, const void **
     const int crop_right  = crop[2];
     const int crop_bottom = crop[3];
     const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
-    constexpr auto plane_from0 = (plane_from >>  0) & 0xff;
-    constexpr auto plane_from1 = (plane_from >>  8) & 0xff;
-    constexpr auto plane_from2 = (plane_from >> 16) & 0xff;
-    constexpr auto plane_from3 = (plane_from >> 24) & 0xff;
+    static constexpr auto plane_from0 = (plane_from >>  0) & 0xff;
+    static constexpr auto plane_from1 = (plane_from >>  8) & 0xff;
+    static constexpr auto plane_from2 = (plane_from >> 16) & 0xff;
+    static constexpr auto plane_from3 = (plane_from >> 24) & 0xff;
     uint8_t *dst0Line = (plane_from0 == 0xff) ? nullptr : (uint8_t *)dst[plane_from0] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dst1Line = (plane_from1 == 0xff) ? nullptr : (uint8_t *)dst[plane_from1] + dst_y_pitch_byte * y_range.start_dst;
     uint8_t *dst2Line = (plane_from2 == 0xff) ? nullptr : (uint8_t *)dst[plane_from2] + dst_y_pitch_byte * y_range.start_dst;

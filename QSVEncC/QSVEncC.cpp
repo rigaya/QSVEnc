@@ -615,7 +615,7 @@ int parse_print_options(const TCHAR *option_name, const TCHAR *arg1, const QSVDe
         return 1;
     }
     if (0 == _tcscmp(option_name, _T("check-csp"))) {
-        return csp_selftest::run();
+        return csp_selftest::run(arg1[0] == _T('-') ? _T("") : arg1);
     }
     if (0 == _tcscmp(option_name, _T("check-cmd-parse"))) {
         // コマンドラインのパーサと生成の対応関係を自己診断する

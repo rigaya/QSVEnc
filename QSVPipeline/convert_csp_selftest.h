@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -77,7 +78,8 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     const void *src[4] = {};
     for (int p = 0; p < srcPlanes; p++) {
         const int samples = width * height / (p && subsampled ? (half && planarSrc ? 4 : 2) : 1);
-        input[p].resize(samples * srcBytes + 2 * guard);
+        // 末尾に余白を付けず、ASanビルドで最終行からの読み越しを検出できるようにする。
+        input[p].resize(samples * srcBytes + guard);
         const unsigned mask = (1u << depth) - 1;
         for (int i = 0; i < samples * (depth == 8 ? srcBytes : srcBytes / 2); i++) {
             const unsigned v = i % 17 == 0 ? mask : i % 17 == 1 ? 0 : ((i * 7919u + p * 353u) & mask);
@@ -198,7 +200,44 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     return true;
 }
 
-static int run() {
+// 同一の入力を繰り返して計測し、初回を除く5回の中央値を返す。
+static double benchmark(const ConvertCSP& entry, int width, int height) {
+    const int pitch = width * (RGY_CSP_BIT_DEPTH[entry.csp_from] > 8 ? 2 : 1);
+    const int outPitch = width * (entry.csp_to == RGY_CSP_P010 ? 2 : 1);
+    const int size = pitch * height;
+    std::vector<uint8_t> input(size * 3 / 2, 1), output(outPitch * height * 3 / 2);
+    const void *src[] = { input.data(), input.data() + size, input.data() + size * 5 / 4 };
+    void *dst[] = { output.data(), output.data() + outPitch * height };
+    int crop[4] = {};
+    const int loops = std::max(1, 16000000 / (width * height));
+    std::array<double, 5> times;
+    for (int i = -1; i < (int)times.size(); i++) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int j = 0; j < loops; j++)
+            entry.func[0](dst, src, width, pitch, pitch / 2, outPitch, outPitch, height, height, 0, 1, crop);
+        if (i >= 0) times[i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / loops;
+    }
+    std::sort(times.begin(), times.end());
+    return times[times.size() / 2];
+}
+
+static int run(const tstring& options = {}) {
+    tstring input, output, simd;
+    bool bench = false;
+    for (size_t pos = 0; pos < options.size();) {
+        const auto end = options.find(_T(','), pos);
+        const auto opt = options.substr(pos, end - pos);
+        if (opt.find(_T("from=")) == 0) input = opt.substr(5);
+        else if (opt.find(_T("to=")) == 0) output = opt.substr(3);
+        else if (opt.find(_T("simd=")) == 0) simd = opt.substr(5);
+        else if (opt == _T("bench=true")) bench = true;
+        else {
+            _ftprintf(stderr, _T("無効な検査条件 %s\n"), opt.c_str());
+            return -1;
+        }
+        if (end == tstring::npos) break;
+        pos = end + 1;
+    }
     size_t count = 0;
     const auto list = get_convert_csp_list(count);
     const auto available = get_availableSIMD();
@@ -207,6 +246,11 @@ static int run() {
         const auto& entry = list[i];
         if (entry.simd == RGY_SIMD::NONE || (available & entry.simd) != entry.simd) continue;
         const auto from = entry.csp_from;
+        if ((!input.empty() && _tcsicmp(input.c_str(), RGY_CSP_NAMES[from]))
+            || (!output.empty() && _tcsicmp(output.c_str(), RGY_CSP_NAMES[entry.csp_to]))
+            || (!simd.empty() && _tcsicmp(simd.c_str(), get_simd_str(entry.simd)))) continue;
+        if (bench && (entry.uv_only || (from != RGY_CSP_YV12 && !(from >= RGY_CSP_YV12_09 && from <= RGY_CSP_YV12_16))
+            || (entry.csp_to != RGY_CSP_NV12 && entry.csp_to != RGY_CSP_P010))) continue;
         const bool yc48 = from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48;
         const bool rgb = packedRGBBytes(from) || packedRGBBytes(entry.csp_to) || entry.csp_to == RGY_CSP_RGB;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
@@ -224,6 +268,7 @@ static int run() {
                 if (ok) ok = checkPlanes(entry, scalar, c, field);
             };
             check({ 1456, 232, 232, 0, 0, 32, 4 });
+            check({ 1792, 64, 64, 4, 4, 0, 8 });
             check({ 1440, 240, 240, 0, 0, 0, 4 });
             const auto chroma = RGY_CSP_CHROMA_FORMAT[entry.csp_to];
             const int unit = chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422 ? 2 : 1;
@@ -237,6 +282,11 @@ static int run() {
         failed += !ok;
         _ftprintf(stderr, _T("%s %s→%s %s%s\n"), ok ? _T("OK") : _T("NG"), RGY_CSP_NAMES[from],
             RGY_CSP_NAMES[entry.csp_to], get_simd_str(entry.simd), entry.uv_only ? _T(" UVのみ") : _T(""));
+        if (ok && bench) {
+            const auto small = benchmark(entry, 256, 64);
+            const auto full = benchmark(entry, 3840, 2160);
+            _ftprintf(stderr, _T("  256x64 %.2f us  3840x2160 %.2f us\n"), small, full);
+        }
     }
     _ftprintf(stderr, _T("色変換 検査=%d 失敗=%d\n"), tested, failed);
     return tested && !failed ? 1 : -1;
