@@ -314,6 +314,16 @@ API v1.1  … Intel Media SDK v2.0
 
 
 【どうでもいいメモ】
+2026.12.25 (8.41)
+[QSVEncC]
+- --vpp-kfmを高速化。
+- --vpp-nnediにprec指定を追加し、Intel Xe2以降ではXMXを使用。
+- --vpp-nnedi, rtgmc, degrainを高速化。
+- --vpp-bm3dを高速化。
+- 輪郭周辺のモスキートノイズを抑える--vpp-mosquitonrを追加。
+- 16bitから低bitへの色変換で上限付近の値が桁あふれする問題を修正。
+- tmcdトラックを含む入力で--data-copy指定時に異常終了する問題を修正。 ( NVEnc#829 )
+
 2026.12.13 (8.40)
 [QSVEncC]
 - 各フレームを測ってHDR10+を付与する--dhdr10-genを追加。

@@ -1,5 +1,15 @@
 # QSVEnc Release Notes
 
+## 8.41
+
+- Speed up [--vpp-kfm](./QSVEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
+- Add `prec` to [--vpp-nnedi](./QSVEncC_Options.en.md#--vpp-nnedi-param1value1param2value2) and use Intel Xe2+ XMX.
+- Speed up [--vpp-nnedi](./QSVEncC_Options.en.md#--vpp-nnedi-param1value1param2value2), [--vpp-rtgmc](./QSVEncC_Options.en.md#--vpp-rtgmc-param1value1), and [--vpp-degrain](./QSVEncC_Options.en.md#--vpp-degrain-param1value1).
+- Speed up [--vpp-bm3d](./QSVEncC_Options.en.md#--vpp-bm3d-param1value1param2value2).
+- Add [--vpp-mosquitonr](./QSVEncC_Options.en.md#--vpp-mosquitonr-param1value1param2value2) to reduce mosquito noise around edges.
+- Fix overflow of near-maximum values when converting 16-bit to lower bit depth.
+- Fix crash when [--data-copy](./QSVEncC_Options.en.md#--data-copy-intstringintstring) is used with input that contains a tmcd track. ( NVEnc#829 )
+
 ## 8.40
 
 - Add [--dhdr10-gen](./QSVEncC_Options.en.md#--dhdr10-gen-hevc-av1) to measure each frame and attach HDR10+.

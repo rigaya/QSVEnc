@@ -31,9 +31,9 @@
 
 #include "rgy_rev.h"
 
-#define VER_FILEVERSION             0,8,40,0
-#define VER_STR_FILEVERSION          "8.40"
-#define VER_STR_FILEVERSION_TCHAR _T("8.40")
+#define VER_FILEVERSION             0,8,41,0
+#define VER_STR_FILEVERSION          "8.41"
+#define VER_STR_FILEVERSION_TCHAR _T("8.41")
 
 #ifdef _M_IX86
 #define BUILD_ARCH_STR _T("x86")
