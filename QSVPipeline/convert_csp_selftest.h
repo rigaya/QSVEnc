@@ -52,6 +52,7 @@ static bool check420(const ConvertCSP& simd, const ConvertCSP& scalar, const Cas
         for (int p = 0; p < 2; p++) {
             expected[p].assign(reference[p].size(), sentinel);
             actual[p] = expected[p];
+            if (simd.uv_only && p == 0) continue;
             const auto range = thread_y_range(0, outHeight >> p, id, c.threads);
             for (int y = range.start_dst; y < range.start_dst + range.len; y++) {
                 const int offset = guard + y * pitch;
@@ -82,10 +83,11 @@ static int run() {
     int tested = 0, failed = 0;
     for (size_t i = 0; i < count; i++) {
         const auto& entry = list[i];
-        if (entry.simd == RGY_SIMD::NONE || (available & entry.simd) != entry.simd || entry.uv_only) continue;
+        if (entry.simd == RGY_SIMD::NONE || (available & entry.simd) != entry.simd) continue;
         const auto from = entry.csp_from;
-        if (!((from == RGY_CSP_YV12 && entry.csp_to == RGY_CSP_P010)
-            || (from >= RGY_CSP_YV12_09 && from <= RGY_CSP_YV12_16 && entry.csp_to == RGY_CSP_NV12))) continue;
+        if (from != RGY_CSP_YV12 && !(from >= RGY_CSP_YV12_09 && from <= RGY_CSP_YV12_16)) continue;
+        if (entry.csp_to != RGY_CSP_P010 && entry.csp_to != RGY_CSP_NV12) continue;
+        // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
         const auto scalar = get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
         bool ok = scalar != nullptr;
         for (int field = 0; ok && field < 2; field++) {
@@ -103,10 +105,10 @@ static int run() {
         }
         tested++;
         failed += !ok;
-        _ftprintf(stderr, _T("%s %s→%s %s\n"), ok ? _T("OK") : _T("NG"), RGY_CSP_NAMES[from],
-            RGY_CSP_NAMES[entry.csp_to], get_simd_str(entry.simd));
+        _ftprintf(stderr, _T("%s %s→%s %s%s\n"), ok ? _T("OK") : _T("NG"), RGY_CSP_NAMES[from],
+            RGY_CSP_NAMES[entry.csp_to], get_simd_str(entry.simd), entry.uv_only ? _T(" UVのみ") : _T(""));
     }
-    _ftprintf(stderr, _T("YV12→P010、高ビット深度YV12→NV12 検査=%d 失敗=%d\n"), tested, failed);
+    _ftprintf(stderr, _T("YV12系→NV12/P010 検査=%d 失敗=%d\n"), tested, failed);
     return tested && !failed ? 1 : -1;
 }
 }

@@ -19,19 +19,17 @@ static RGY_FORCEINLINE void csp_simd_loop(int width, Block block, ShortRow short
 }
 
 // 1ブロック未満のYV12変換は命令セットによらず同じ式を使う。
-template<int depth, typename T>
-static RGY_FORCEINLINE auto csp_yv12_sample(T v) {
-    if constexpr (depth == 8) {
-        return (uint16_t)(v << 8);
-    } else {
-        return (uint8_t)conv_bit_depth_<8, depth, 0>(v);
+template<int depth, typename Dst, typename Src>
+static RGY_FORCEINLINE void csp_yv12_short_y(Dst *dst, const Src *src, int width) {
+    for (int x = 0; x < width; x++) {
+        dst[x] = (Dst)conv_bit_depth_<sizeof(Dst) * 8, depth, 0>(src[x]);
     }
 }
 
 template<int depth, typename Dst, typename Src>
 static RGY_FORCEINLINE void csp_yv12_short_uv(Dst *dst, const Src *u, const Src *v, int width) {
     for (int x = 0; x < width; x += 2) {
-        dst[x] = csp_yv12_sample<depth>(u[x >> 1]);
-        dst[x + 1] = csp_yv12_sample<depth>(v[x >> 1]);
+        dst[x] = (Dst)conv_bit_depth_<sizeof(Dst) * 8, depth, 0>(u[x >> 1]);
+        dst[x + 1] = (Dst)conv_bit_depth_<sizeof(Dst) * 8, depth, 0>(v[x >> 1]);
     }
 }
