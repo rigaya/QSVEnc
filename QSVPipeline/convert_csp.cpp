@@ -2454,6 +2454,127 @@ void convert_rgb_to_gbr32_c(void **dst, const void **src, int width, int src_y_p
 
 #pragma warning (pop)
 
+template<RGY_CSP from, RGY_CSP to, int inDepth, int outDepth, bool field>
+static void convert_chroma_c(void **dst, const void **src, int width, int srcPitch, int uvPitch,
+    int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop) {
+    using Src = std::conditional_t<inDepth == 8, uint8_t, uint16_t>;
+    using Dst = std::conditional_t<outDepth == 8, uint8_t, uint16_t>;
+    constexpr bool semi = from == RGY_CSP_NV12 || from == RGY_CSP_P010;
+    constexpr bool expand = semi || from == RGY_CSP_YV12 || (from >= RGY_CSP_YV12_09 && from <= RGY_CSP_YV12_16);
+    constexpr bool packed = to == RGY_CSP_VUYA || to == RGY_CSP_Y410;
+    const int w = width - crop[0] - crop[2], h = height - crop[1] - crop[3];
+    const auto range = thread_y_range(crop[1], height - crop[3], id, threads);
+    const int end = range.start_dst + range.len;
+    const auto input = [&](int plane, int y) {
+        const int row = (plane && expand ? crop[1] / 2 : crop[1]) + y;
+        return (const Src *)((const uint8_t *)src[plane] + row * (plane ? uvPitch : srcPitch))
+            + (plane && expand && !semi ? crop[0] / 2 : crop[0]);
+    };
+    const auto output = [&](int plane, int y) {
+        return (Dst *)((uint8_t *)dst[plane] + y * (plane ? dstUVPitch : dstPitch));
+    };
+    for (int y = range.start_dst; y < end; y++) {
+        const auto luma = input(0, y);
+        auto out = output(0, y);
+        if constexpr (!packed) {
+            for (int x = 0; x < w; x++) out[x] = (Dst)conv_bit_depth_<outDepth, inDepth, 0>(luma[x]);
+        }
+        if constexpr (expand) {
+            // スレッド境界を越えて同じフィールドを参照し、画像端だけ複製する。
+            int line = field ? (y / 4) * 2 + (y & 1) : y / 2;
+            if (line >= h / 2) line = std::max(0, line - 2);
+            const int neighbor = field ? line + ((y & 2) ? 2 : -2) : line + ((y & 1) ? 1 : -1);
+            const int other = neighbor >= 0 && neighbor < h / 2 ? neighbor : line;
+            const int weight = field && ((y & 3) == 1 || (y & 3) == 2) ? 3 : 1;
+            const auto u = input(1, line), u2 = input(1, other);
+            const auto v = semi ? u + 1 : input(2, line), v2 = semi ? u2 + 1 : input(2, other);
+            const auto vertical = [&](const Src *a, const Src *b, int x) {
+                constexpr int shift = field ? 3 : 2;
+                const int i = semi ? 2 * x : x;
+                return conv_bit_depth_<outDepth, inDepth, shift>(((1 << shift) - weight) * a[i] + weight * b[i]);
+            };
+            const auto store = [&](int x, int cb, int cr) {
+                if constexpr (to == RGY_CSP_VUYA || to == RGY_CSP_Y410) {
+                    const int cy = conv_bit_depth_<outDepth, inDepth, 0>(luma[x]);
+                    const uint32_t pixel = to == RGY_CSP_VUYA ? (cy << 16) | (cb << 8) | cr : (cr << 20) | (cy << 10) | cb;
+                    memcpy((uint8_t *)out + 4 * x, &pixel, sizeof(pixel));
+                } else {
+                    output(1, y)[x] = (Dst)cb;
+                    output(2, y)[x] = (Dst)cr;
+                }
+            };
+            // 縦補間で深度を合わせた後、奇数列だけ右隣との丸め平均を取る。
+            int cb = vertical(u, u2, 0), cr = vertical(v, v2, 0);
+            for (int x = 0; x < w / 2; x++) {
+                const int nextU = x + 1 < w / 2 ? vertical(u, u2, x + 1) : cb;
+                const int nextV = x + 1 < w / 2 ? vertical(v, v2, x + 1) : cr;
+                store(2 * x, cb, cr);
+                store(2 * x + 1, (cb + nextU + 1) / 2, (cr + nextV + 1) / 2);
+                cb = nextU;
+                cr = nextV;
+            }
+        }
+    }
+    if constexpr (!expand) {
+        for (int y = range.start_dst / 2; y < end / 2; y++) {
+            const int first = 2 * y - (field ? y & 1 : 0);
+            const int second = first + (field ? 2 : 1);
+            const int weight = field && !(y & 1) ? 3 : 1;
+            constexpr int shift = field ? 2 : 1;
+            for (int c = 1; c <= 2; c++) {
+                const auto a = input(c, first), b = second < h ? input(c, second) : a;
+                auto out = output(c, y);
+                for (int x = 0; x < w / 2; x++) {
+                    out[x] = (Dst)conv_bit_depth_<outDepth, inDepth, shift>(
+                        weight * a[2 * x] + ((1 << shift) - weight) * b[2 * x]);
+                }
+            }
+        }
+    }
+}
+
+template<RGY_CSP from, RGY_CSP to>
+static void convert_rgb_layout_c(void **dst, const void **src, int width, int srcPitch, int uvPitch,
+    int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop) {
+    constexpr bool reverse = from == RGY_CSP_BGR24R || from == RGY_CSP_BGR32R;
+    constexpr bool alphaFirst = from == RGY_CSP_ARGB32 || from == RGY_CSP_ABGR32;
+    constexpr bool swap = from != RGY_CSP_RGB32 && from != RGY_CSP_ARGB32 && to != RGY_CSP_BGR24 && to != RGY_CSP_BGR32;
+    constexpr int step = from == RGY_CSP_BGR24 || from == RGY_CSP_BGR24R ? 3 : 4;
+    const auto range = thread_y_range(crop[1], height - crop[3], id, threads);
+    const int w = width - crop[0] - crop[2];
+    for (int i = 0; i < range.len; i++) {
+        const int y = reverse ? height - 1 - range.start_src - i : range.start_src + i;
+        const auto out = [&](int c) { return (uint8_t *)dst[c] + (range.start_dst + i) * (c ? dstUVPitch : dstPitch); };
+        if constexpr (from == RGY_CSP_RGB || from == RGY_CSP_GBR) {
+            for (int c = 0; c < 3; c++) {
+                const int p = from == RGY_CSP_GBR ? (c + 2) % 3 : c;
+                memcpy(out(c), (const uint8_t *)src[p] + y * (p ? uvPitch : srcPitch) + crop[0], w);
+            }
+        } else {
+            auto pixel = (const uint8_t *)src[0] + y * srcPitch + crop[0] * step;
+            for (int x = 0; x < w; x++, pixel += step) {
+                const auto rgb = pixel + alphaFirst;
+                if constexpr (to == RGY_CSP_RGB || to == RGY_CSP_RGBA) {
+                    out(0)[x] = rgb[swap ? 2 : 0];
+                    out(1)[x] = rgb[1];
+                    out(2)[x] = rgb[swap ? 0 : 2];
+                    if constexpr (to == RGY_CSP_RGBA) out(3)[x] = pixel[alphaFirst ? 0 : 3];
+                } else {
+                    constexpr int bytes = to == RGY_CSP_RGB24 || to == RGY_CSP_BGR24 ? 3 : 4;
+                    auto d = out(0) + x * bytes;
+                    d[0] = rgb[swap ? 2 : 0];
+                    d[1] = rgb[1];
+                    d[2] = rgb[swap ? 0 : 2];
+                    if constexpr (bytes == 4) d[3] = step == 4 ? pixel[3] : 0;
+                }
+            }
+        }
+    }
+}
+
+#define FUNC__C_CHROMA(from, to, src, dst) FUNC__C_(from, to, false, (convert_chroma_c<from, to, src, dst, false>), (convert_chroma_c<from, to, src, dst, true>), NONE)
+#define FUNC__C_RGB(from, to) FUNC__C_(from, to, false, (convert_rgb_layout_c<from, to>), (convert_rgb_layout_c<from, to>), NONE)
+
 #if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)
 template<int from, int to, bool expand, bool semi, bool field, bool packed = false>
 void convert_chroma_avx512(void **dst, const void **src, int width, int srcPitch, int uvPitch, int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop);
@@ -2539,7 +2660,9 @@ static const ConvertCSP funcList[] = {
     FUNC__C_(  RGY_CSP_RGB32,  RGY_CSP_RGB32, false, convert_rgb32_packed_copy_c,      convert_rgb32_packed_copy_c,    NONE )
 
     FUNC_SSE(  RGY_CSP_BGR24,  RGY_CSP_RGB24, false, convert_bgr24_to_rgb24_ssse3,     convert_bgr24_to_rgb24_ssse3,   SSSE3|SSE2)
+    FUNC__C_RGB(RGY_CSP_BGR24, RGY_CSP_RGB24)
     FUNC_SSE(  RGY_CSP_BGR32,  RGY_CSP_RGB32, false, convert_bgr32_to_rgb32_ssse3,     convert_bgr32_to_rgb32_ssse3,   SSSE3|SSE2)
+    FUNC__C_RGB(RGY_CSP_BGR32, RGY_CSP_RGB32)
 
     FUNC__C_(  RGY_CSP_RGB24,  RGY_CSP_RGB32, false, convert_rgb24_to_rgb32_c,         convert_rgb24_to_rgb32_c,       NONE )
     FUNC__C_(  RGY_CSP_BGR24,  RGY_CSP_RGB32, false, convert_bgr24_to_rgb32_c,         convert_bgr24_to_rgb32_c,       NONE )
@@ -2559,18 +2682,27 @@ static const ConvertCSP funcList[] = {
     FUNC_SSE(  RGY_CSP_RGB24,  RGY_CSP_RGB,   false, convert_rgb24_to_rgb_ssse3,       convert_rgb24_to_rgb_ssse3,     SSSE3|SSE2)
     FUNC_SSE(  RGY_CSP_BGR24,  RGY_CSP_RGB,   false, convert_bgr24_to_rgb_ssse3,       convert_bgr24_to_rgb_ssse3,     SSSE3|SSE2)
     FUNC_SSE(  RGY_CSP_BGR24R, RGY_CSP_RGB,   false, convert_bgr24r_to_rgb_ssse3,      convert_bgr24r_to_rgb_ssse3,    SSSE3|SSE2)
+    FUNC__C_RGB(RGY_CSP_BGR24R, RGY_CSP_RGB)
     FUNC_SSE(  RGY_CSP_RGB32,  RGY_CSP_RGB,   false, convert_rgb32_to_rgb_sse2,        convert_rgb32_to_rgb_sse2,      SSE2 )
     FUNC_SSE(  RGY_CSP_BGR32,  RGY_CSP_RGB,   false, convert_bgr32_to_rgb_sse2,        convert_bgr32_to_rgb_sse2,      SSE2 )
     FUNC_SSE(  RGY_CSP_BGR32R, RGY_CSP_RGB,   false, convert_bgr32r_to_rgb_sse2,       convert_bgr32r_to_rgb_sse2,     SSE2 )
+    FUNC__C_RGB(RGY_CSP_BGR32R, RGY_CSP_RGB)
 
     FUNC_SSE(  RGY_CSP_RGB32,  RGY_CSP_RGBA,  false, convert_rgb32_to_rgba_sse2,       convert_rgb32_to_rgba_sse2,     SSE2 )
+    FUNC__C_RGB(RGY_CSP_RGB32, RGY_CSP_RGBA)
     FUNC_SSE(  RGY_CSP_BGR32,  RGY_CSP_RGBA,  false, convert_bgr32_to_rgba_sse2,       convert_bgr32_to_rgba_sse2,     SSE2 )
+    FUNC__C_RGB(RGY_CSP_BGR32, RGY_CSP_RGBA)
     FUNC_SSE(  RGY_CSP_BGR32R, RGY_CSP_RGBA,  false, convert_bgr32r_to_rgba_sse2,      convert_bgr32r_to_rgba_sse2,    SSE2 )
+    FUNC__C_RGB(RGY_CSP_BGR32R, RGY_CSP_RGBA)
     
     FUNC_SSE(  RGY_CSP_ARGB32, RGY_CSP_RGB,   false, convert_argb32_to_rgb_sse2,       convert_argb32_to_rgb_sse2,     SSE2 )
+    FUNC__C_RGB(RGY_CSP_ARGB32, RGY_CSP_RGB)
     FUNC_SSE(  RGY_CSP_ABGR32, RGY_CSP_RGB,   false, convert_abgr32_to_rgb_sse2,       convert_abgr32_to_rgb_sse2,     SSE2 )
+    FUNC__C_RGB(RGY_CSP_ABGR32, RGY_CSP_RGB)
     FUNC_SSE(  RGY_CSP_ARGB32, RGY_CSP_RGBA,  false, convert_argb32_to_rgba_sse2,      convert_argb32_to_rgba_sse2,    SSE2 )
+    FUNC__C_RGB(RGY_CSP_ARGB32, RGY_CSP_RGBA)
     FUNC_SSE(  RGY_CSP_ABGR32, RGY_CSP_RGBA,  false, convert_abgr32_to_rgba_sse2,      convert_abgr32_to_rgba_sse2,    SSE2 )
+    FUNC__C_RGB(RGY_CSP_ABGR32, RGY_CSP_RGBA)
 
 #if ENABLE_AVSW_READER || ENABLE_AVI_READER || ENABLE_AVISYNTH_READER || ENABLE_VAPOURSYNTH_READER || ENABLE_AVI_READER || ENABLE_RAW_READER
     FUNC_SSE(  RGY_CSP_GBR,    RGY_CSP_RGB24, false, convert_gbr_to_rgb24_ssse3,       convert_gbr_to_rgb24_ssse3,     SSSE3|SSE2)
@@ -2593,7 +2725,9 @@ static const ConvertCSP funcList[] = {
     FUNC__C_(  RGY_CSP_RGBA,   RGY_CSP_RGB32, false, convert_rgb_to_bgr32_c,           convert_rgb_to_bgr32_c,         NONE )
 
     FUNC_SSE(  RGY_CSP_RGB,    RGY_CSP_RGB,   false, copy_rgb_to_rgb_sse2,             copy_rgb_to_rgb_sse2,           SSE2 )
+    FUNC__C_RGB(RGY_CSP_RGB, RGY_CSP_RGB)
     FUNC_SSE(  RGY_CSP_GBR,    RGY_CSP_RGB,   false, copy_gbr_to_rgb_sse2,             copy_gbr_to_rgb_sse2,           SSE2 )
+    FUNC__C_RGB(RGY_CSP_GBR, RGY_CSP_RGB)
 
     FUNC_AVX2( RGY_CSP_RGB24,  RGY_CSP_RGB32, false, convert_rgb24_to_rgb32_avx2,      convert_rgb24_to_rgb32_avx2,      AVX2|AVX )
     FUNC_AVX(  RGY_CSP_RGB24,  RGY_CSP_RGB32, false, convert_rgb24_to_rgb32_avx,       convert_rgb24_to_rgb32_avx,       AVX )
@@ -2615,11 +2749,14 @@ static const ConvertCSP funcList[] = {
     FUNC_AVX2( RGY_CSP_BGR24R, RGY_CSP_BGR32, false, convert_bgr24r_to_bgr32_avx2,     convert_bgr24r_to_bgr32_avx2,     AVX2|AVX )
     FUNC_AVX(  RGY_CSP_BGR24R, RGY_CSP_BGR32, false, convert_bgr24r_to_bgr32_avx,      convert_bgr24r_to_bgr32_avx,      AVX )
     FUNC_SSE(  RGY_CSP_BGR24R, RGY_CSP_BGR32, false, convert_bgr24r_to_bgr32_ssse3,    convert_bgr24r_to_bgr32_ssse3,    SSSE3|SSE2 )
+    FUNC__C_RGB(RGY_CSP_BGR24R, RGY_CSP_BGR32)
     FUNC_AVX2( RGY_CSP_BGR32R, RGY_CSP_BGR32, false, convert_bgr32r_to_bgr32_avx2,     convert_bgr32r_to_bgr32_avx2,     AVX2|AVX )
     FUNC_AVX(  RGY_CSP_BGR32R, RGY_CSP_BGR32, false, convert_bgr32r_to_bgr32_avx,      convert_bgr32r_to_bgr32_avx,      AVX )
     FUNC_SSE(  RGY_CSP_BGR32R, RGY_CSP_BGR32, false, convert_bgr32r_to_bgr32_sse2,     convert_bgr32r_to_bgr32_sse2,     SSE2 )
+    FUNC__C_RGB(RGY_CSP_BGR32R, RGY_CSP_BGR32)
     FUNC_AVX2( RGY_CSP_BGR24R, RGY_CSP_BGR24, false, convert_bgr24r_to_bgr24_avx2,     convert_bgr24r_to_bgr24_avx2,     AVX2|AVX)
     FUNC_SSE(  RGY_CSP_BGR24R, RGY_CSP_BGR24, false, convert_bgr24r_to_bgr24_sse2,     convert_bgr24r_to_bgr24_sse2,     SSE2 )
+    FUNC__C_RGB(RGY_CSP_BGR24R, RGY_CSP_BGR24)
 
     FUNC_AVX512(RGY_CSP_YV12, RGY_CSP_P010, false, convert_yv12_avx512<8, true>)
     FUNC_AVX2( RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010_avx2,           convert_yv12_to_p010_avx2,    AVX2|AVX )
@@ -2754,43 +2891,79 @@ static const ConvertCSP funcList[] = {
     FUNC__C_(  RGY_CSP_YV12_09,   RGY_CSP_YUV444_16, false, convert_yv12_09_p_to_yuv444_16bit,   convert_yv12_09_i_to_yuv444_16bit, NONE )
     // YV12から中間ビット深度のYUV444へ
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_14, 16, 14)
+    FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_14, 16, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_14, 14, 14)
+    FUNC__C_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_14, 14, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_14, 12, 14)
+    FUNC__C_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_14, 12, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_14, 10, 14)
+    FUNC__C_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_14, 10, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_14,  9, 14)
+    FUNC__C_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_14,  9, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_14,  8, 14)
+    FUNC__C_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_14,  8, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_12, 16, 12)
+    FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_12, 16, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_12, 14, 12)
+    FUNC__C_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_12, 14, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_12, 12, 12)
+    FUNC__C_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_12, 12, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_12, 10, 12)
+    FUNC__C_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_12, 10, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_12,  9, 12)
+    FUNC__C_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_12,  9, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_12,  8, 12)
+    FUNC__C_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_12,  8, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_10, 16, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_10, 16, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_10, 14, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_10, 14, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_10, 12, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_10, 12, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_10, 10, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_10, 10, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_10,  9, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_10,  9, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_10,  8, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_10,  8, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_09, 16,  9)
+    FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_09, 16,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_09, 14,  9)
+    FUNC__C_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_09, 14,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_09, 12,  9)
+    FUNC__C_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_09, 12,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_09, 10,  9)
+    FUNC__C_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_09, 10,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_09,  9,  9)
+    FUNC__C_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_09,  9,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_09,  8,  9)
+    FUNC__C_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_09,  8,  9)
 
     // NV12・P010からYUV444へ
     FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_16,  8, 16)
+    FUNC__C_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_16,  8, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_16, 16, 16)
+    FUNC__C_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_16, 16, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_14,  8, 14)
+    FUNC__C_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_14,  8, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_14, 16, 14)
+    FUNC__C_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_14, 16, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_12,  8, 12)
+    FUNC__C_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_12,  8, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_12, 16, 12)
+    FUNC__C_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_12, 16, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_10,  8, 10)
+    FUNC__C_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_10,  8, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_10, 16, 10)
+    FUNC__C_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_10, 16, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_09,  8,  9)
+    FUNC__C_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_09,  8,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_09, 16,  9)
+    FUNC__C_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_09, 16,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444,     8,  8)
+    FUNC__C_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444,     8,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444,    16,  8)
+    FUNC__C_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444,    16,  8)
 
     FUNC__C_(  RGY_CSP_YUV422,    RGY_CSP_NV12,      false, convert_yuv422_to_nv12,              convert_yuv422_i_to_nv12,       NONE )
     FUNC__C_(  RGY_CSP_YUV422,    RGY_CSP_P010,      false, convert_yuv422_to_p010,              convert_yuv422_i_to_p010,       NONE )
@@ -2838,21 +3011,37 @@ static const ConvertCSP funcList[] = {
 
     // 420からQSV用のパック形式へ
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_VUYA,      16,  8)
+    FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_VUYA,      16,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_VUYA,      14,  8)
+    FUNC__C_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_VUYA,      14,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_VUYA,      12,  8)
+    FUNC__C_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_VUYA,      12,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_VUYA,      10,  8)
+    FUNC__C_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_VUYA,      10,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_VUYA,       9,  8)
+    FUNC__C_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_VUYA,       9,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_VUYA,       8,  8)
+    FUNC__C_CHROMA(RGY_CSP_YV12,      RGY_CSP_VUYA,       8,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_VUYA,       8,  8)
+    FUNC__C_CHROMA(RGY_CSP_NV12,      RGY_CSP_VUYA,       8,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_VUYA,      16,  8)
+    FUNC__C_CHROMA(RGY_CSP_P010,      RGY_CSP_VUYA,      16,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_Y410,      16, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_Y410,      16, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_Y410,      14, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_Y410,      14, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_Y410,      12, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_Y410,      12, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_Y410,      10, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_Y410,      10, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_Y410,       9, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_Y410,       9, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_Y410,       8, 10)
+    FUNC__C_CHROMA(RGY_CSP_YV12,      RGY_CSP_Y410,       8, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_Y410,       8, 10)
+    FUNC__C_CHROMA(RGY_CSP_NV12,      RGY_CSP_Y410,       8, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_Y410,      16, 10)
+    FUNC__C_CHROMA(RGY_CSP_P010,      RGY_CSP_Y410,      16, 10)
 
     FUNC_AVX2( RGY_CSP_YUV444_16, RGY_CSP_VUYA,      false, copy_yuv444_16_to_ayuv444_avx2,      copy_yuv444_16_to_ayuv444_avx2,  AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444_16, RGY_CSP_VUYA,      false, copy_yuv444_16_to_ayuv444_sse2,      copy_yuv444_16_to_ayuv444_sse2,  SSE2 )
@@ -2901,41 +3090,77 @@ static const ConvertCSP funcList[] = {
     FUNC__C_(  RGY_CSP_NV24,      RGY_CSP_YUV444_10, false, convert_nv24_to_yuv444_10,           convert_nv24_to_yuv444_10,   NONE )
     // YUV444からYV12へ
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_16,   16, 16)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_16,   16, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_16,   14, 16)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_16,   14, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_16,   12, 16)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_16,   12, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_16,   10, 16)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_16,   10, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_16,    9, 16)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_16,    9, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_16,    8, 16)
+    FUNC__C_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_16,    8, 16)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_14,   16, 14)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_14,   16, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_14,   14, 14)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_14,   14, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_14,   12, 14)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_14,   12, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_14,   10, 14)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_14,   10, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_14,    9, 14)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_14,    9, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_14,    8, 14)
+    FUNC__C_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_14,    8, 14)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_12,   16, 12)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_12,   16, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_12,   14, 12)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_12,   14, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_12,   12, 12)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_12,   12, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_12,   10, 12)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_12,   10, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_12,    9, 12)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_12,    9, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_12,    8, 12)
+    FUNC__C_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_12,    8, 12)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_10,   16, 10)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_10,   16, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_10,   14, 10)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_10,   14, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_10,   12, 10)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_10,   12, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_10,   10, 10)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_10,   10, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_10,    9, 10)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_10,    9, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_10,    8, 10)
+    FUNC__C_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_10,    8, 10)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_09,   16,  9)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_09,   16,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_09,   14,  9)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_09,   14,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_09,   12,  9)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_09,   12,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_09,   10,  9)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_09,   10,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_09,    9,  9)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_09,    9,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_09,    8,  9)
+    FUNC__C_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_09,    8,  9)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12,      16,  8)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12,      16,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12,      14,  8)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12,      14,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12,      12,  8)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12,      12,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12,      10,  8)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12,      10,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12,       9,  8)
+    FUNC__C_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12,       9,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12,       8,  8)
+    FUNC__C_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12,       8,  8)
 
     FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_NV12,       8,  8)
     FUNC_AVX2( RGY_CSP_YUV444,    RGY_CSP_NV12,      false, convert_yuv444_to_nv12_p_avx2,       convert_yuv444_to_nv12_i,    AVX2|AVX )

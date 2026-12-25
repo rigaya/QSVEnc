@@ -24,7 +24,7 @@ static int packedRGBBytes(RGY_CSP csp) {
     }
 }
 
-// スカラー登録がないRGB変換は画素ごとにチャンネル順を検査する。
+// RGB変換は画素ごとにチャンネル順を検査する。
 static void referenceRGB(RGY_CSP from, RGY_CSP to, const void **src, int srcPitch, void **dst, int dstPitch, int w, int h) {
     const int in = packedRGBBytes(from);
     const int out = packedRGBBytes(to);
@@ -67,7 +67,7 @@ static bool is420(RGY_CSP csp) {
         || (csp >= RGY_CSP_YV12_09 && csp <= RGY_CSP_YV12_16);
 }
 
-// スカラー版がない組では、出力座標ごとに参照画素とフィールドの重みを求める。
+// 出力座標ごとに参照画素とフィールドの重みを求める。
 static void referenceChroma(const ConvertCSP& entry, const void **src, void **dst, int pitch, int uvPitch,
     const int *outPitch, int w, int h, bool field) {
     const int from = RGY_CSP_BIT_DEPTH[entry.csp_from], to = RGY_CSP_BIT_DEPTH[entry.csp_to];
@@ -96,7 +96,8 @@ static void referenceChroma(const ConvertCSP& entry, const void **src, void **ds
                 } else if (expand) {
                     const auto vertical = [&](int col) {
                         // 各フィールドの先頭と末尾では同一フィールドの端を複製する。
-                        const int line = field ? y / 4 * 2 + y % 2 : y / 2;
+                        int line = field ? y / 4 * 2 + y % 2 : y / 2;
+                        if (line >= h / 2) line = std::max(0, line - 2);
                         const int prev = field ? line - 2 : line - 1;
                         const int next = field ? line + 2 : line + 1;
                         const int b = read(c, col, line);
@@ -115,7 +116,8 @@ static void referenceChroma(const ConvertCSP& entry, const void **src, void **ds
                 } else {
                     const int first = field ? y / 2 * 4 + y % 2 : 2 * y;
                     const int a = read(c, 2 * x, first);
-                    const int b = read(c, 2 * x, first + (field ? 2 : 1));
+                    const int second = first + (field ? 2 : 1);
+                    const int b = second < h ? read(c, 2 * x, second) : a;
                     val = field ? scale(y % 2 ? a + 3 * b : 3 * a + b, 4) : scale(a + b, 2);
                 }
                 if (single) {
@@ -130,6 +132,25 @@ static void referenceChroma(const ConvertCSP& entry, const void **src, void **ds
                 else ((uint16_t *)row)[pos] = (uint16_t)val;
             }
         }
+    }
+}
+
+// 画素単位の参照式で直接検査できるスカラー変換。
+static bool checkScalarPair(RGY_CSP from, RGY_CSP to) {
+    if (is420(from)) {
+        return packed444(to) || (is444(to) && (from == RGY_CSP_NV12 || from == RGY_CSP_P010
+            || (to != RGY_CSP_YUV444 && to != RGY_CSP_YUV444_16)));
+    }
+    if (is444(from)) return is420(to) && to != RGY_CSP_NV12 && to != RGY_CSP_P010;
+    switch (from) {
+    case RGY_CSP_BGR24: return to == RGY_CSP_RGB24;
+    case RGY_CSP_BGR32: return to == RGY_CSP_RGB32 || to == RGY_CSP_RGBA;
+    case RGY_CSP_BGR24R: return to == RGY_CSP_BGR24 || to == RGY_CSP_BGR32 || to == RGY_CSP_RGB;
+    case RGY_CSP_BGR32R: return to == RGY_CSP_BGR32 || to == RGY_CSP_RGB || to == RGY_CSP_RGBA;
+    case RGY_CSP_RGB32: return to == RGY_CSP_RGBA;
+    case RGY_CSP_ARGB32: case RGY_CSP_ABGR32: return to == RGY_CSP_RGB || to == RGY_CSP_RGBA;
+    case RGY_CSP_RGB: case RGY_CSP_GBR: return to == RGY_CSP_RGB;
+    default: return false;
     }
 }
 
@@ -220,9 +241,8 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
             for (int y = 0; y < (p && dstHalf ? outHeight / 2 : outHeight); y++)
                 memcpy(reference[p].data() + guard + y * pitches[0], dstAligned[p].data() + y * aligned * dstBytes, c.width * dstBytes);
         }
-    } else if (half && packed444(simd.csp_to)) {
-        referenceChroma(simd, cropped, pointers(reference).data(), srcPitch, uvPitch, pitches, c.width, outHeight, field != 0);
-    } else if ((is444(simd.csp_from) || is444(simd.csp_to)) && (!scalar || (half && outHeight == 2))) {
+    } else if ((!scalar && (is444(simd.csp_from) || is444(simd.csp_to) || packed444(simd.csp_to)))
+        || (half && outHeight == 2 && is444(simd.csp_to) && !checkScalarPair(simd.csp_from, simd.csp_to))) {
         referenceChroma(simd, cropped, pointers(reference).data(), srcPitch, uvPitch, pitches, c.width, outHeight, field != 0);
     } else if (scalar) {
         // YUY2のスカラー版はYの直後にUVを出力する。
@@ -329,26 +349,27 @@ static int run(const tstring& options = {}) {
     size_t count = 0;
     const auto list = get_convert_csp_list(count);
     const auto available = get_availableSIMD();
+    const bool scalarOnly = !_tcsicmp(simd.c_str(), _T("none"));
     int tested = 0, failed = 0;
     for (size_t i = 0; i < count; i++) {
         const auto& entry = list[i];
-        if (entry.simd == RGY_SIMD::NONE || (available & entry.simd) != entry.simd) continue;
+        if ((entry.simd == RGY_SIMD::NONE) != scalarOnly || (available & entry.simd) != entry.simd) continue;
         const auto from = entry.csp_from;
+        if (scalarOnly && !checkScalarPair(from, entry.csp_to)) continue;
         if ((!input.empty() && _tcsicmp(input.c_str(), RGY_CSP_NAMES[from]))
             || (!output.empty() && _tcsicmp(output.c_str(), RGY_CSP_NAMES[entry.csp_to]))
-            || (!simd.empty() && _tcsicmp(simd.c_str(), get_simd_str(entry.simd)))) continue;
+            || (!scalarOnly && !simd.empty() && _tcsicmp(simd.c_str(), get_simd_str(entry.simd)))) continue;
         const bool resample = (is444(from) && is420(entry.csp_to)) || (is420(from) && (is444(entry.csp_to) || packed444(entry.csp_to)));
         if (bench && !resample && !packed444(from) && (from == entry.csp_to || !is420(from) || !is420(entry.csp_to))) continue;
         const bool yc48 = from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48;
-        const bool rgb = packedRGBBytes(from) || packedRGBBytes(entry.csp_to) || entry.csp_to == RGY_CSP_RGB;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
-        auto scalar = get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
+        auto scalar = scalarOnly ? nullptr : get_convert_csp_func(from, entry.csp_to, false, RGY_SIMD::NONE);
         if (yc48) {
             for (size_t j = 0; j < count; j++) {
                 if (list[j].csp_from == from && list[j].csp_to == entry.csp_to && list[j].simd == RGY_SIMD::SSE2) scalar = &list[j];
             }
         }
-        bool ok = scalar != nullptr || resample || rgb;
+        bool ok = scalarOnly || scalar != nullptr;
         for (int field = 0; ok && field < 2; field++) {
             if (!yc48 && scalar && entry.func[field] == scalar->func[field]) continue;
             if (field && entry.func[0] == entry.func[1] && (!scalar || scalar->func[0] == scalar->func[1])) continue;
@@ -361,7 +382,7 @@ static int run(const tstring& options = {}) {
             const auto chroma = RGY_CSP_CHROMA_FORMAT[entry.csp_to];
             const int unit = resample || chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422 ? 2 : 1;
             if (resample) {
-                if (!field) {
+                if (!field || checkScalarPair(from, entry.csp_to)) {
                     check({ 34, 2, 4, 2, 2, 8, 4, 8, 4, 2 });
                     check({ 62, 4, 2, 2, 0, 0, 3, 0, 0, 10 });
                 }
@@ -380,7 +401,7 @@ static int run(const tstring& options = {}) {
         tested++;
         failed += !ok;
         _ftprintf(stderr, _T("%s %s→%s %s%s\n"), ok ? _T("OK") : _T("NG"), RGY_CSP_NAMES[from],
-            RGY_CSP_NAMES[entry.csp_to], get_simd_str(entry.simd), entry.uv_only ? _T(" UVのみ") : _T(""));
+            RGY_CSP_NAMES[entry.csp_to], scalarOnly ? _T("none") : get_simd_str(entry.simd), entry.uv_only ? _T(" UVのみ") : _T(""));
         if (ok && bench) {
             const auto cached = benchmark(entry, 256, 64);
             const auto full = benchmark(entry, 3840, 2160);
