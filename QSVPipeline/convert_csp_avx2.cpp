@@ -167,60 +167,22 @@ void copy_nv12_to_nv12_avx2(void **dst, const void **src, int width, int src_y_p
 void copy_p010_to_p010_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     return copy_nv12_to_nv12_avx2_internal<true>(dst, src, width, src_y_pitch_byte, src_uv_pitch_byte, dst_y_pitch_byte, dst_uv_pitch_byte, height, dst_height, thread_id, thread_n, crop);
 }
+template<typename Tin, int in_bit_depth, typename Tout, int out_bit_depth>
+void RGY_FORCEINLINE copy_y_plane(void *dst, int dst_y_pitch_byte, const void*src, int src_y_pitch_byte, const int width, const int* crop, const THREAD_Y_RANGE& y_range);
+
 void copy_nv12_to_p010_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const int crop_left = crop[0];
-    const int crop_up = crop[1];
-    const int crop_right = crop[2];
-    const int crop_bottom = crop[3];
     for (int i = 0; i < 2; i++) {
-        const auto y_range = thread_y_range(crop_up >> i, (height - crop_bottom) >> i, thread_id, thread_n);
-        const uint8_t *srcYLine = (const uint8_t *)src[i] + src_y_pitch_byte * y_range.start_src + crop_left;
-        uint8_t *dstLine = (uint8_t *)dst[i] + dst_y_pitch_byte * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
-        for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
-            const uint8_t *src_ptr = (const uint8_t *)srcYLine;
-            uint16_t *dst_ptr = (uint16_t *)dstLine;
-            for (int x = 0; x < y_width; x += 32, dst_ptr += 32, src_ptr += 32) {
-                __m256i y0, y1;
-                y0 = _mm256_loadu_si256((const __m256i *)src_ptr);
-                y0 = _mm256_permute4x64_epi64(y0, _MM_SHUFFLE(3, 1, 2, 0));
-                y1 = _mm256_unpackhi_epi8(_mm256_setzero_si256(), y0);
-                y0 = _mm256_unpacklo_epi8(_mm256_setzero_si256(), y0);
-                _mm256_storeu_si256((__m256i *)(dst_ptr + 0), y0);
-                _mm256_storeu_si256((__m256i *)(dst_ptr + 16), y1);
-            }
-        }
+        const auto range = thread_y_range(crop[1] >> i, (height - crop[3]) >> i, thread_id, thread_n);
+        copy_y_plane<uint8_t, 8, uint16_t, 16>(dst[i], dst_y_pitch_byte, src[i], src_y_pitch_byte, width, crop, range);
     }
 }
 void copy_p010_to_nv12_avx2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
-    const int crop_left = crop[0];
-    const int crop_up = crop[1];
-    const int crop_right = crop[2];
-    const int crop_bottom = crop[3];
-    const int in_bit_depth = 16;
-    const __m256i yrsftAdd = _mm256_set1_epi16((short)conv_bit_depth_rsft_add_<8, in_bit_depth, 0>());
     for (int i = 0; i < 2; i++) {
-        const auto y_range = thread_y_range(crop_up >> i, (height - crop_bottom) >> i, thread_id, thread_n);
-        const uint8_t *srcYLine = (const uint8_t *)src[i] + src_y_pitch_byte * y_range.start_src + crop_left * sizeof(uint16_t);
-        uint8_t *dstLine = (uint8_t *)dst[i] + dst_y_pitch_byte * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
-        for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch_byte) {
-            const uint16_t *src_ptr = (const uint16_t *)srcYLine;
-            uint8_t *dst_ptr = dstLine;
-            for (int x = 0; x < y_width; x += 32, dst_ptr += 32, src_ptr += 32) {
-                __m256i y0 = _mm256_loadu2_m128i((const __m128i *)(src_ptr + 16), (const __m128i *)(src_ptr + 0));
-                __m256i y1 = _mm256_loadu2_m128i((const __m128i *)(src_ptr + 24), (const __m128i *)(src_ptr + 8));
-                y0 = _mm256_adds_epu16(y0, yrsftAdd);
-                y1 = _mm256_adds_epu16(y1, yrsftAdd);
-                y0 = _mm256_srli_epi16(y0, in_bit_depth - 8);
-                y1 = _mm256_srli_epi16(y1, in_bit_depth - 8);
-                y0 = _mm256_packus_epi16(y0, y1);
-                _mm256_storeu_si256((__m256i *)dst_ptr, y0);
-            }
-
-        }
+        const auto range = thread_y_range(crop[1] >> i, (height - crop[3]) >> i, thread_id, thread_n);
+        copy_y_plane<uint16_t, 16, uint8_t, 8>(dst[i], dst_y_pitch_byte, src[i], src_y_pitch_byte, width, crop, range);
     }
 }
+
 
 void convert_yuy2_to_nv12_avx2(void **dst_array, const void **src_array, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     const int crop_left   = crop[0];
@@ -718,14 +680,18 @@ void RGY_FORCEINLINE copy_y_plane(void *dst, int dst_y_pitch_byte, const void*sr
     Tout* dstLine = (Tout*)dst + dst_y_pitch * y_range.start_dst;
     const int y_width = width - crop_right - crop_left;
     for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch) {
+        auto shortRow = [&]() {
+            for (int x = 0; x < y_width; x++) {
+                dstLine[x] = (Tout)conv_bit_depth_<out_bit_depth, in_bit_depth, 0>(srcYLine[x]);
+            }
+        };
         if (in_bit_depth == out_bit_depth && sizeof(Tin) == sizeof(Tout)) {
             memcpy(dstLine, srcYLine, y_width * sizeof(Tin));
         } else if (sizeof(Tin) == 2 && sizeof(Tout) == 1) {
-            Tout* dst_ptr = dstLine;
-            const Tin* src_ptr = srcYLine;
-            const Tin* src_ptr_fin = src_ptr + y_width;
-            __m256i y0, y1;
-            for (; src_ptr < src_ptr_fin; dst_ptr += 32, src_ptr += 32) {
+            csp_simd_loop<32>(y_width, [&](int x) {
+                const auto src_ptr = srcYLine + x;
+                auto dst_ptr = dstLine + x;
+                __m256i y0, y1;
                 y0 = _mm256_set_m128i(_mm_loadu_si128((__m128i*)(src_ptr + 16)), _mm_loadu_si128((__m128i*)(src_ptr + 0)));
                 y1 = _mm256_set_m128i(_mm_loadu_si128((__m128i*)(src_ptr + 24)), _mm_loadu_si128((__m128i*)(src_ptr + 8)));
 
@@ -738,25 +704,23 @@ void RGY_FORCEINLINE copy_y_plane(void *dst, int dst_y_pitch_byte, const void*sr
                 y0 = _mm256_packus_epi16(y0, y1);
 
                 _mm256_storeu_si256((__m256i*)(dst_ptr + 0), y0);
-            }
+            }, shortRow);
         } else if (sizeof(Tin) == 1 && sizeof(Tout) == 2) {
-            Tout* dst_ptr = (Tout*)dstLine;
-            const Tin* src_ptr = srcYLine;
-            const Tin* src_ptr_fin = src_ptr + y_width;
-            __m256i y0, y1;
-            for (; src_ptr < src_ptr_fin; dst_ptr += 32, src_ptr += 32) {
+            csp_simd_loop<32>(y_width, [&](int x) {
+                const auto src_ptr = srcYLine + x;
+                auto dst_ptr = dstLine + x;
+                __m256i y0, y1;
                 y0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(src_ptr +  0)));
                 y1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(src_ptr + 16)));
                 y0 = _mm256_slli_epi16(y0, conv_bit_depth_lsft_<out_bit_depth, in_bit_depth, 0>());
                 y1 = _mm256_slli_epi16(y1, conv_bit_depth_lsft_<out_bit_depth, in_bit_depth, 0>());
                 _mm256_storeu_si256((__m256i*)(dst_ptr +  0), y0);
                 _mm256_storeu_si256((__m256i*)(dst_ptr + 16), y1);
-            }
+            }, shortRow);
         } else if (sizeof(Tin) == 2 && sizeof(Tout) == 2) {
-            Tout* dst_ptr = dstLine;
-            const Tin* src_ptr = srcYLine;
-            const Tin* src_ptr_fin = src_ptr + y_width;
-            for (; src_ptr < src_ptr_fin; dst_ptr += 32, src_ptr += 32) {
+            csp_simd_loop<32>(y_width, [&](int x) {
+                const auto src_ptr = srcYLine + x;
+                auto dst_ptr = dstLine + x;
                 __m256i y0 = _mm256_loadu_si256((const __m256i*)(src_ptr +  0));
                 __m256i y1 = _mm256_loadu_si256((const __m256i*)(src_ptr + 16));
                 if (out_bit_depth > in_bit_depth) {
@@ -772,7 +736,7 @@ void RGY_FORCEINLINE copy_y_plane(void *dst, int dst_y_pitch_byte, const void*sr
                 }
                 _mm256_storeu_si256((__m256i*)(dst_ptr +  0), y0);
                 _mm256_storeu_si256((__m256i*)(dst_ptr + 16), y1);
-            }
+            }, shortRow);
         }
     }
 }
