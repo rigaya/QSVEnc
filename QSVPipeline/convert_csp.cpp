@@ -2437,11 +2437,24 @@ template<int inDepth, int outDepth, bool split>
 void convert_nv12_avx512(void **dst, const void **src, int width, int srcPitch, int uvPitch, int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop);
 template<int depth, bool p010, bool uvOnly = false>
 void convert_yv12_avx512(void **dst, const void **src, int width, int srcPitch, int uvPitch, int dstPitch, int dstUVPitch, int height, int, int id, int threads, int *crop);
+// 420と444の変換は入出力形式から配置を判定し、両走査方式を同じ行で登録する。
+template<RGY_CSP from, RGY_CSP to, int inDepth, int outDepth>
+static ConvertCSP chroma_avx512_entry() {
+    constexpr bool expand = from == RGY_CSP_NV12 || from == RGY_CSP_P010 || from == RGY_CSP_YV12
+        || (from >= RGY_CSP_YV12_09 && from <= RGY_CSP_YV12_16);
+    constexpr auto half = expand ? from : to;
+    constexpr bool semi = half == RGY_CSP_NV12 || half == RGY_CSP_P010;
+    constexpr bool packed = to == RGY_CSP_VUYA || to == RGY_CSP_Y410;
+    return { from, to, false, { convert_chroma_avx512<inDepth, outDepth, expand, semi, false, packed>,
+        convert_chroma_avx512<inDepth, outDepth, expand, semi, true, packed> }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW };
+}
+#define FUNC_AVX512_CHROMA(from, to, src, dst) chroma_avx512_entry<from, to, src, dst>(),
 #define FUNC_AVX512(from, to, uv, ...) { from, to, uv, { __VA_ARGS__, __VA_ARGS__ }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW },
 #define FUNC_AVX2(from, to, uv_only, funcp, funci, simd) { from, to, uv_only, { funcp, funci }, simd },
 #define FUNC_AVX(from, to, uv_only, funcp, funci, simd) { from, to, uv_only, { funcp, funci }, simd },
 #define FUNC_SSE(from, to, uv_only, funcp, funci, simd) { from, to, uv_only, { funcp, funci }, simd },
 #else
+#define FUNC_AVX512_CHROMA(from, to, src, dst)
 #define FUNC_AVX512(from, to, uv, ...)
 #define FUNC_AVX2(from, to, uv_only, funcp, funci, simd)
 #define FUNC_AVX(from, to, uv_only, funcp, funci, simd)
@@ -2459,16 +2472,6 @@ void convert_yv12_avx512(void **dst, const void **src, int width, int srcPitch, 
 #define NONE  (RGY_SIMD::NONE)
 
 static const ConvertCSP funcList[] = {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)
-#define CHROMA_PAIR(full, depth, half, bits, semi) \
-    { full, half, false, { convert_chroma_avx512<depth, bits, false, semi, false>, convert_chroma_avx512<depth, bits, false, semi, true> }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW }, \
-    { half, full, false, { convert_chroma_avx512<bits, depth, true, semi, false>, convert_chroma_avx512<bits, depth, true, semi, true> }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW },
-#define PACKED_444(full, depth, half, bits, semi) \
-    { half, full, false, { convert_chroma_avx512<bits, depth, true, semi, false, true>, convert_chroma_avx512<bits, depth, true, semi, true, true> }, RGY_SIMD::AVX512F | RGY_SIMD::AVX512BW },
-#include "convert_csp_avx512_pairs.inc"
-#undef PACKED_444
-#undef CHROMA_PAIR
-#endif
 #if !FOR_AUO
     FUNC_AVX2( RGY_CSP_NV12,      RGY_CSP_NV12,      false,  copy_nv12_to_nv12_avx2,              copy_nv12_to_nv12_avx2,              AVX2|AVX)
     FUNC_SSE(  RGY_CSP_NV12,      RGY_CSP_NV12,      false,  copy_nv12_to_nv12_sse2,              copy_nv12_to_nv12_sse2,              SSE2 )
@@ -2499,6 +2502,7 @@ static const ConvertCSP funcList[] = {
     FUNC_AVX(  RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_avx,      convert_yv12_to_nv12_avx,      AVX )
     FUNC_SSE(  RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_sse2,     convert_yv12_to_nv12_sse2,     SSE2 )
     FUNC__C_(  RGY_CSP_YV12, RGY_CSP_NV12, false, convert_yv12_to_nv12_c,        convert_yv12_to_nv12_c,        NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444,     8,  8)
     FUNC__C_(  RGY_CSP_YV12, RGY_CSP_YUV444, false, convert_yv12_p_to_yuv444,    convert_yv12_i_to_yuv444,      NONE )
     FUNC_AVX512(RGY_CSP_YV12, RGY_CSP_NV12, true, convert_yv12_avx512<8, false, true>)
     FUNC_AVX2( RGY_CSP_YV12, RGY_CSP_NV12, true,  convert_uv_yv12_to_nv12_avx2,  convert_uv_yv12_to_nv12_avx2,  AVX2|AVX )
@@ -2598,6 +2602,7 @@ static const ConvertCSP funcList[] = {
     FUNC_AVX(  RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010_avx,            convert_yv12_to_p010_avx,     AVX )
     FUNC_SSE(  RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010_sse2,           convert_yv12_to_p010_sse2,    SSE2 )
     FUNC__C_(  RGY_CSP_YV12,      RGY_CSP_P010,      false, convert_yv12_to_p010,                convert_yv12_to_p010,         NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_16,  8, 16)
     FUNC__C_(  RGY_CSP_YV12,      RGY_CSP_YUV444_16, false, convert_yv12_p_to_yuv444_16bit,      convert_yv12_i_to_yuv444_16bit, NONE )
     FUNC_AVX512(RGY_CSP_YV12_16, RGY_CSP_NV12, false, convert_yv12_avx512<16, false>)
     FUNC_AVX2( RGY_CSP_YV12_16,   RGY_CSP_NV12,      false, convert_yv12_16_to_nv12_avx2,        convert_yv12_16_to_nv12_avx2, AVX2|AVX )
@@ -2703,16 +2708,66 @@ static const ConvertCSP funcList[] = {
     FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_YV12_12,   false, convert_yuv420_16_to_yuv420_12_c,    convert_yuv420_16_to_yuv420_12_c,    NONE )
     FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_YV12_10,   false, convert_yuv420_16_to_yuv420_10_c,    convert_yuv420_16_to_yuv420_10_c,    NONE )
 
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444,    16,  8)
     FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_YUV444,    false, convert_yv12_16_p_to_yuv444,         convert_yv12_16_i_to_yuv444,  NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444,    14,  8)
     FUNC__C_(  RGY_CSP_YV12_14,   RGY_CSP_YUV444,    false, convert_yv12_14_p_to_yuv444,         convert_yv12_14_i_to_yuv444,  NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444,    12,  8)
     FUNC__C_(  RGY_CSP_YV12_12,   RGY_CSP_YUV444,    false, convert_yv12_12_p_to_yuv444,         convert_yv12_12_i_to_yuv444,  NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444,    10,  8)
     FUNC__C_(  RGY_CSP_YV12_10,   RGY_CSP_YUV444,    false, convert_yv12_10_p_to_yuv444,         convert_yv12_10_i_to_yuv444,  NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444,     9,  8)
     FUNC__C_(  RGY_CSP_YV12_09,   RGY_CSP_YUV444,    false, convert_yv12_09_p_to_yuv444,         convert_yv12_09_i_to_yuv444,  NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_16, 16, 16)
     FUNC__C_(  RGY_CSP_YV12_16,   RGY_CSP_YUV444_16, false, convert_yv12_16_p_to_yuv444_16bit,   convert_yv12_16_i_to_yuv444_16bit, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_16, 14, 16)
     FUNC__C_(  RGY_CSP_YV12_14,   RGY_CSP_YUV444_16, false, convert_yv12_14_p_to_yuv444_16bit,   convert_yv12_14_i_to_yuv444_16bit, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_16, 12, 16)
     FUNC__C_(  RGY_CSP_YV12_12,   RGY_CSP_YUV444_16, false, convert_yv12_12_p_to_yuv444_16bit,   convert_yv12_12_i_to_yuv444_16bit, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_16, 10, 16)
     FUNC__C_(  RGY_CSP_YV12_10,   RGY_CSP_YUV444_16, false, convert_yv12_10_p_to_yuv444_16bit,   convert_yv12_10_i_to_yuv444_16bit, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_16,  9, 16)
     FUNC__C_(  RGY_CSP_YV12_09,   RGY_CSP_YUV444_16, false, convert_yv12_09_p_to_yuv444_16bit,   convert_yv12_09_i_to_yuv444_16bit, NONE )
+    // YV12から中間ビット深度のYUV444へ
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_14, 16, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_14, 14, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_14, 12, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_14, 10, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_14,  9, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_14,  8, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_12, 16, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_12, 14, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_12, 12, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_12, 10, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_12,  9, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_12,  8, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_10, 16, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_10, 14, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_10, 12, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_10, 10, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_10,  9, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_10,  8, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_YUV444_09, 16,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_YUV444_09, 14,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_YUV444_09, 12,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_YUV444_09, 10,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_YUV444_09,  9,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_YUV444_09,  8,  9)
+
+    // NV12・P010からYUV444へ
+    FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_16,  8, 16)
+    FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_16, 16, 16)
+    FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_14,  8, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_14, 16, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_12,  8, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_12, 16, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_10,  8, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_10, 16, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444_09,  8,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444_09, 16,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_YUV444,     8,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_YUV444,    16,  8)
+
     FUNC__C_(  RGY_CSP_YUV422,    RGY_CSP_NV12,      false, convert_yuv422_to_nv12,              convert_yuv422_i_to_nv12,       NONE )
     FUNC__C_(  RGY_CSP_YUV422,    RGY_CSP_P010,      false, convert_yuv422_to_p010,              convert_yuv422_i_to_p010,       NONE )
     FUNC__C_(  RGY_CSP_YUV422_16, RGY_CSP_NV12,      false, convert_yuv422_16_to_nv12,           convert_yuv422_16_i_to_nv12,    NONE )
@@ -2750,6 +2805,24 @@ static const ConvertCSP funcList[] = {
     FUNC_AVX2( RGY_CSP_YUV444,    RGY_CSP_YUV444,    false, copy_yuv444_to_yuv444_avx2,          copy_yuv444_to_yuv444_avx2,      AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444,    RGY_CSP_YUV444,    false, copy_yuv444_to_yuv444_sse2,          copy_yuv444_to_yuv444_sse2,      SSE2 )
     FUNC__C_(  RGY_CSP_YUV444,    RGY_CSP_YUV444,    false, copy_yuv444_to_yuv444_c,             copy_yuv444_to_yuv444_c,         NONE )
+    // 420からQSV用のパック形式へ
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_VUYA,      16,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_VUYA,      14,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_VUYA,      12,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_VUYA,      10,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_VUYA,       9,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_VUYA,       8,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_VUYA,       8,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_VUYA,      16,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_Y410,      16, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_Y410,      14, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_12,   RGY_CSP_Y410,      12, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_10,   RGY_CSP_Y410,      10, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12_09,   RGY_CSP_Y410,       9, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YV12,      RGY_CSP_Y410,       8, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_NV12,      RGY_CSP_Y410,       8, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_P010,      RGY_CSP_Y410,      16, 10)
+
     FUNC_AVX2( RGY_CSP_YUV444_16, RGY_CSP_VUYA,      false, copy_yuv444_16_to_ayuv444_avx2,      copy_yuv444_16_to_ayuv444_avx2,  AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444_16, RGY_CSP_VUYA,      false, copy_yuv444_16_to_ayuv444_sse2,      copy_yuv444_16_to_ayuv444_sse2,  SSE2 )
     FUNC_AVX2( RGY_CSP_YUV444_14, RGY_CSP_VUYA,      false, copy_yuv444_14_to_ayuv444_avx2,      copy_yuv444_14_to_ayuv444_avx2,  AVX2|AVX )
@@ -2789,28 +2862,78 @@ static const ConvertCSP funcList[] = {
     FUNC__C_(  RGY_CSP_NV24,      RGY_CSP_YUV444_14, false, convert_nv24_to_yuv444_14,           convert_nv24_to_yuv444_14,   NONE )
     FUNC__C_(  RGY_CSP_NV24,      RGY_CSP_YUV444_12, false, convert_nv24_to_yuv444_12,           convert_nv24_to_yuv444_12,   NONE )
     FUNC__C_(  RGY_CSP_NV24,      RGY_CSP_YUV444_10, false, convert_nv24_to_yuv444_10,           convert_nv24_to_yuv444_10,   NONE )
+    // YUV444からYV12へ
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_16,   16, 16)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_16,   14, 16)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_16,   12, 16)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_16,   10, 16)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_16,    9, 16)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_16,    8, 16)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_14,   16, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_14,   14, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_14,   12, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_14,   10, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_14,    9, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_14,    8, 14)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_12,   16, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_12,   14, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_12,   12, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_12,   10, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_12,    9, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_12,    8, 12)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_10,   16, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_10,   14, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_10,   12, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_10,   10, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_10,    9, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_10,    8, 10)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12_09,   16,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12_09,   14,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12_09,   12,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12_09,   10,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12_09,    9,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12_09,    8,  9)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_YV12,      16,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_YV12,      14,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_YV12,      12,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_YV12,      10,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_YV12,       9,  8)
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_YV12,       8,  8)
+
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_NV12,       8,  8)
     FUNC_AVX2( RGY_CSP_YUV444,    RGY_CSP_NV12,      false, convert_yuv444_to_nv12_p_avx2,       convert_yuv444_to_nv12_i,    AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444,    RGY_CSP_NV12,      false, convert_yuv444_to_nv12_p,            convert_yuv444_to_nv12_i,    NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444,    RGY_CSP_P010,       8, 16)
     FUNC_AVX2( RGY_CSP_YUV444,    RGY_CSP_P010,      false, convert_yuv444_to_p010_p_avx2,       convert_yuv444_to_p010_i,    AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444,    RGY_CSP_P010,      false, convert_yuv444_to_p010_p,            convert_yuv444_to_p010_i,    NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_NV12,      16,  8)
     FUNC_AVX2( RGY_CSP_YUV444_16, RGY_CSP_NV12,      false, convert_yuv444_16_to_nv12_p_avx2,    convert_yuv444_16_to_nv12_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_16, RGY_CSP_NV12,      false, convert_yuv444_16_to_nv12_p,         convert_yuv444_16_to_nv12_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_NV12,      14,  8)
     FUNC_AVX2( RGY_CSP_YUV444_14, RGY_CSP_NV12,      false, convert_yuv444_14_to_nv12_p_avx2,    convert_yuv444_14_to_nv12_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_14, RGY_CSP_NV12,      false, convert_yuv444_14_to_nv12_p,         convert_yuv444_14_to_nv12_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_NV12,      12,  8)
     FUNC_AVX2( RGY_CSP_YUV444_12, RGY_CSP_NV12,      false, convert_yuv444_12_to_nv12_p_avx2,    convert_yuv444_12_to_nv12_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_12, RGY_CSP_NV12,      false, convert_yuv444_12_to_nv12_p,         convert_yuv444_12_to_nv12_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_NV12,      10,  8)
     FUNC_AVX2( RGY_CSP_YUV444_10, RGY_CSP_NV12,      false, convert_yuv444_10_to_nv12_p_avx2,    convert_yuv444_10_to_nv12_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_10, RGY_CSP_NV12,      false, convert_yuv444_10_to_nv12_p,         convert_yuv444_10_to_nv12_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_NV12,       9,  8)
     FUNC_AVX2( RGY_CSP_YUV444_09, RGY_CSP_NV12,      false, convert_yuv444_09_to_nv12_p_avx2,    convert_yuv444_09_to_nv12_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_09, RGY_CSP_NV12,      false, convert_yuv444_09_to_nv12_p,         convert_yuv444_09_to_nv12_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_16, RGY_CSP_P010,      16, 16)
     FUNC_AVX2( RGY_CSP_YUV444_16, RGY_CSP_P010,      false, convert_yuv444_16_to_p010_p_avx2,    convert_yuv444_16_to_p010_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_16, RGY_CSP_P010,      false, convert_yuv444_16_to_p010_p,         convert_yuv444_16_to_p010_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_14, RGY_CSP_P010,      14, 16)
     FUNC_AVX2( RGY_CSP_YUV444_14, RGY_CSP_P010,      false, convert_yuv444_14_to_p010_p_avx2,    convert_yuv444_14_to_p010_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_14, RGY_CSP_P010,      false, convert_yuv444_14_to_p010_p,         convert_yuv444_14_to_p010_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_12, RGY_CSP_P010,      12, 16)
     FUNC_AVX2( RGY_CSP_YUV444_12, RGY_CSP_P010,      false, convert_yuv444_12_to_p010_p_avx2,    convert_yuv444_12_to_p010_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_12, RGY_CSP_P010,      false, convert_yuv444_12_to_p010_p,         convert_yuv444_12_to_p010_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_10, RGY_CSP_P010,      10, 16)
     FUNC_AVX2( RGY_CSP_YUV444_10, RGY_CSP_P010,      false, convert_yuv444_10_to_p010_p_avx2,    convert_yuv444_10_to_p010_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_10, RGY_CSP_P010,      false, convert_yuv444_10_to_p010_p,         convert_yuv444_10_to_p010_i, NONE )
+    FUNC_AVX512_CHROMA(RGY_CSP_YUV444_09, RGY_CSP_P010,       9, 16)
     FUNC_AVX2( RGY_CSP_YUV444_09, RGY_CSP_P010,      false, convert_yuv444_09_to_p010_p_avx2,    convert_yuv444_09_to_p010_i, AVX2|AVX )
     FUNC__C_(  RGY_CSP_YUV444_09, RGY_CSP_P010,      false, convert_yuv444_09_to_p010_p,         convert_yuv444_09_to_p010_i, NONE )
     FUNC_AVX2( RGY_CSP_YUV444_16, RGY_CSP_YUV444_16, false, convert_yuv444_16_to_yuv444_16_avx2, convert_yuv444_16_to_yuv444_16_avx2, AVX2|AVX )
@@ -2895,6 +3018,15 @@ static const ConvertCSP funcList[] = {
     FUNC_AVX2( RGY_CSP_GBR_16, RGY_CSP_GBR,    false, convert_yuv444_16_to_yuv444_avx2,    convert_yuv444_16_to_yuv444_avx2, AVX2|AVX )
     FUNC_SSE(  RGY_CSP_GBR_16, RGY_CSP_GBR,    false, convert_yuv444_16_to_yuv444_sse2,    convert_yuv444_16_to_yuv444_sse2, SSE2 )
     FUNC__C_(  RGY_CSP_GBR_16, RGY_CSP_GBR,    false, convert_yuv444_16_to_yuv444_c,       convert_yuv444_16_to_yuv444_c,    NONE )
+#else
+    // 入力リーダーなしの構成でも従来どおり420・444間のAVX512変換を残す。
+#define PACKED_444(full, depth, half, bits, semi) FUNC_AVX512_CHROMA(half, full, bits, depth)
+#define CHROMA_PAIR(full, depth, half, bits, semi) \
+    FUNC_AVX512_CHROMA(full, half, depth, bits) \
+    FUNC_AVX512_CHROMA(half, full, bits, depth)
+#include "convert_csp_avx512_pairs.inc"
+#undef CHROMA_PAIR
+#undef PACKED_444
 #endif
     // CLIからもYC48の全実装を診断できるようにする。通常の選択条件はget_convert_csp_funcで判定する。
     FUNC_SSE(  RGY_CSP_YC48,      RGY_CSP_YUV444,    false,  convert_yc48_to_yuv444_avx,          convert_yc48_to_yuv444_avx,          AVX )
