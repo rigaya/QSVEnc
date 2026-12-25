@@ -30,6 +30,9 @@
     <ClCompile Include="convert_csp_avx2.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
+    <ClCompile Include="convert_csp_avx512.cpp">
+      <Filter>ソース ファイル</Filter>
+    </ClCompile>
     <ClCompile Include="rgy_vapoursynth_wrapper.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>

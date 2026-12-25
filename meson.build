@@ -927,6 +927,7 @@ simd_avx2_lib = static_library('simd_avx2',
 
 simd_avx512_lib = static_library('simd_avx512',
   [
+    'QSVPipeline/convert_csp_avx512.cpp',
     'QSVPipeline/rgy_bitstream_avx512bw.cpp',
     'QSVPipeline/rgy_faw_avx512bw.cpp',
     'QSVPipeline/rgy_memmem_avx512bw.cpp',
