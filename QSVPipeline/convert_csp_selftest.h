@@ -12,6 +12,7 @@ namespace csp_selftest {
 
 struct Case {
     int width, left, right, top, bottom, padding, threads;
+    int srcPadding = 0, offset = 0, rows = 36;
 };
 
 static int packedRGBBytes(RGY_CSP csp) {
@@ -66,23 +67,30 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     const int dstBytes = simd.csp_to == RGY_CSP_YC48 ? 6 : (simd.csp_to == RGY_CSP_VUYA || simd.csp_to == RGY_CSP_Y410) ? 4 : RGY_CSP_BIT_DEPTH[simd.csp_to] > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_to));
     const int planes = RGY_CSP_PLANES[simd.csp_to];
     const int width = c.width + c.left + c.right;
-    constexpr int outHeight = 36;
+    const int outHeight = c.rows;
     const int height = outHeight + c.top + c.bottom;
     const int rowBytes[] = { c.width * dstBytes, c.width * dstBytes / (dstHalf && planes == 3 ? 2 : 1) };
     const int pitches[] = { rowBytes[0] + c.padding, rowBytes[1] + c.padding };
     int crop[] = { c.left, c.top, c.right, c.bottom };
-    const int guard = 1024 + 4 * pitches[0];
+    const int guard = 1024 + 4 * pitches[0] + c.offset;
     constexpr uint8_t sentinel = 0xcd;
     using Buffer = std::vector<uint8_t>;
     std::array<Buffer, 4> input;
+    const int srcPitch = width * srcBytes + c.srcPadding;
+    const int uvPitch = srcPitch / (subsampled && planarSrc ? 2 : 1);
+    unsigned seed = 0x64327u;
     const void *src[4] = {};
     for (int p = 0; p < srcPlanes; p++) {
-        const int samples = width * height / (p && subsampled ? (half && planarSrc ? 4 : 2) : 1);
+        const int samples = (p ? uvPitch : srcPitch) * (p && half ? height / 2 : height) / srcBytes;
         // 末尾に余白を付けず、ASanビルドで最終行からの読み越しを検出できるようにする。
         input[p].resize(samples * srcBytes + guard);
         const unsigned mask = (1u << depth) - 1;
         for (int i = 0; i < samples * (depth == 8 ? srcBytes : srcBytes / 2); i++) {
-            const unsigned v = i % 17 == 0 ? mask : i % 17 == 1 ? 0 : ((i * 7919u + p * 353u) & mask);
+            // 固定シードで再現し、縮小時の丸め境界と飽和域も含める。
+            seed = seed * 1664525u + 1013904223u;
+            const unsigned mid = (mask + 1) >> 9;
+            const unsigned edge[] = { 0, mask, mid - 1, mid, mid + 1, mask - mid, mask - mid + 1 };
+            const unsigned v = (i % 17 < 7 ? edge[i % 17] : seed >> 16) & mask;
             if (simd.csp_from == RGY_CSP_YC48) ((int16_t *)(input[p].data() + guard))[i] = (int16_t)((i * 73 % 4097) - (i % 3 ? 2048 : 0));
             else if (depth == 8) input[p][guard + i] = (uint8_t)v;
             else ((uint16_t *)(input[p].data() + guard))[i] = (uint16_t)v;
@@ -102,8 +110,6 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     };
     // スカラー版のP010入力には左cropをバイト単位で加算する経路がある。
     // 比較側だけ入力位置を先に合わせ、cropなしの変換で期待値を作る。
-    const int srcPitch = width * srcBytes;
-    const int uvPitch = srcPitch / (subsampled && planarSrc ? 2 : 1);
     const void *cropped[4] = {};
     for (int p = 0; p < srcPlanes; p++) {
         const int y = p && half ? c.top / 2 : c.top;
@@ -205,16 +211,21 @@ static double benchmark(const ConvertCSP& entry, int width, int height) {
     const int pitch = width * (RGY_CSP_BIT_DEPTH[entry.csp_from] > 8 ? 2 : 1);
     const int outPitch = width * (entry.csp_to == RGY_CSP_P010 ? 2 : 1);
     const int size = pitch * height;
-    std::vector<uint8_t> input(size * 3 / 2, 1), output(outPitch * height * 3 / 2);
-    const void *src[] = { input.data(), input.data() + size, input.data() + size * 5 / 4 };
-    void *dst[] = { output.data(), output.data() + outPitch * height };
+    // 4Kは複数面を巡回し、同一フレームのキャッシュ再利用を避ける。
+    const int frames = height >= 2160 ? 8 : 1;
+    std::vector<uint8_t> input(size * 3 / 2 * frames, 1), output(outPitch * height * 3 / 2 * frames);
     int crop[4] = {};
-    const int loops = std::max(1, 16000000 / (width * height));
+    const int loops = std::max(frames, 16000000 / (width * height));
     std::array<double, 5> times;
     for (int i = -1; i < (int)times.size(); i++) {
         const auto start = std::chrono::steady_clock::now();
-        for (int j = 0; j < loops; j++)
+        for (int j = 0; j < loops; j++) {
+            auto in = input.data() + (j % frames) * size * 3 / 2;
+            auto out = output.data() + (j % frames) * outPitch * height * 3 / 2;
+            const void *src[] = { in, in + size, in + size * 5 / 4 };
+            void *dst[] = { out, out + outPitch * height };
             entry.func[0](dst, src, width, pitch, pitch / 2, outPitch, outPitch, height, height, 0, 1, crop);
+        }
         if (i >= 0) times[i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / loops;
     }
     std::sort(times.begin(), times.end());
@@ -272,6 +283,10 @@ static int run(const tstring& options = {}) {
             check({ 1440, 240, 240, 0, 0, 0, 4 });
             const auto chroma = RGY_CSP_CHROMA_FORMAT[entry.csp_to];
             const int unit = chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422 ? 2 : 1;
+            for (int w : { unit, 32 - unit, 64 + unit, 128 - unit, 256 + unit }) {
+                check({ w, unit, 2 * unit, 4, 4, 12, 8, 24, 4, 4 });
+                check({ w, 0, 0, 0, 0, 0, 2, 12, 12, 12 });
+            }
             for (int w = unit; w <= 130; w += unit) {
                 check({ w, 0, 0, 0, 0, 0, 1 });
                 check({ w, unit, 0, 4, 0, entry.csp_to == RGY_CSP_Y410 ? 4 : 2, 3 });
@@ -283,9 +298,9 @@ static int run(const tstring& options = {}) {
         _ftprintf(stderr, _T("%s %s→%s %s%s\n"), ok ? _T("OK") : _T("NG"), RGY_CSP_NAMES[from],
             RGY_CSP_NAMES[entry.csp_to], get_simd_str(entry.simd), entry.uv_only ? _T(" UVのみ") : _T(""));
         if (ok && bench) {
-            const auto small = benchmark(entry, 256, 64);
+            const auto cached = benchmark(entry, 256, 64);
             const auto full = benchmark(entry, 3840, 2160);
-            _ftprintf(stderr, _T("  256x64 %.2f us  3840x2160 %.2f us\n"), small, full);
+            _ftprintf(stderr, _T("  256x64 %.2f us  3840x2160 %.2f us\n"), cached, full);
         }
     }
     _ftprintf(stderr, _T("色変換 検査=%d 失敗=%d\n"), tested, failed);
