@@ -33,8 +33,32 @@
 #include "rgy_simd.h"
 #include "rgy_version.h"
 #include "convert_csp.h"
+#include "convert_csp_simd_loop.h"
 #include "rgy_frame_info.h"
 #include "rgy_osdep.h"
+
+template<int depth>
+void unpack_444_avx2(void **dst, const void **src, int width, int srcPitch, int, int dstPitch, int uvPitch, int height, int, int id, int threads, int *crop);
+template<int depth>
+void unpack_444_avx512(void **dst, const void **src, int width, int srcPitch, int, int dstPitch, int uvPitch, int height, int, int id, int threads, int *crop);
+
+template<int depth>
+static void unpack_444_c(void **dst, const void **src, int width, int srcPitch, int, int dstPitch, int uvPitch, int height, int, int id, int threads, int *crop) {
+    unpack_444<depth, 0>(dst, src, width, srcPitch, dstPitch, uvPitch, height, id, threads, crop, nullptr);
+}
+
+template<int depth>
+static void pack_ayuv_c(void **dst, const void **src, int width, int srcPitch, int srcUVPitch, int dstPitch, int, int height, int, int id, int threads, int *crop) {
+    using Src = std::conditional_t<depth == 8, uint8_t, uint16_t>;
+    const auto range = thread_y_range(crop[1], height - crop[3], id, threads);
+    for (int row = 0; row < range.len; row++) {
+        const auto plane = [&](int p) {
+            return (const Src *)((const uint8_t *)src[p] + (range.start_src + row) * (p ? srcUVPitch : srcPitch)) + crop[0];
+        };
+        auto out = (uint8_t *)dst[0] + (range.start_dst + row) * dstPitch;
+        csp_short_444_packed<depth>(out, plane(0), plane(1), plane(2), width - crop[0] - crop[2]);
+    }
+}
 
 void copy_nv12_to_nv12_sse2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
 void copy_p010_to_p010_sse2(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop);
@@ -2805,6 +2829,13 @@ static const ConvertCSP funcList[] = {
     FUNC_AVX2( RGY_CSP_YUV444,    RGY_CSP_YUV444,    false, copy_yuv444_to_yuv444_avx2,          copy_yuv444_to_yuv444_avx2,      AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444,    RGY_CSP_YUV444,    false, copy_yuv444_to_yuv444_sse2,          copy_yuv444_to_yuv444_sse2,      SSE2 )
     FUNC__C_(  RGY_CSP_YUV444,    RGY_CSP_YUV444,    false, copy_yuv444_to_yuv444_c,             copy_yuv444_to_yuv444_c,         NONE )
+    FUNC_AVX512(RGY_CSP_VUYA, RGY_CSP_YUV444, false, unpack_444_avx512<8>)
+    FUNC_AVX2( RGY_CSP_VUYA, RGY_CSP_YUV444, false, unpack_444_avx2<8>, unpack_444_avx2<8>, AVX2|AVX )
+    FUNC__C_(  RGY_CSP_VUYA, RGY_CSP_YUV444, false, unpack_444_c<8>, unpack_444_c<8>, NONE )
+    FUNC_AVX512(RGY_CSP_Y410, RGY_CSP_YUV444_10, false, unpack_444_avx512<10>)
+    FUNC_AVX2( RGY_CSP_Y410, RGY_CSP_YUV444_10, false, unpack_444_avx2<10>, unpack_444_avx2<10>, AVX2|AVX )
+    FUNC__C_(  RGY_CSP_Y410, RGY_CSP_YUV444_10, false, unpack_444_c<10>, unpack_444_c<10>, NONE )
+
     // 420からQSV用のパック形式へ
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_16,   RGY_CSP_VUYA,      16,  8)
     FUNC_AVX512_CHROMA(RGY_CSP_YV12_14,   RGY_CSP_VUYA,      14,  8)
@@ -2825,16 +2856,22 @@ static const ConvertCSP funcList[] = {
 
     FUNC_AVX2( RGY_CSP_YUV444_16, RGY_CSP_VUYA,      false, copy_yuv444_16_to_ayuv444_avx2,      copy_yuv444_16_to_ayuv444_avx2,  AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444_16, RGY_CSP_VUYA,      false, copy_yuv444_16_to_ayuv444_sse2,      copy_yuv444_16_to_ayuv444_sse2,  SSE2 )
+    FUNC__C_(  RGY_CSP_YUV444_16, RGY_CSP_VUYA,      false, pack_ayuv_c<16>, pack_ayuv_c<16>, NONE )
     FUNC_AVX2( RGY_CSP_YUV444_14, RGY_CSP_VUYA,      false, copy_yuv444_14_to_ayuv444_avx2,      copy_yuv444_14_to_ayuv444_avx2,  AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444_14, RGY_CSP_VUYA,      false, copy_yuv444_14_to_ayuv444_sse2,      copy_yuv444_14_to_ayuv444_sse2,  SSE2 )
+    FUNC__C_(  RGY_CSP_YUV444_14, RGY_CSP_VUYA,      false, pack_ayuv_c<14>, pack_ayuv_c<14>, NONE )
     FUNC_AVX2( RGY_CSP_YUV444_12, RGY_CSP_VUYA,      false, copy_yuv444_12_to_ayuv444_avx2,      copy_yuv444_12_to_ayuv444_avx2,  AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444_12, RGY_CSP_VUYA,      false, copy_yuv444_12_to_ayuv444_sse2,      copy_yuv444_12_to_ayuv444_sse2,  SSE2 )
+    FUNC__C_(  RGY_CSP_YUV444_12, RGY_CSP_VUYA,      false, pack_ayuv_c<12>, pack_ayuv_c<12>, NONE )
     FUNC_AVX2( RGY_CSP_YUV444_10, RGY_CSP_VUYA,      false, copy_yuv444_10_to_ayuv444_avx2,      copy_yuv444_10_to_ayuv444_avx2,  AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444_10, RGY_CSP_VUYA,      false, copy_yuv444_10_to_ayuv444_sse2,      copy_yuv444_10_to_ayuv444_sse2,  SSE2 )
+    FUNC__C_(  RGY_CSP_YUV444_10, RGY_CSP_VUYA,      false, pack_ayuv_c<10>, pack_ayuv_c<10>, NONE )
     FUNC_AVX2( RGY_CSP_YUV444_09, RGY_CSP_VUYA,      false, copy_yuv444_09_to_ayuv444_avx2,      copy_yuv444_09_to_ayuv444_avx2,  AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444_09, RGY_CSP_VUYA,      false, copy_yuv444_09_to_ayuv444_sse2,      copy_yuv444_09_to_ayuv444_sse2,  SSE2 )
+    FUNC__C_(  RGY_CSP_YUV444_09, RGY_CSP_VUYA,      false, pack_ayuv_c<9>, pack_ayuv_c<9>, NONE )
     FUNC_AVX2( RGY_CSP_YUV444,    RGY_CSP_VUYA,      false, copy_yuv444_to_ayuv444_avx2,         copy_yuv444_to_ayuv444_avx2,     AVX2|AVX )
     FUNC_SSE(  RGY_CSP_YUV444,    RGY_CSP_VUYA,      false, copy_yuv444_to_ayuv444_sse2,         copy_yuv444_to_ayuv444_sse2,     SSE2 )
+    FUNC__C_(  RGY_CSP_YUV444,    RGY_CSP_VUYA,      false, pack_ayuv_c<8>, pack_ayuv_c<8>, NONE )
     FUNC_AVX2( RGY_CSP_YUV444_16, RGY_CSP_Y410,      false, convert_yuv444_16_to_y410_avx2,      convert_yuv444_16_to_y410_avx2,  AVX2|AVX)
     FUNC_SSE(  RGY_CSP_YUV444_16, RGY_CSP_Y410,      false, convert_yuv444_16_to_y410_sse41,     convert_yuv444_16_to_y410_sse41, SSE41)
     FUNC_SSE(  RGY_CSP_YUV444_16, RGY_CSP_Y410,      false, convert_yuv444_16_to_y410_sse2,      convert_yuv444_16_to_y410_sse2,  SSE2)

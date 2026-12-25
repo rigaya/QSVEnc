@@ -141,7 +141,7 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
     const bool subsampled = half || RGY_CSP_CHROMA_FORMAT[simd.csp_from] == RGY_CHROMAFMT_YUV422;
     const bool planarSrc = simd.csp_from != RGY_CSP_NV12 && simd.csp_from != RGY_CSP_P010;
     const int depth = RGY_CSP_BIT_DEPTH[simd.csp_from];
-    const int srcBytes = simd.csp_from == RGY_CSP_YC48 ? 6 : packed422 || depth > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_from));
+    const int srcBytes = packed444(simd.csp_from) ? 4 : simd.csp_from == RGY_CSP_YC48 ? 6 : packed422 || depth > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_from));
     const int srcPlanes = RGY_CSP_PLANES[simd.csp_from];
     const int dstBytes = simd.csp_to == RGY_CSP_YC48 ? 6 : (simd.csp_to == RGY_CSP_VUYA || simd.csp_to == RGY_CSP_Y410) ? 4 : RGY_CSP_BIT_DEPTH[simd.csp_to] > 8 ? 2 : std::max(1, packedRGBBytes(simd.csp_to));
     const int planes = RGY_CSP_PLANES[simd.csp_to];
@@ -164,13 +164,14 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
         // 末尾に余白を付けず、ASanビルドで最終行からの読み越しを検出できるようにする。
         input[p].resize(samples * srcBytes + guard);
         const unsigned mask = (1u << depth) - 1;
-        for (int i = 0; i < samples * (depth == 8 ? srcBytes : srcBytes / 2); i++) {
+        for (int i = 0; i < samples * (depth == 8 || packed444(simd.csp_from) ? srcBytes : srcBytes / 2); i++) {
             // 固定シードで再現し、縮小時の丸め境界と飽和域も含める。
             seed = seed * 1664525u + 1013904223u;
             const unsigned mid = (mask + 1) >> 9;
             const unsigned edge[] = { 0, mask, mid - 1, mid, mid + 1, mask - mid, mask - mid + 1 };
             const unsigned v = (i % 17 < 7 ? edge[i % 17] : seed >> 16) & mask;
             if (simd.csp_from == RGY_CSP_YC48) ((int16_t *)(input[p].data() + guard))[i] = (int16_t)((i * 73 % 4097) - (i % 3 ? 2048 : 0));
+            else if (packed444(simd.csp_from)) input[p][guard + i] = (uint8_t)(seed >> 24);
             else if (depth == 8) input[p][guard + i] = (uint8_t)v;
             else ((uint16_t *)(input[p].data() + guard))[i] = (uint16_t)v;
         }
@@ -221,18 +222,6 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
         }
     } else if (half && packed444(simd.csp_to)) {
         referenceChroma(simd, cropped, pointers(reference).data(), srcPitch, uvPitch, pitches, c.width, outHeight, field != 0);
-    } else if (simd.csp_to == RGY_CSP_VUYA) {
-        auto dst = (uint8_t *)pointers(reference)[0];
-        const int shift = depth - 8;
-        for (int y = 0; y < outHeight; y++) {
-            for (int x = 0; x < c.width; x++) {
-                for (int p = 0; p < 3; p++) {
-                    const auto row = (const uint8_t *)cropped[p] + y * srcPitch;
-                    const int value = shift ? (((const uint16_t *)row)[x] + (1 << (shift - 1))) >> shift : row[x];
-                    dst[y * pitches[0] + 4 * x + 2 - p] = (uint8_t)std::min(value, 255);
-                }
-            }
-        }
     } else if ((is444(simd.csp_from) || is444(simd.csp_to)) && (!scalar || (half && outHeight == 2))) {
         referenceChroma(simd, cropped, pointers(reference).data(), srcPitch, uvPitch, pitches, c.width, outHeight, field != 0);
     } else if (scalar) {
@@ -291,11 +280,11 @@ static bool checkPlanes(const ConvertCSP& simd, const ConvertCSP *scalar, const 
 
 // 同一の入力を繰り返して計測し、初回を除く5回の中央値を返す。
 static double benchmark(const ConvertCSP& entry, int width, int height) {
-    const int pitch = width * (RGY_CSP_BIT_DEPTH[entry.csp_from] > 8 ? 2 : 1);
+    const int pitch = width * (packed444(entry.csp_from) ? 4 : RGY_CSP_BIT_DEPTH[entry.csp_from] > 8 ? 2 : 1);
     const int outPitch = width * (packed444(entry.csp_to) ? 4 : RGY_CSP_BIT_DEPTH[entry.csp_to] > 8 ? 2 : 1);
     const int size = pitch * height;
     const int outSize = outPitch * height;
-    const int srcC = is444(entry.csp_from) ? size : size / 4;
+    const int srcC = packed444(entry.csp_from) ? 0 : is444(entry.csp_from) ? size : size / 4;
     const int dstC = packed444(entry.csp_to) ? 0 : is444(entry.csp_to) ? outSize : outSize / 4;
     const int srcUVPitch = is444(entry.csp_from) || RGY_CSP_PLANES[entry.csp_from] == 2 ? pitch : pitch / 2;
     const int dstUVPitch = is444(entry.csp_to) || RGY_CSP_PLANES[entry.csp_to] == 2 ? outPitch : outPitch / 2;
@@ -349,7 +338,7 @@ static int run(const tstring& options = {}) {
             || (!output.empty() && _tcsicmp(output.c_str(), RGY_CSP_NAMES[entry.csp_to]))
             || (!simd.empty() && _tcsicmp(simd.c_str(), get_simd_str(entry.simd)))) continue;
         const bool resample = (is444(from) && is420(entry.csp_to)) || (is420(from) && (is444(entry.csp_to) || packed444(entry.csp_to)));
-        if (bench && !resample && (from == entry.csp_to || !is420(from) || !is420(entry.csp_to))) continue;
+        if (bench && !resample && !packed444(from) && (from == entry.csp_to || !is420(from) || !is420(entry.csp_to))) continue;
         const bool yc48 = from == RGY_CSP_YC48 || entry.csp_to == RGY_CSP_YC48;
         const bool rgb = packedRGBBytes(from) || packedRGBBytes(entry.csp_to) || entry.csp_to == RGY_CSP_RGB;
         // UVのみの実装も全成分版のスカラー出力を参照し、Yは番兵値のままか調べる。
@@ -359,7 +348,7 @@ static int run(const tstring& options = {}) {
                 if (list[j].csp_from == from && list[j].csp_to == entry.csp_to && list[j].simd == RGY_SIMD::SSE2) scalar = &list[j];
             }
         }
-        bool ok = scalar != nullptr || resample || rgb || entry.csp_to == RGY_CSP_VUYA;
+        bool ok = scalar != nullptr || resample || rgb;
         for (int field = 0; ok && field < 2; field++) {
             if (!yc48 && scalar && entry.func[field] == scalar->func[field]) continue;
             if (field && entry.func[0] == entry.func[1] && (!scalar || scalar->func[0] == scalar->func[1])) continue;

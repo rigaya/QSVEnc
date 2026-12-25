@@ -2772,6 +2772,26 @@ void convert_rgba64_to_rgba_16bit_avx2(void **dst, const void **src, int width, 
 }
 
 
+template<int depth>
+void unpack_444_avx2(void **dst, const void **src, int width, int srcPitch, int, int dstPitch, int uvPitch, int height, int, int id, int threads, int *crop) {
+    unpack_444<depth, 8>(dst, src, width, srcPitch, dstPitch, uvPitch, height, id, threads, crop,
+        [](const uint8_t *in, auto y, auto u, auto v) {
+            const auto pixels = _mm256_loadu_si256((const __m256i *)in);
+            const auto store = [&](auto ptr, __m256i data) {
+                const auto value = _mm256_and_si256(data, _mm256_set1_epi32((1 << depth) - 1));
+                const auto words = _mm_packus_epi32(_mm256_castsi256_si128(value), _mm256_extracti128_si256(value, 1));
+                if constexpr (depth == 8) _mm_storel_epi64((__m128i *)ptr, _mm_packus_epi16(words, words));
+                else _mm_storeu_si128((__m128i *)ptr, words);
+            };
+            store(y, _mm256_srli_epi32(pixels, depth == 8 ? 16 : 10));
+            store(u, _mm256_srli_epi32(pixels, depth == 8 ? 8 : 0));
+            store(v, _mm256_srli_epi32(pixels, depth == 8 ? 0 : 20));
+        });
+}
+
+template void unpack_444_avx2<8>(void **dst, const void **src, int width, int srcPitch, int, int dstPitch, int uvPitch, int height, int, int id, int threads, int *crop);
+template void unpack_444_avx2<10>(void **dst, const void **src, int width, int srcPitch, int, int dstPitch, int uvPitch, int height, int, int id, int threads, int *crop);
+
 #pragma warning(pop)
 #endif //#if defined(_MSC_VER) || defined(__AVX2__)
 #endif //#if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)

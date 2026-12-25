@@ -327,7 +327,27 @@ void convert_chroma_avx512(void **dst, const void **src, int width, int srcPitch
     }
 }
 
+template<int depth>
+void unpack_444_avx512(void **dst, const void **src, int width, int srcPitch, int, int dstPitch, int uvPitch, int height, int, int id, int threads, int *crop) {
+    unpack_444<depth, 16>(dst, src, width, srcPitch, dstPitch, uvPitch, height, id, threads, crop,
+        [](const uint8_t *in, auto y, auto u, auto v) {
+            const auto pixels = _mm512_loadu_si512(in);
+            if constexpr (depth == 8) {
+                _mm_storeu_si128((__m128i *)y, _mm512_cvtepi32_epi8(_mm512_srli_epi32(pixels, 16)));
+                _mm_storeu_si128((__m128i *)u, _mm512_cvtepi32_epi8(_mm512_srli_epi32(pixels, 8)));
+                _mm_storeu_si128((__m128i *)v, _mm512_cvtepi32_epi8(pixels));
+            } else {
+                const auto mask = _mm512_set1_epi32(1023);
+                _mm256_storeu_si256((__m256i *)y, _mm512_cvtepi32_epi16(_mm512_and_si512(_mm512_srli_epi32(pixels, 10), mask)));
+                _mm256_storeu_si256((__m256i *)u, _mm512_cvtepi32_epi16(_mm512_and_si512(pixels, mask)));
+                _mm256_storeu_si256((__m256i *)v, _mm512_cvtepi32_epi16(_mm512_and_si512(_mm512_srli_epi32(pixels, 20), mask)));
+            }
+        });
+}
+
 #define INSTANTIATE(...) template void __VA_ARGS__(void **, const void **, int, int, int, int, int, int, int, int, int, int *);
+INSTANTIATE(unpack_444_avx512<8>)
+INSTANTIATE(unpack_444_avx512<10>)
 INSTANTIATE(convert_nv12_avx512<8, 16, false>)
 INSTANTIATE(convert_nv12_avx512<16, 8, false>)
 INSTANTIATE(convert_yv12_avx512<8, false>)

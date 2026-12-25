@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include <type_traits>
+
 // 端数は最後のブロックを行末に揃えて再処理する。重複部分を同じ値で上書きできる変換に限る。
 // 1ブロックに満たない行だけは巻き戻せないため、小幅用の処理に渡す。
 template<int step, typename Block, typename ShortRow>
@@ -103,5 +105,43 @@ static RGY_FORCEINLINE void split_short_uv(const Src *src, Dst *u, Dst *v, int w
     for (int x = 0; x < width; x++) {
         u[x] = (Dst)conv_bit_depth_<depth, sizeof(Src) * 8, 0>(src[2 * x]);
         v[x] = (Dst)conv_bit_depth_<depth, sizeof(Src) * 8, 0>(src[2 * x + 1]);
+    }
+}
+
+// AYUVはメモリ上でV,U,Y,A、Y410は下位からU,Y,V,A。アルファは出力しない。
+template<int depth, int step, typename Block>
+static void unpack_444(void **dst, const void **src, int width, int srcPitch, int dstPitch, int uvPitch,
+    int height, int id, int threads, const int *crop, Block block) {
+    static_assert(depth == 8 || depth == 10);
+    using Dst = std::conditional_t<depth == 8, uint8_t, uint16_t>;
+    const int w = width - crop[0] - crop[2];
+    const auto range = thread_y_range(crop[1], height - crop[3], id, threads);
+    for (int row = 0; row < range.len; row++) {
+        const auto in = (const uint8_t *)src[0] + (range.start_src + row) * srcPitch + 4 * crop[0];
+        const int line = range.start_dst + row;
+        auto y = (Dst *)((uint8_t *)dst[0] + line * dstPitch);
+        auto u = (Dst *)((uint8_t *)dst[1] + line * uvPitch);
+        auto v = (Dst *)((uint8_t *)dst[2] + line * uvPitch);
+        const auto scalar = [&]() {
+            for (int x = 0; x < w; x++) {
+                const auto pixel = in + x * 4;
+                if constexpr (depth == 8) {
+                    y[x] = pixel[2];
+                    u[x] = pixel[1];
+                    v[x] = pixel[0];
+                } else {
+                    uint32_t value;
+                    memcpy(&value, pixel, sizeof(value));
+                    y[x] = (value >> 10) & 1023;
+                    u[x] = value & 1023;
+                    v[x] = (value >> 20) & 1023;
+                }
+            }
+        };
+        if constexpr (step == 0) {
+            scalar();
+        } else {
+            csp_simd_loop<step>(w, [&](int x) { block(in + 4 * x, y + x, u + x, v + x); }, scalar);
+        }
     }
 }
