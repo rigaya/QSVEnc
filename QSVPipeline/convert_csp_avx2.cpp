@@ -526,7 +526,7 @@ static void convert_yv12_to_p010_avx2_base(void **dst, const void **src, int wid
                 _mm256_storeu_si256((__m256i *)(dst_ptr +  0), y0);
                 _mm256_storeu_si256((__m256i *)(dst_ptr + 16), y1);
             }, [&]() {
-                csp_yv12_short_y<8>(dstRow, srcYLine, outWidth);
+                csp_short_plane<8>(dstRow, srcYLine, outWidth);
             });
         }
     }
@@ -610,7 +610,7 @@ static void convert_yv12_high_to_nv12_avx2_base(void **dst, const void **src, in
 
                 _mm256_storeu_si256((__m256i *)(dst_ptr + 0), y0);
             }, [&]() {
-                csp_yv12_short_y<in_bit_depth>(dstRow, srcYLine, outWidth);
+                csp_short_plane<in_bit_depth>(dstRow, srcYLine, outWidth);
             });
         }
     }
@@ -733,6 +733,12 @@ void RGY_FORCEINLINE copy_y_plane(void *dst, int dst_y_pitch_byte, const void*sr
                     y1 = _mm256_adds_epu16(y1, rsftAdd);
                     y0 = _mm256_srli_epi16(y0, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, 0>());
                     y1 = _mm256_srli_epi16(y1, conv_bit_depth_rsft_<out_bit_depth, in_bit_depth, 0>());
+                    if constexpr (in_bit_depth < 16) {
+                        // 16bit未満では飽和加算だけでは丸め後の上限を超える場合がある。
+                        const auto limit = _mm256_set1_epi16((1 << out_bit_depth) - 1);
+                        y0 = _mm256_min_epu16(y0, limit);
+                        y1 = _mm256_min_epu16(y1, limit);
+                    }
                 }
                 _mm256_storeu_si256((__m256i*)(dst_ptr +  0), y0);
                 _mm256_storeu_si256((__m256i*)(dst_ptr + 16), y1);
@@ -1180,7 +1186,7 @@ static void RGY_FORCEINLINE convert_yv12_high_to_p010_avx2_base(void **dst, cons
                     y0 = _mm256_slli_epi16(y0, 16 - in_bit_depth);
                     _mm256_storeu_si256((__m256i *)dst_ptr, y0);
                 }, [&]() {
-                    csp_yv12_short_y<in_bit_depth>(dstLine, srcYLine, outWidth);
+                    csp_short_plane<in_bit_depth>(dstLine, srcYLine, outWidth);
                 });
             }
         }
@@ -1523,34 +1529,9 @@ template<int in_bit_depth, int out_bit_depth>
 static void RGY_FORCEINLINE convert_yuv444_high_to_yuv444_high_avx2_base(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     static_assert(8 < in_bit_depth && in_bit_depth <= 16, "in_bit_depth must be 9-16.");
     static_assert(8 < out_bit_depth && out_bit_depth <= 16, "out_bit_depth must be 9-16.");
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const int src_y_pitch = src_y_pitch_byte >> 1;
-    const int dst_y_pitch = dst_y_pitch_byte >> 1;
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
+    const auto range = thread_y_range(crop[1], height - crop[3], thread_id, thread_n);
     for (int i = 0; i < 3; i++) {
-        const uint16_t *srcYLine = (const uint16_t *)src[i] + src_y_pitch * y_range.start_src + crop_left;
-        uint16_t *dstLine = (uint16_t *)dst[i] + dst_y_pitch * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
-        for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch) {
-            if (in_bit_depth == out_bit_depth) {
-                avx2_memcpy<true>((uint8_t *)dstLine, (const uint8_t *)srcYLine, y_width * (int)sizeof(uint16_t));
-            } else {
-                const uint16_t *src_ptr = srcYLine;
-                uint16_t *dst_ptr = dstLine;
-                for (int x = 0; x < y_width; x += 16, dst_ptr += 16, src_ptr += 16) {
-                    __m256i x0 = _mm256_loadu_si256((const __m256i *)src_ptr);
-                    if (out_bit_depth > in_bit_depth) {
-                        x0 = _mm256_slli_epi16(x0, std::max(out_bit_depth - in_bit_depth, 0));
-                    } else {
-                        x0 = _mm256_srli_epi16(x0, std::max(in_bit_depth - out_bit_depth, 0));
-                    }
-                    _mm256_storeu_si256((__m256i *)dst_ptr, x0);
-                }
-            }
-        }
+        copy_y_plane<uint16_t, in_bit_depth, uint16_t, out_bit_depth>(dst[i], dst_y_pitch_byte, src[i], src_y_pitch_byte, width, crop, range);
     }
 }
 #pragma warning(pop)
@@ -1641,33 +1622,9 @@ void convert_yuv444_09_to_yuv444_10_avx2(void **dst, const void **src, int width
 template<int out_bit_depth>
 void convert_yuv444_to_yuv444_high_avx2_base(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     static_assert(8 < out_bit_depth && out_bit_depth <= 16, "out_bit_depth must be 9-16.");
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const int dst_y_pitch = dst_y_pitch_byte >> 1;
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
+    const auto range = thread_y_range(crop[1], height - crop[3], thread_id, thread_n);
     for (int i = 0; i < 3; i++) {
-        uint8_t *srcYLine = (uint8_t *)src[i] + src_y_pitch_byte * y_range.start_src + crop_left;
-        uint16_t *dstLine = (uint16_t *)dst[i] + dst_y_pitch * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
-        for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch) {
-            uint8_t *src_ptr = srcYLine;
-            uint16_t *dst_ptr = dstLine;
-            for (int x = 0; x < y_width; x += 32, dst_ptr += 32, src_ptr += 32) {
-                __m256i y0, y1;
-                y0 = _mm256_loadu_si256((const __m256i *)src_ptr);
-                y0 = _mm256_permute4x64_epi64(y0, _MM_SHUFFLE(3,1,2,0));
-                y1 = _mm256_unpackhi_epi8(_mm256_setzero_si256(), y0);
-                y0 = _mm256_unpacklo_epi8(_mm256_setzero_si256(), y0);
-                if (out_bit_depth < 16) {
-                    y0 = _mm256_srli_epi16(y0, 16 - out_bit_depth);
-                    y1 = _mm256_srli_epi16(y1, 16 - out_bit_depth);
-                }
-                _mm256_storeu_si256((__m256i *)(dst_ptr +  0), y0);
-                _mm256_storeu_si256((__m256i *)(dst_ptr + 16), y1);
-            }
-        }
+        copy_y_plane<uint8_t, 8, uint16_t, out_bit_depth>(dst[i], dst_y_pitch_byte, src[i], src_y_pitch_byte, width, crop, range);
     }
 }
 
@@ -1690,31 +1647,9 @@ void convert_yuv444_to_yuv444_10_avx2(void **dst, const void **src, int width, i
 template<int in_bit_depth>
 static void RGY_FORCEINLINE convert_yuv444_high_to_yuv444_avx2_base(void **dst, const void **src, int width, int src_y_pitch_byte, int src_uv_pitch_byte, int dst_y_pitch_byte, int dst_uv_pitch_byte, int height, int dst_height, int thread_id, int thread_n, int *crop) {
     static_assert(8 < in_bit_depth && in_bit_depth <= 16, "in_bit_depth must be 9-16.");
-    const int crop_left   = crop[0];
-    const int crop_up     = crop[1];
-    const int crop_right  = crop[2];
-    const int crop_bottom = crop[3];
-    const int src_y_pitch = src_y_pitch_byte >> 1;
-    const __m256i yrsftAdd = _mm256_set1_epi16((short)conv_bit_depth_rsft_add_<8, in_bit_depth, 0>());
-    const auto y_range = thread_y_range(crop_up, height - crop_bottom, thread_id, thread_n);
+    const auto range = thread_y_range(crop[1], height - crop[3], thread_id, thread_n);
     for (int i = 0; i < 3; i++) {
-        uint16_t *srcYLine = (uint16_t *)src[i] + src_y_pitch * y_range.start_src + crop_left;
-        uint8_t *dstLine = (uint8_t *)dst[i] + dst_y_pitch_byte * y_range.start_dst;
-        const int y_width = width - crop_right - crop_left;
-        for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch_byte) {
-            uint16_t *src_ptr = srcYLine;
-            uint8_t *dst_ptr = dstLine;
-            for (int x = 0; x < y_width; x += 32, dst_ptr += 32, src_ptr += 32) {
-                __m256i y0 = _mm256_loadu2_m128i((const __m128i *)(src_ptr + 16), (const __m128i *)(src_ptr +  0));
-                __m256i y1 = _mm256_loadu2_m128i((const __m128i *)(src_ptr + 24), (const __m128i *)(src_ptr +  8));
-                y0 = _mm256_adds_epu16(y0, yrsftAdd);
-                y1 = _mm256_adds_epu16(y1, yrsftAdd);
-                y0 = _mm256_srli_epi16(y0, in_bit_depth - 8);
-                y1 = _mm256_srli_epi16(y1, in_bit_depth - 8);
-                y0 = _mm256_packus_epi16(y0, y1);
-                _mm256_storeu_si256((__m256i *)dst_ptr, y0);
-            }
-        }
+        copy_y_plane<uint16_t, in_bit_depth, uint8_t, 8>(dst[i], dst_y_pitch_byte, src[i], src_y_pitch_byte, width, crop, range);
     }
 }
 #pragma warning(pop)

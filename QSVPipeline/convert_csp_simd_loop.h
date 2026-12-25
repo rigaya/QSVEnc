@@ -18,9 +18,9 @@ static RGY_FORCEINLINE void csp_simd_loop(int width, Block block, ShortRow short
     }
 }
 
-// 1ブロック未満のYV12変換は命令セットによらず同じ式を使う。
+// 1ブロック未満の深度変換は命令セットによらず同じ式を使う。
 template<int depth, typename Dst, typename Src>
-static RGY_FORCEINLINE void csp_yv12_short_y(Dst *dst, const Src *src, int width) {
+static RGY_FORCEINLINE void csp_short_plane(Dst *dst, const Src *src, int width) {
     for (int x = 0; x < width; x++) {
         dst[x] = (Dst)conv_bit_depth_<sizeof(Dst) * 8, depth, 0>(src[x]);
     }

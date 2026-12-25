@@ -951,7 +951,7 @@ static void convert_yv12_to_p010_simd(void **dst, const void **src, int width, i
                 _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
                 _mm_storeu_si128((__m128i *)(dst_ptr + 8), x1);
             }, [&]() {
-                csp_yv12_short_y<8>(dstRow, srcYLine, outWidth);
+                csp_short_plane<8>(dstRow, srcYLine, outWidth);
             });
         }
     }
@@ -1022,7 +1022,7 @@ static void convert_yv12_high_to_nv12_simd(void **dst, const void **src, int wid
 
                 _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
             }, [&]() {
-                csp_yv12_short_y<in_bit_depth>(dstRow, srcYLine, outWidth);
+                csp_short_plane<in_bit_depth>(dstRow, srcYLine, outWidth);
             });
         }
     }
@@ -1088,7 +1088,7 @@ static void RGY_FORCEINLINE convert_yv12_high_to_p010_simd(void **dst, const voi
                     x0 = _mm_slli_epi16(x0, 16 - in_bit_depth);
                     _mm_storeu_si128((__m128i *)dst_ptr, x0);
                 }, [&]() {
-                    csp_yv12_short_y<in_bit_depth>(dstLine, srcYLine, outWidth);
+                    csp_short_plane<in_bit_depth>(dstLine, srcYLine, outWidth);
                 });
             }
         }
@@ -1487,16 +1487,18 @@ static void RGY_FORCEINLINE convert_yuv444_to_yuv444_16_simd(void **dst, const v
         uint16_t *dstLine = (uint16_t *)dst[i] + dst_y_pitch * y_range.start_dst;
         const int y_width = width - crop_right - crop_left;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch_byte, dstLine += dst_y_pitch) {
-            uint8_t *src_ptr = srcYLine;
-            uint16_t *dst_ptr = dstLine;
-            for (int x = 0; x < y_width; x += 16, dst_ptr += 16, src_ptr += 16) {
+            csp_simd_loop<16>(y_width, [&](int x) {
+                const auto src_ptr = srcYLine + x;
+                auto dst_ptr = dstLine + x;
                 __m128i x0, x1;
                 x0 = _mm_loadu_si128((const __m128i *)src_ptr);
                 x1 = _mm_unpackhi_epi8(_mm_setzero_si128(), x0);
                 x0 = _mm_unpacklo_epi8(_mm_setzero_si128(), x0);
                 _mm_storeu_si128((__m128i *)(dst_ptr + 0), x0);
                 _mm_storeu_si128((__m128i *)(dst_ptr + 8), x1);
-            }
+            }, [&]() {
+                csp_short_plane<8>(dstLine, srcYLine, y_width);
+            });
         }
     }
 }
@@ -1519,13 +1521,15 @@ static void RGY_FORCEINLINE convert_yuv444_high_to_yuv444_16_simd(void **dst, co
             if (in_bit_depth == 16) {
                 memcpy_sse((uint8_t *)dstLine, (uint8_t *)srcYLine, y_width * sizeof(uint16_t));
             } else {
-                uint16_t *src_ptr = srcYLine;
-                uint16_t *dst_ptr = dstLine;
-                for (int x = 0; x < y_width; x += 8, dst_ptr += 8, src_ptr += 8) {
+                csp_simd_loop<8>(y_width, [&](int x) {
+                    const auto src_ptr = srcYLine + x;
+                    auto dst_ptr = dstLine + x;
                     __m128i x0 = _mm_loadu_si128((const __m128i *)src_ptr);
                     x0 = _mm_slli_epi16(x0, 16 - in_bit_depth);
                     _mm_storeu_si128((__m128i *)dst_ptr, x0);
-                }
+                }, [&]() {
+                    csp_short_plane<in_bit_depth>(dstLine, srcYLine, y_width);
+                });
             }
         }
     }
@@ -1546,9 +1550,9 @@ static void RGY_FORCEINLINE convert_yuv444_high_to_yuv444_simd(void **dst, const
         uint8_t *dstLine = (uint8_t *)dst[i] + dst_y_pitch_byte * y_range.start_dst;
         const int y_width = width - crop_right - crop_left;
         for (int y = 0; y < y_range.len; y++, srcYLine += src_y_pitch, dstLine += dst_y_pitch_byte) {
-            uint16_t *src_ptr = srcYLine;
-            uint8_t *dst_ptr = dstLine;
-            for (int x = 0; x < y_width; x += 16, dst_ptr += 16, src_ptr += 16) {
+            csp_simd_loop<16>(y_width, [&](int x) {
+                const auto src_ptr = srcYLine + x;
+                auto dst_ptr = dstLine + x;
                 __m128i x0 = _mm_loadu_si128((const __m128i *)(src_ptr + 0));
                 __m128i x1 = _mm_loadu_si128((const __m128i *)(src_ptr + 8));
                 x0 = _mm_adds_epu16(x0, xrsftAdd);
@@ -1557,7 +1561,9 @@ static void RGY_FORCEINLINE convert_yuv444_high_to_yuv444_simd(void **dst, const
                 x1 = _mm_srli_epi16(x1, in_bit_depth - 8);
                 x0 = _mm_packus_epi16(x0, x1);
                 _mm_storeu_si128((__m128i *)dst_ptr, x0);
-            }
+            }, [&]() {
+                csp_short_plane<in_bit_depth>(dstLine, srcYLine, y_width);
+            });
         }
     }
 }
