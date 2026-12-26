@@ -44,7 +44,7 @@ __kernel void kernel_resize_texture_bilinear(
         const float y = (float)iy + 0.5f;
 
         __global Type *ptr = (__global Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-        ptr[0] = (Type)(read_imagef(src, sampler, (float2)(x * ratioInvX, y * ratioInvY)).x * (float)((1<<bit_depth)-1));
+        ptr[0] = (Type)(read_imagef(src, sampler, (float2)(x * ratioInvX, y * ratioInvY)).x * (float)((1<<bit_depth)-1) + 0.5f);
     }
 }
 
@@ -354,7 +354,7 @@ __kernel void kernel_easu(
         vstore_half(clamped, iy * half_pitch_elems + ix, (__global half *)pDst);
 #else
         __global Type *ptr = (__global Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-        ptr[0] = (Type)(clamped * (float)((1 << bit_depth) - 1));
+        ptr[0] = (Type)(clamped * (float)((1 << bit_depth) - 1) + 0.5f);
 #endif
     }
 }
@@ -398,7 +398,7 @@ __kernel void kernel_rcas(
 
         const float result = clamp(pix, 0.0f, 1.0f);
         __global Type *ptr = (__global Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-        ptr[0] = (Type)(result * (float)((1 << bit_depth) - 1));
+        ptr[0] = (Type)(result * (float)((1 << bit_depth) - 1) + 0.5f);
     }
 }
 
@@ -508,7 +508,7 @@ __kernel void kernel_resize(
         clr /= sumWeight;
 
         __global Type* ptr = (__global Type*)(pDst + iy * dstPitch + ix * sizeof(Type));
-        ptr[0] = (Type)clamp(clr, 0.0f, (1 << bit_depth) - 0.1f);
+        ptr[0] = (Type)(clamp(clr, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
     }
 }
 
@@ -571,7 +571,7 @@ __kernel void kernel_resize_jinc(
     }
     const float value = (weightSum > 0.0f) ? (sum / weightSum) : 0.0f;
     __global Type *ptr = (__global Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-    ptr[0] = (Type)clamp(value, 0.0f, (float)((1 << bit_depth) - 1) - 0.1f);
+    ptr[0] = (Type)(clamp(value, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
 }
 #endif
 
