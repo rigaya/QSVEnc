@@ -274,8 +274,7 @@ RGY_ERR RGYFilterOnnxDeint::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<R
     prm->frameOut.width = m_width;
     prm->frameOut.height = m_height;
     prm->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
-    m_pathThrough = (FILTER_PATHTHROUGH_FRAMEINFO)(m_pathThrough &
-        (~(uint32_t)(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS)));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     if (m_mode == VppOnnxDeintMode::Bob) {
         prm->baseFps *= 2;
     }

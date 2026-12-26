@@ -726,7 +726,7 @@ RGY_ERR RGYFilterAfs::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog>
     const auto quarterTimebase = (pAfsParam->inFps.n() > 0 && pAfsParam->inFps.d() > 0)
         ? pAfsParam->inFps.inv() * rgy_rational<int>(1, 4) : pAfsParam->inTimebase;
     m_streamsts.set_timebase(quarterTimebase, pAfsParam->inTimebase);
-    m_pathThrough &= (~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_FLAGS));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     if (pAfsParam->afs.force24) {
         pAfsParam->baseFps *= rgy_rational<int>(4, 5);
     }

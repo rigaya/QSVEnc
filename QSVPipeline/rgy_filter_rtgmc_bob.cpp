@@ -79,7 +79,7 @@ RGY_ERR RGYFilterRtgmcBob::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RG
     }
 
     prm->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
-    m_pathThrough &= ~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP);
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     pParam->baseFps *= 2;
 
     auto prmPrev = std::dynamic_pointer_cast<RGYFilterParamRtgmcBob>(m_param);

@@ -80,7 +80,7 @@ RGY_ERR RGYFilterBwdif::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
     }
 
     prm->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
-    m_pathThrough &= ~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP);
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     if (prm->bwdif.isbob()) {
         pParam->baseFps *= 2;
     }

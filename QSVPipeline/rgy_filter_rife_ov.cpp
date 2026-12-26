@@ -216,8 +216,7 @@ RGY_ERR RGYFilterRifeOV::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
     frameOut.width = m_W;
     frameOut.height = m_H;
     prm->frameOut = frameOut;
-    m_pathThrough = (FILTER_PATHTHROUGH_FRAMEINFO)(m_pathThrough &
-        (~(uint32_t)(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS)));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     m_fpsConv = prm->fps.is_valid() && prm->fps.n() > 0 && prm->fps.d() > 0;
     if (m_fpsConv) {
         const auto fpsIn = prm->baseFps;

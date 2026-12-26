@@ -782,7 +782,7 @@ RGY_ERR RGYFilterDenoiseFFT3D::init(shared_ptr<RGYFilterParam> pParam, shared_pt
     setFilterInfo(pParam->print());
     m_pathThrough = FILTER_PATHTHROUGH_ALL;
     if (fft3d_bt(prm->fft3d) > 1) {
-        m_pathThrough &= (~(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_DATA));
+        m_pathThrough = FILTER_PATHTHROUGH_NONE;
     }
     m_param = pParam;
     return sts;

@@ -270,7 +270,7 @@ RGY_ERR RGYFilterMpdecimate::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<
             AddMessage(RGY_LOG_DEBUG, _T("Opened log file: %s.\n"), logfilename.c_str());
         }
 
-        m_pathThrough &= (~(FILTER_PATHTHROUGH_TIMESTAMP));
+        m_pathThrough &= ~(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_DATA);
         m_dropCount = 0;
         m_similarRun = 0;
         m_ref = -1;

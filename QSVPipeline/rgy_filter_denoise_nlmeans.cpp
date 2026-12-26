@@ -416,11 +416,7 @@ RGY_ERR RGYFilterDenoiseNLMeans::emitFrame(int idx_cur, RGYFrameInfo **ppOutputF
         auto pOutFrame = m_frameBuf[0].get();
         ppOutputFrames[0] = &pOutFrame->frame;
     }
-    ppOutputFrames[0]->picstruct = pInputFrame->picstruct;
-    ppOutputFrames[0]->timestamp = pInputFrame->timestamp;
-    ppOutputFrames[0]->duration = pInputFrame->duration;
-    ppOutputFrames[0]->inputFrameId = pInputFrame->inputFrameId;
-    ppOutputFrames[0]->flags = pInputFrame->flags;
+    copyFramePropWithoutRes(ppOutputFrames[0], pInputFrame);
 
     auto sts = denoiseFrame(ppOutputFrames[0], pInputFrame, refFrames, queue, wait_events, event);
     if (sts != RGY_ERR_NONE) return sts;
@@ -506,16 +502,8 @@ RGY_ERR RGYFilterDenoiseNLMeans::init(shared_ptr<RGYFilterParam> pParam, shared_
         AddMessage(RGY_LOG_DEBUG, _T("disabling sharedMem optimisation because d > 0.\n"));
         prm->nlmeans.sharedMem = false;
     }
-    // For d > 0 the centre frame being emitted is NOT the latest input
-    // (we run d frames behind). Disable the base class auto-propagation
-    // of timestamp / duration / inputFrameId / flags / picstruct from
-    // pInputFrame so it doesn't overwrite the values we set in
-    // emitFrame() from the cached centre frame. For d = 0 the latest
-    // input IS the output, so the default path-through stays on and
-    // the d = 0 code path remains byte-identical to prior builds.
-    if (prm->nlmeans.d > 0) {
-        m_pathThrough &= ~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP);
-    }
+    // 時間方向の処理ではキャッシュした中心フレームの属性をそのまま出力する。
+    m_pathThrough = prm->nlmeans.d > 0 ? FILTER_PATHTHROUGH_NONE : FILTER_PATHTHROUGH_ALL;
     if (prm->nlmeans.fp16 != VppNLMeansFP16Opt::NoOpt) {
         if (!RGYOpenCLDevice(m_cl->queue().devid()).checkExtension("cl_khr_fp16")) {
             AddMessage((!m_param) ? RGY_LOG_INFO : RGY_LOG_DEBUG, _T("fp16 not supported on this device, using fp32 mode.\n"));
@@ -729,11 +717,7 @@ RGY_ERR RGYFilterDenoiseNLMeans::run_filter(const RGYFrameInfo *pInputFrame, RGY
             AddMessage(RGY_LOG_ERROR, _T("failed to copy input to cache slot %d: %s.\n"), slot, get_err_mes(copyErr));
             return copyErr;
         }
-        pSlot->timestamp    = pInputFrame->timestamp;
-        pSlot->duration     = pInputFrame->duration;
-        pSlot->inputFrameId = pInputFrame->inputFrameId;
-        pSlot->picstruct    = pInputFrame->picstruct;
-        pSlot->flags        = pInputFrame->flags;
+        copyFramePropWithoutRes(pSlot, pInputFrame);
 
         m_inputCount++;
         // Still filling the cache (need d future frames before the

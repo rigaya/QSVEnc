@@ -365,8 +365,7 @@ RGY_ERR RGYFilterOnnx::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog
         // auto path-through would stamp each output with the current input's
         // timestamp/id (wrong during the delay) and with -1 at flush. Clear those
         // bits; run_filter stamps timestamp/duration/picstruct/inputFrameId per output.
-        m_pathThrough = (FILTER_PATHTHROUGH_FRAMEINFO)(m_pathThrough &
-            (~(uint32_t)(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS)));
+        m_pathThrough = FILTER_PATHTHROUGH_NONE;
     }
     else if (m_inC == 1 && m_outC == 1) m_io = OnnxIO::LumaSR;
     else if (m_inC == 2 && m_outC == 1) m_io = OnnxIO::GrayNoise;

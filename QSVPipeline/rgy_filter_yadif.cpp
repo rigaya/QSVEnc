@@ -211,7 +211,7 @@ RGY_ERR RGYFilterYadif::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
     prm->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
     m_nFrame = 0;
     m_pts = 0;
-    m_pathThrough &= (~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
     if (prm->yadif.mode & VPP_YADIF_MODE_BOB) {
         prm->baseFps *= 2;
     }

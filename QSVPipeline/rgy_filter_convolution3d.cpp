@@ -170,7 +170,7 @@ RGY_ERR RGYFilterConvolution3D::init(shared_ptr<RGYFilterParam> pParam, shared_p
     for (int i = 0; i < RGY_CSP_PLANES[m_frameBuf[0]->frame.csp]; i++) {
         prm->frameOut.pitch[i] = m_frameBuf[0]->frame.pitch[i];
     }
-    m_pathThrough &= (~(FILTER_PATHTHROUGH_TIMESTAMP));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
 
     //コピーを保存
     setFilterInfo(prm->print());
@@ -228,9 +228,7 @@ RGY_ERR RGYFilterConvolution3D::run_filter(const RGYFrameInfo *pInputFrame, RGYF
             frameNext = frameCur;
         }
 
-        pOutFrame->frame.inputFrameId = frameCur->inputFrameId;
-        pOutFrame->frame.duration     = frameCur->duration;
-        pOutFrame->frame.timestamp    = frameCur->timestamp;
+        copyFramePropWithoutRes(&pOutFrame->frame, frameCur);
 
         sts = denoiseFrame(&pOutFrame->frame, framePrev, frameCur, frameNext, queue, wait_events, event);
         if (sts != RGY_ERR_NONE) {

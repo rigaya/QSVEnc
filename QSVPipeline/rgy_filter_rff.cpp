@@ -104,7 +104,7 @@ RGY_ERR RGYFilterRff::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog>
         m_prevInputFlags = RGY_FRAME_FLAG_NONE;
     }
 
-    m_pathThrough &= (~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
 
     //コピーを保存
     setFilterInfo(prm->print());

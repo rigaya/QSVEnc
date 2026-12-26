@@ -206,7 +206,7 @@ RGY_ERR RGYFilterDenoiseKnn::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<
         m_cacheIdx = 0;
         m_frameOut = 0;
         //遅延が発生するため、タイムスタンプ等はフィルタ側で設定する
-        m_pathThrough &= (~(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_DATA));
+        m_pathThrough = FILTER_PATHTHROUGH_NONE;
     } else {
         m_prevFrames.clear();
     }
