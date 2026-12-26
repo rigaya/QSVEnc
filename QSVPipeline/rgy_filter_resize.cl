@@ -56,7 +56,9 @@ float sinc(float x) {
 
 float factor_lanczos(const float x) {
     if (fabs(x) >= (float)radius) return 0.0f;
-    if (x == 0.0f) return 1.0f;
+    // 中心付近ではsinc積と1の差が単精度の丸め幅未満になる。
+    // 座標計算の微小な誤差でゼロ判定をすり抜け、中心の重みが失われるのを防ぐ。
+    if (fabs(x) < 1.0e-4f) return 1.0f;
     return sinc(x) * sinc(x * (1.0f / radius));
 }
 

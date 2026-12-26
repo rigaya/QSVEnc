@@ -30,7 +30,6 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
-#include <numeric>
 #include <array>
 #include "convert_csp.h"
 #include "rgy_filter_resize.h"
@@ -346,14 +345,6 @@ static float getSrcWindow(const int radius, const int dst_size, const int src_si
     const float ratioClamped = std::min(ratio, 1.0f);
     const float srcWindow = radius / ratioClamped;
     return srcWindow;
-}
-
-// 縮小比を約分して奇数同士になると、入出力の画素中心が一致する位置がある。
-// この位置で従来のLanczosと事前計算の差が大きくなる場合があるため、互換性を優先する。
-static bool resizeHasCoincidentCenters(int src, int dst) {
-    if (src <= dst) return false;
-    const int divisor = std::gcd(src, dst);
-    return (src / divisor) % 2 && (dst / divisor) % 2;
 }
 
 // 各座標の入力開始位置を並べ、その後ろに正規化済み係数をtapごとに連続配置する。
@@ -1099,9 +1090,7 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
                     const auto in = getPlane(&pResizeParam->frameIn, (RGY_PLANE)i);
                     // 小半径の縦横1/2以下の縮小では、B580で共有のコストが削減分を上回る。
                     if (in.width < tapsX || in.height < tapsY
-                        || (radius <= 3 && in.width >= 2 * out.width && in.height >= 2 * out.height)
-                        || (algo == WEIGHT_LANCZOS && (resizeHasCoincidentCenters(in.width, out.width)
-                                                    || resizeHasCoincidentCenters(in.height, out.height)))) {
+                        || (radius <= 3 && in.width >= 2 * out.width && in.height >= 2 * out.height)) {
                         continue;
                     }
                     std::vector<float> table;
