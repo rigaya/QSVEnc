@@ -62,7 +62,7 @@ float factor_lanczos(const float x) {
 
 float factor_bilinear(const float x) {
     if (fabs(x) >= (float)radius) return 0.0f;
-    return 1.0f - x * (1.0f / radius);
+    return 1.0f - fabs(x) * (1.0f / radius);
 }
 
 float factor_bicubic(float x, float B, float C) {
