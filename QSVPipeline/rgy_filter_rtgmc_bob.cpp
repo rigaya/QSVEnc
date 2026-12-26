@@ -239,6 +239,7 @@ RGY_ERR RGYFilterRtgmcBob::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
         auto pOut = &m_frameBuf[i]->frame;
         pOut->picstruct = RGY_PICSTRUCT_FRAME;
         pOut->flags = RGY_FRAME_FLAG_NONE;
+        pOut->dataList = pInputFrame->dataList;
         ppOutputFrames[i] = pOut;
     }
     *pOutputFrameNum = 2;

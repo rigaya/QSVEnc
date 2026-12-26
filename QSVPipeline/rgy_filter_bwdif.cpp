@@ -233,6 +233,10 @@ RGY_ERR RGYFilterBwdif::generateOutput(int idx_prev, int idx_cur, int idx_next,
 
     const bool bob = prm->bwdif.isbob();
     const RGYFrameInfo *curF = &m_cacheFrames[idx_cur]->frame;
+    m_frameBuf[0]->frame.dataList = curF->dataList;
+    if (bob) {
+        m_frameBuf[1]->frame.dataList = curF->dataList;
+    }
     const bool inputTff = getInputTff(curF);
     const int firstFieldParity  = inputTff ? 1 : 0;
     const int secondFieldParity = inputTff ? 0 : 1;
@@ -342,11 +346,7 @@ RGY_ERR RGYFilterBwdif::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             AddMessage(RGY_LOG_ERROR, _T("failed to copy input to cache slot %d: %s.\n"), slot, get_err_mes(copyErr));
             return copyErr;
         }
-        pSlot->timestamp    = pInputFrame->timestamp;
-        pSlot->duration     = pInputFrame->duration;
-        pSlot->inputFrameId = pInputFrame->inputFrameId;
-        pSlot->picstruct    = pInputFrame->picstruct;
-        pSlot->flags        = pInputFrame->flags;
+        copyFramePropWithoutRes(pSlot, pInputFrame);
 
         m_inputCount++;
         if (m_inputCount < 2) {

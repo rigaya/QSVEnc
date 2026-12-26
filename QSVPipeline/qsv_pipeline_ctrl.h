@@ -2644,7 +2644,6 @@ protected:
     rgy_rational<int> m_outputTimebase;
     RGYTimestamp m_timestamp;
     mfxVideoParam& m_mfxVppParams;
-    std::vector<std::shared_ptr<RGYFrameData>> m_lastFrameDataList;
     bool m_bypass; // 解像度変更対応のためだけに常設されたブロックで、まだ解像度変更が起きていないため素通ししている状態
     int m_outMaxQueueSizeOrig; // バイパス解除時に戻すためのキューサイズ
 public:
@@ -2653,7 +2652,7 @@ public:
     // timestampはgetOutput直後のみ有効という前提で動いているため、ここで1フレームでも抱えると
     // 次のcheckptsのgetOutputでtimestamp/durationが上書きされて壊れる。
     PipelineTaskMFXVpp(MFXVideoSession *mfxSession, int outMaxQueueSize, QSVVppMfx *mfxvpp, mfxVideoParam& vppParams, mfxVersion mfxVer, rgy_rational<int> outputTimebase, bool timestampPassThrough, bool bypass, std::shared_ptr<RGYLog> log)
-        : PipelineTask(PipelineTaskType::MFXVPP, bypass ? 0 : outMaxQueueSize, mfxSession, mfxVer, log), m_vpp(mfxvpp), m_syncOutput(false), m_outputTimebase(outputTimebase), m_timestamp(RGYTimestamp(timestampPassThrough, false)), m_mfxVppParams(vppParams), m_lastFrameDataList(), m_bypass(bypass), m_outMaxQueueSizeOrig(outMaxQueueSize) {
+        : PipelineTask(PipelineTaskType::MFXVPP, bypass ? 0 : outMaxQueueSize, mfxSession, mfxVer, log), m_vpp(mfxvpp), m_syncOutput(false), m_outputTimebase(outputTimebase), m_timestamp(RGYTimestamp(timestampPassThrough, false)), m_mfxVppParams(vppParams), m_bypass(bypass), m_outMaxQueueSizeOrig(outMaxQueueSize) {
     };
     virtual ~PipelineTaskMFXVpp() {};
     void setVpp(QSVVppMfx *mfxvpp) { m_vpp = mfxvpp; };
@@ -2758,9 +2757,9 @@ public:
                 // バイパス解除後の最初のcheck()がその時点のptsをoffsetの基準にしてしまい、対応関係が壊れる。
                 // check()の戻り値はフレームへ書き戻さない(書き戻すとRFF等でtimestampが通常経路の補間に置き換わってしまう)。
                 auto taskSurf = dynamic_cast<PipelineTaskOutputSurf *>(frame.get());
-                m_lastFrameDataList = taskSurf->surf().frame()->dataList();
-                m_timestamp.add(surfVppIn->Data.TimeStamp, taskSurf->surf().frame()->inputFrameId(), 0 /*dummy*/, estDuration, {});
-                m_timestamp.check(taskSurf->surf().frame()->timestamp());
+                const auto input = taskSurf->surf().frame();
+                m_timestamp.add(surfVppIn->Data.TimeStamp, input->inputFrameId(), m_inFrames, estDuration, input->dataList());
+                m_timestamp.clean(m_timestamp.check(input->timestamp()));
                 m_inFrames++;
                 m_outQeueue.push_back(std::move(frame));
                 if (m_stopwatch) m_stopwatch->add(0, 0);
@@ -2847,15 +2846,13 @@ public:
                 }
             }
         }
-        if (frame) {
-            // flush中の旧出力には旧フレームの付加情報を維持し、リセット後に新フレームの情報へ切り替える。
-            m_lastFrameDataList = dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->surf().frame()->dataList();
-        }
         //vpp前に、vpp用のパラメータでFrameInfoを更新
         copy_crop_info(surfVppIn, &m_mfxVppParams.vpp.In);
         if (surfVppIn) {
             // durationは適用でもfpsから設定しておく --vpp-deinterlace bobでも入力がRFFやプログレッシブだと2フレーム目を投入する前にフレーム出力が出る場合があり、durationを設定しておかないとおかしくなる
-            m_timestamp.add(surfVppIn->Data.TimeStamp, dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->surf().frame()->inputFrameId(), 0 /*dummy*/, estDuration, {});
+            // 遅延や倍速出力でも入力フレームIDと同じ時刻の付加情報を引き継ぐ。
+            const auto input = dynamic_cast<PipelineTaskOutputSurf *>(frame.get())->surf().frame();
+            m_timestamp.add(surfVppIn->Data.TimeStamp, input->inputFrameId(), m_inFrames, estDuration, input->dataList());
             surfVppIn->Data.DataFlag |= MFX_FRAMEDATA_ORIGINAL_TIMESTAMP;
             m_inFrames++;
         }
@@ -2919,7 +2916,8 @@ public:
                 auto tsMap = m_timestamp.check(surfVppOut.frame()->timestamp());
                 surfVppOut.frame()->setTimestamp(tsMap.timestamp);
                 surfVppOut.frame()->setInputFrameId((int)tsMap.inputFrameId);
-                surfVppOut.frame()->setDataList(m_lastFrameDataList);
+                surfVppOut.frame()->setDataList(tsMap.dataList);
+                m_timestamp.clean(tsMap);
                 // 実際のVPP出力だけを識別し、バイパス時の復号出力には追加同期しない。
                 m_outQeueue.push_back(std::make_unique<PipelineTaskOutputSurf>(m_mfxSession, surfVppOut, lastSyncPoint, true));
             }

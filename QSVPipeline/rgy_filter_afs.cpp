@@ -96,11 +96,7 @@ RGY_ERR afsSourceCache::build(const RGYFrameInfo& frameInfo) {
 RGY_ERR afsSourceCache::add(const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue_main, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent &event) {
     const int iframe = m_nFramesInput++;
     auto pDstFrame = get(iframe);
-    pDstFrame->y->frame.flags        = pInputFrame->flags;
-    pDstFrame->y->frame.picstruct    = pInputFrame->picstruct;
-    pDstFrame->y->frame.timestamp    = pInputFrame->timestamp;
-    pDstFrame->y->frame.duration     = pInputFrame->duration;
-    pDstFrame->y->frame.inputFrameId = pInputFrame->inputFrameId;
+    copyFramePropWithoutRes(&pDstFrame->y->frame, pInputFrame);
 
     auto ret = RGY_ERR_NONE;
     if (RGY_CSP_CHROMA_FORMAT[m_csp] == RGY_CHROMAFMT_YUV444) {
@@ -1208,8 +1204,10 @@ RGY_ERR RGYFilterAfs::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                 write_timecode(m_nPts, pAfsParam->outTimebase);
             }
 
-            pOutFrame->frame.flags = m_source.get(m_nFrame)->frameinfo().flags & (~(RGY_FRAME_FLAG_RFF | RGY_FRAME_FLAG_RFF_COPY | RGY_FRAME_FLAG_RFF_BFF | RGY_FRAME_FLAG_RFF_TFF));
-            pOutFrame->frame.inputFrameId = m_source.get(m_nFrame)->frameinfo().inputFrameId;
+            const auto& source = m_source.get(m_nFrame)->y->frame;
+            pOutFrame->frame.flags = source.flags & (~(RGY_FRAME_FLAG_RFF | RGY_FRAME_FLAG_RFF_COPY | RGY_FRAME_FLAG_RFF_BFF | RGY_FRAME_FLAG_RFF_TFF));
+            pOutFrame->frame.inputFrameId = source.inputFrameId;
+            pOutFrame->frame.dataList = source.dataList;
             pOutFrame->frame.picstruct = RGY_PICSTRUCT_FRAME;
             pOutFrame->frame.duration = rational_rescale(afs_duration, pAfsParam->inTimebase, pAfsParam->outTimebase);
             pOutFrame->frame.timestamp = m_nPts;
