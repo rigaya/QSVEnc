@@ -415,7 +415,7 @@ static inline void match_group(
                 } else
 #endif
                 {
-                    // 原画の整数SSDも採用閾値以下ならfloatで厳密に表現できる（12bitで最大640000）。
+                    // 16bitでは整数SSDが32bitを超えるため、差分からfloatで計算する。
                     const float limit = fmin(threshold, distances[gcap - 1]);
                     float nearest = 0.0f;
                     #pragma unroll

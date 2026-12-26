@@ -580,13 +580,12 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         AddMessage(RGY_LOG_ERROR, _T("Invalid parameter.\n"));
         return RGY_ERR_INVALID_PARAM;
     }
-    const int bitDepth = RGY_CSP_BIT_DEPTH[prm->frameOut.csp];
     const int planeCount = RGY_CSP_PLANES[prm->frameOut.csp];
     if ((RGY_CSP_DATA_TYPE[prm->frameOut.csp] != RGY_DATA_TYPE_U8
             && RGY_CSP_DATA_TYPE[prm->frameOut.csp] != RGY_DATA_TYPE_U16)
-        || bitDepth > 12 || (planeCount != 1 && planeCount != 3)
+        || (planeCount != 1 && planeCount != 3)
         || rgy_chromafmt_is_rgb(RGY_CSP_CHROMA_FORMAT[prm->frameOut.csp])) {
-        AddMessage(RGY_LOG_ERROR, _T("unsupported csp for bm3d: %s (planar YUV up to 12-bit is required).\n"),
+        AddMessage(RGY_LOG_ERROR, _T("unsupported csp for bm3d: %s (planar YUV with 8-bit or 16-bit storage is required).\n"),
             RGY_CSP_NAMES[prm->frameOut.csp]);
         return RGY_ERR_UNSUPPORTED;
     }
