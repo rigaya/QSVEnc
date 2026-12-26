@@ -2440,7 +2440,8 @@ RGY_ERR CQSVPipeline::InitInput(sInputParams *inputParam, DeviceCodecCsp& HWDecC
         }
     } else if (inputParam->common.hdr10plusMetadataCopy) {
         m_hdr10plusMetadataCopy = true;
-        if (pAVCodecReader != nullptr) {
+        // avswではメタデータがデコード済みフレームに付随するため、タイムスタンプの照合が必要なのはavhwのみ。
+        if (pAVCodecReader != nullptr && pAVCodecReader->getInputCodec() != RGY_CODEC_UNKNOWN) {
             const auto timestamp_status = pAVCodecReader->GetFramePosList()->getStreamPtsStatus();
             if ((timestamp_status & (~RGY_PTS_NORMAL)) != 0) {
                 PrintMes(RGY_LOG_ERROR, _T("HDR10+ dynamic metadata cannot be copied from input file using avhw reader, as timestamp was not properly got from input file.\n"));
