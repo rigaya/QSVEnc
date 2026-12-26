@@ -365,7 +365,6 @@ RGY_ERR RGYFilterIvtc::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog
         prm->ivtc.drop = 1;
         prm->baseFps = rgy_rational<int>(24000, 1001);
         pParam->baseFps = prm->baseFps;
-        m_pathThrough &= ~FILTER_PATHTHROUGH_TIMESTAMP;
     }
 
     bool expandRequested;
@@ -496,7 +495,6 @@ RGY_ERR RGYFilterIvtc::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog
 
                     m_expandActive          = true;
                     m_skipBaseFpsMultiplier = true;
-                    m_pathThrough          &= ~FILTER_PATHTHROUGH_TIMESTAMP;
                     m_expandBufCount        = 0;
                     m_expandBufBase         = 0;
                     m_expandCarryValid      = false;
@@ -696,15 +694,10 @@ RGY_ERR RGYFilterIvtc::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog
     // Without this adjustment expand=on produces too many frames at the
     // input rate instead of the expected film rate, causing a playback
     // speed-up.
-    if (m_mixedActive) {
-        m_pathThrough &= ~(FILTER_PATHTHROUGH_TIMESTAMP);
-    } else if (prm->ivtc.cycle > 0) {
-        m_pathThrough &= ~(FILTER_PATHTHROUGH_TIMESTAMP);
-        if (prm->ivtc.drop > 0) {
-            pParam->baseFps *= rgy_rational<int>(prm->ivtc.cycle - prm->ivtc.drop, prm->ivtc.cycle);
-        }
-    } else {
-        m_pathThrough &= ~(FILTER_PATHTHROUGH_TIMESTAMP);
+    // 先読み中の入力で上書きせず、出力するフレームの時刻と付加情報を使う。
+    m_pathThrough &= ~(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_DATA);
+    if (!m_mixedActive && prm->ivtc.cycle > 0 && prm->ivtc.drop > 0) {
+        pParam->baseFps *= rgy_rational<int>(prm->ivtc.cycle - prm->ivtc.drop, prm->ivtc.cycle);
     }
 
     // prmPrev is the same dynamic_pointer_cast computed at the top of init().
@@ -1697,11 +1690,7 @@ RGY_ERR RGYFilterIvtc::pushFrameToRing(const RGYFrameInfo *pFrame, RGYOpenCLQueu
             isSynth ? _T("synth") : _T("input"), slot, get_err_mes(copyErr));
         return copyErr;
     }
-    pSlot->timestamp    = pFrame->timestamp;
-    pSlot->duration     = pFrame->duration;
-    pSlot->inputFrameId = pFrame->inputFrameId;
-    pSlot->picstruct    = pFrame->picstruct;
-    pSlot->flags        = pFrame->flags;
+    copyFramePropWithoutRes(pSlot, pFrame);
     if (pSlot->inputFrameId < 0) {
         pSlot->inputFrameId = m_inputCount;
     }
@@ -1926,6 +1915,7 @@ RGY_ERR RGYFilterIvtc::flushExpandBuffer(RGYOpenCLQueue &queue,
                                   | RGY_FRAME_FLAG_RFF_BFF));
             si.duration     = topMeta->duration;
             si.inputFrameId = topMeta->inputFrameId;
+            si.dataList = topFrame->frame.dataList;
             const int64_t tTop = topMeta->timestamp;
             const int64_t tBot = botMeta->timestamp;
             si.timestamp    = (tTop != AV_NOPTS_VALUE && tBot != AV_NOPTS_VALUE)
@@ -1992,6 +1982,7 @@ RGY_ERR RGYFilterIvtc::flushExpandBuffer(RGYOpenCLQueue &queue,
             return cpErr;
         }
         m_expandCarryMeta     = m_expandBufMeta[lastSlot];
+        copyFramePropWithoutRes(&m_expandCarryFrame->frame, &m_expandBuf[lastSlot]->frame);
         m_expandCarryValid    = true;
         m_expandCarryCodedIdx = m_expandBufBase + lastSlot;
     }
@@ -2053,6 +2044,7 @@ RGY_ERR RGYFilterIvtc::processInputToCycle(int idx_prev2, int idx_prev, int idx_
         }
         m_frameBuf[slot]->frame.picstruct = RGY_PICSTRUCT_FRAME;
         m_frameBuf[slot]->frame.flags     = curInfoS.flags;
+        m_frameBuf[slot]->frame.dataList  = curInfoS.dataList;
 
         if (cycleLen > 0) {
             m_cycleInPts[slot]         = curInfoS.timestamp;
@@ -3391,6 +3383,7 @@ RGY_ERR RGYFilterIvtc::processInputToCycle(int idx_prev2, int idx_prev, int idx_
     // 5. 入力メタデータを保持 (出力時に使うため)
     m_frameBuf[slot]->frame.picstruct = RGY_PICSTRUCT_FRAME;
     m_frameBuf[slot]->frame.flags     = curInfo.flags;
+    m_frameBuf[slot]->frame.dataList  = curInfo.dataList;
     if (cycleLen > 0) {
         m_cycleInPts[slot]      = curInfo.timestamp;
         m_cycleInDur[slot]      = curInfo.duration;
@@ -3653,6 +3646,7 @@ RGY_ERR RGYFilterIvtc::flushCycle(bool finalFlush, int64_t nextInputPts, RGYOpen
             AddMessage(RGY_LOG_ERROR, _T("failed to copy emit frame to staging[%d]: %s.\n"), stagingIdx, get_err_mes(cpErr));
             return cpErr;
         }
+        m_frameBuf[stagingIdx]->frame.dataList = m_frameBuf[i]->frame.dataList;
         IvtcEmitEntry e{};
         e.stagingIdx    = stagingIdx;
         e.inputFrameId  = m_cycleInputIds[i];
@@ -3829,6 +3823,7 @@ RGY_ERR RGYFilterIvtc::enqueueMixedDirectFrame(const RGYCLFrame *srcFrame, const
     dst.timestamp = srcInfo->timestamp;
     dst.duration = srcInfo->duration;
     dst.inputFrameId = srcInfo->inputFrameId;
+    dst.dataList = srcInfo->dataList;
 
     auto err = pushMixedEmitEntry(stagingIdx, srcInfo);
     if (err != RGY_ERR_NONE) return err;
@@ -3883,6 +3878,7 @@ RGY_ERR RGYFilterIvtc::appendMixedRffDisplayFrame(const RGYCLFrame *topFrame, co
     dst.timestamp = pts;
     dst.duration = topInfo->duration;
     dst.inputFrameId = topInfo->inputFrameId;
+    dst.dataList = topInfo->dataList;
 
     auto err = pushMixedEmitEntry(stagingIdx, &dst);
     if (err != RGY_ERR_NONE) return err;
@@ -3945,6 +3941,7 @@ RGY_ERR RGYFilterIvtc::enqueueMixedRffFrame(int cacheIdx, int64_t nextPts, RGYOp
         synthInfo.timestamp = (topInfo->timestamp != AV_NOPTS_VALUE && bottomInfo->timestamp != AV_NOPTS_VALUE) ? std::max(topInfo->timestamp, bottomInfo->timestamp) : topInfo->timestamp;
         synthInfo.duration = topInfo->duration;
         synthInfo.inputFrameId = topInfo->inputFrameId;
+        synthInfo.dataList = topInfo->dataList;
 
         struct CombMetric {
             uint64_t blocks;
@@ -4087,6 +4084,7 @@ RGY_ERR RGYFilterIvtc::flushCycleMixed(bool finalFlush, int64_t cycleEndPts, boo
             AddMessage(RGY_LOG_ERROR, _T("ivtc mixed cycle copy failed: %s.\n"), get_err_mes(cpErr));
             return cpErr;
         }
+        m_frameBuf[stagingIdx]->frame.dataList = m_frameBuf[i]->frame.dataList;
         IvtcEmitEntry e{};
         e.stagingIdx = stagingIdx;
         e.inputFrameId = m_cycleInputIds[i];
@@ -4285,11 +4283,7 @@ RGY_ERR RGYFilterIvtc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
                     slot, get_err_mes(cpErr));
                 return cpErr;
             }
-            m_expandBuf[slot]->frame.timestamp    = pInputFrame->timestamp;
-            m_expandBuf[slot]->frame.duration     = pInputFrame->duration;
-            m_expandBuf[slot]->frame.inputFrameId = pInputFrame->inputFrameId;
-            m_expandBuf[slot]->frame.picstruct    = pInputFrame->picstruct;
-            m_expandBuf[slot]->frame.flags        = pInputFrame->flags;
+            copyFramePropWithoutRes(&m_expandBuf[slot]->frame, pInputFrame);
             m_expandBufMeta[slot].flags        = pInputFrame->flags;
             m_expandBufMeta[slot].picstruct    = pInputFrame->picstruct;
             m_expandBufMeta[slot].timestamp    = pInputFrame->timestamp;
@@ -4418,11 +4412,8 @@ RGY_ERR RGYFilterIvtc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
         // on the trailing 3 frames that the flush's inline drain left behind.
     }
 
-    // ドレイン: 未処理フレームを 1 call 1 frame ずつ処理 (末尾 2 フレーム分)。
-    //   5-frame lookahead では末尾 2 フレームが normal path 中には処理されていない。
-    //   cur に対して next/next2 が欠ける場合、idx_next/idx_next2 を idx_cur に
-    //   エイリアスして processInputToCycle に渡す (末尾フィールドの dup 相当)。
-    if (m_processedCount < m_inputCount) {
+    // 出力0枚はドレイン完了を示す。サイクル途中なら末尾の先読み分も処理してから返す。
+    while (m_processedCount < m_inputCount) {
         const int center     = m_processedCount;
         const int idx_cur    = center % IVTC_CACHE_SIZE;
         const int idx_next   = (center + 1 < m_inputCount) ? (center + 1) % IVTC_CACHE_SIZE : idx_cur;
@@ -4486,10 +4477,10 @@ RGY_ERR RGYFilterIvtc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
                 return ferr;
             }
         }
-        return popEmit(ppOutputFrames, pOutputFrameNum, maxEmitFramesPerCall);
+        if (!m_emitQueue.empty()) {
+            break;
+        }
     }
-
-    // 3. drain 済み: キューに残りがあれば 1 枚返す、空なら 0 emit。
     return popEmit(ppOutputFrames, pOutputFrameNum, maxEmitFramesPerCall);
 }
 
