@@ -402,6 +402,51 @@ __kernel void kernel_rcas(
     }
 }
 
+#ifdef RESIZE_ROWS
+// 横方向の積和を入力行ごとに一度だけ計算し、同じグループの出力行で共有する。
+__kernel void kernel_resize_separable(
+    __global uchar *restrict pDst, const int dstPitch, const int dstWidth, const int dstHeight,
+    __global const uchar *restrict pSrc, const int srcPitch, __global const float *restrict weights) {
+    __local float tmp[RESIZE_ROWS][block_x];
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int x = get_global_id(0);
+    const int y = get_global_id(1);
+    __global const float *wy = weights + (RESIZE_TAPS_X + 1) * dstWidth;
+    const int baseY = (int)wy[y - ly];
+    const int rows = (int)wy[min(y - ly + block_y, dstHeight) - 1] - baseY + RESIZE_TAPS_Y;
+    if (x < dstWidth) {
+        const int firstX = (int)weights[x];
+        float wx[RESIZE_TAPS_X];
+        #pragma unroll
+        for (int k = 0; k < RESIZE_TAPS_X; k++) {
+            wx[k] = weights[(k + 1) * dstWidth + x];
+        }
+        for (int row = ly; row < rows; row += block_y) {
+            __global const Type *src = (__global const Type *)(pSrc + (size_t)(baseY + row) * srcPitch) + firstX;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < RESIZE_TAPS_X; k++) {
+                sum = fma((float)src[k], wx[k], sum);
+            }
+            tmp[row][lx] = sum;
+        }
+    }
+    // 端のグループでは出力範囲外のスレッドも横方向の処理と同期に参加する。
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (x < dstWidth && y < dstHeight) {
+        const int offset = (int)wy[y] - baseY;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < RESIZE_TAPS_Y; k++) {
+            sum = fma(tmp[offset + k][lx], wy[(k + 1) * dstHeight + y], sum);
+        }
+        __global Type *dst = (__global Type *)(pDst + (size_t)y * dstPitch);
+        dst[x] = (Type)(clamp(sum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
+    }
+}
+#endif
+
 __kernel void kernel_resize(
     __global uchar *restrict pDst, const int dstPitch, const int dstWidth, const int dstHeight,
     __global const uchar *restrict pSrc, const int srcPitch, const int srcWidth, const int srcHeight,
