@@ -416,7 +416,14 @@ __kernel void kernel_resize_separable(
 #endif
     __local ResizeSum tmp[RESIZE_SPAN];
     const int lx = get_local_id(0);
-    const int y = get_global_id(1) * RESIZE_ROWS;
+#if RESIZE_ROWS == 2
+    // 2倍拡大では出力行(2n-1, 2n)の参照開始行が一致する。上下端はそれぞれ1行だけ処理する。
+    const int pairY = get_global_id(1) * 2;
+    const int y = max(pairY - 1, 0);
+    const int y2 = min(pairY, dstHeight - 1);
+#else
+    const int y = get_global_id(1);
+#endif
     const int tileWidth = RESIZE_TILE_WIDTH;
     const int firstX = get_group_id(0) * tileWidth;
     const int endX = min(firstX + tileWidth, dstWidth);
@@ -424,17 +431,14 @@ __kernel void kernel_resize_separable(
     const int cols = (int)weights[endX - 1] - baseX + RESIZE_TAPS_X;
     __global const float *wy = weights + (RESIZE_TAPS_X + 1) * dstWidth;
     const int firstY = (int)wy[y];
-#if RESIZE_ROWS == 2
-    const int nextY = (int)wy[y + 1];
-#endif
     for (int col = lx; col < cols; col += RESIZE_GROUP_SIZE) {
         ResizeSum sum = 0.0f;
         #pragma unroll
         for (int k = 0; k < RESIZE_TAPS_Y; k++) {
             __global const Type *src = (__global const Type *)(pSrc + (size_t)(firstY + k) * srcPitch);
 #if RESIZE_ROWS == 2
-            __global const Type *src2 = (__global const Type *)(pSrc + (size_t)(nextY + k) * srcPitch);
-            sum = fma((float2)(src[baseX + col], src2[baseX + col]), vload2(0, wy + (k + 1) * dstHeight + y), sum);
+            __global const float *w = wy + (k + 1) * dstHeight;
+            sum = fma((float2)src[baseX + col], (float2)(w[y], w[y2]), sum);
 #else
             sum = fma((float)src[baseX + col], wy[(k + 1) * dstHeight + y], sum);
 #endif
@@ -453,7 +457,9 @@ __kernel void kernel_resize_separable(
         sum = clamp(sum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f;
 #if RESIZE_ROWS == 2
         dst[x] = (Type)sum.x;
-        dst[dstPitch / sizeof(Type) + x] = (Type)sum.y;
+        if (y2 != y) {
+            dst[dstPitch / sizeof(Type) + x] = (Type)sum.y;
+        }
 #else
         dst[x] = (Type)sum;
 #endif

@@ -540,7 +540,7 @@ RGY_ERR RGYFilterResize::resizeFrameNisCascade(RGYFrameInfo *pOutputFrame, const
     return RGY_ERR_NONE;
 }
 
-// 半径4の縦横2倍拡大では、2行の横方向の係数読み出しを共通化する。
+// 半径4の縦横2倍拡大では、2行の入力画素と横方向の係数を共有する。
 // 色差面を含めて行を対にできる場合だけ使い、端数のある場合は従来通り1行ずつ処理する。
 static int resizeRowsPerGroup(const RGYFilterParamResize& param) {
     const auto& in = param.frameIn;
@@ -582,7 +582,9 @@ RGY_ERR RGYFilterResize::resizePlane(RGYFrameInfo *pOutputPlane, const RGYFrameI
             && planeOut.width == pOutputPlane->width && planeOut.height == pOutputPlane->height) {
             kernel_name = "kernel_resize_separable";
             local = RGYWorkSize(RESIZE_GROUP_SIZE, 1);
-            global = RGYWorkSize(divCeil(pOutputPlane->width, m_resizeOutputs), pOutputPlane->height / resizeRowsPerGroup(*pResizeParam));
+            // 2行同時処理では先頭と末尾を単独で処理するため、縦方向に1グループ追加する。
+            const int groupsY = resizeRowsPerGroup(*pResizeParam) == 2 ? pOutputPlane->height / 2 + 1 : pOutputPlane->height;
+            global = RGYWorkSize(divCeil(pOutputPlane->width, m_resizeOutputs), groupsY);
             err = m_resize.get()->kernel(kernel_name).config(queue, local, global, wait_events, event).launch(
                 (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0], pOutputPlane->width, pOutputPlane->height,
                 (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0], (cl_mem)m_resizeWeights[plane]->mem());
