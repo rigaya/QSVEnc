@@ -4842,6 +4842,10 @@ RGY_ERR CQSVPipeline::InitFilters(sInputParams *inputParam) {
             param->frameOut.mem_type = RGY_MEM_TYPE_GPU;
         } else {
             param->frameOut.bitdepth = targetBitdepth;
+            // OpenCLブロックの出口で上位詰めの出力を指定精度に丸める。
+            if (cspShiftUsed(targetCsp) && targetBitdepth > 0) {
+                param->outShift = std::max(0, RGY_CSP_BIT_DEPTH[targetCsp] - targetBitdepth);
+            }
             param->frameIn.mem_type = RGY_MEM_TYPE_GPU;
             param->frameOut.mem_type = m_backend == QSVBackend::VAAPI ? RGY_MEM_TYPE_GPU : RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
         }

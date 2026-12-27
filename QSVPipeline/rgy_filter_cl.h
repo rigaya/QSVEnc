@@ -92,8 +92,9 @@ public:
     CspMatrix matrix;
     CspColorRange colorrange;
     bool chroma420Interpolate;
+    int outShift; // 上位詰め出力の丸めで空ける下位ビット数
 
-    RGYFilterParamCrop() : crop(initCrop()), matrix(RGY_MATRIX_ST170_M), colorrange(RGY_COLORRANGE_LIMITED), chroma420Interpolate(true) {};
+    RGYFilterParamCrop() : crop(initCrop()), matrix(RGY_MATRIX_ST170_M), colorrange(RGY_COLORRANGE_LIMITED), chroma420Interpolate(true), outShift(0) {};
     virtual ~RGYFilterParamCrop() {};
 };
 
@@ -114,6 +115,10 @@ protected:
     RGY_ERR convertCspFromYUV444(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     RGY_ERR convertCspFromAYUVPacked444(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     virtual void close() override;
+    RGYOpenCLProgram *getCopyProgram(const RGYFrameInfo& dst, const RGYFrameInfo& src, int outShift);
+    RGYOpenCLProgramAsync& requestRoundedCopy(const RGYFrameInfo& dst, const RGYFrameInfo& src, int outShift);
+    RGYOpenCLProgramAsync m_roundedCopy;
+    std::string m_roundedCopyOptions;
     std::vector<std::unique_ptr<RGYFilterCspCrop>> m_cropChain;
 };
 

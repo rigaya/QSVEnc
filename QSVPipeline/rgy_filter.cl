@@ -94,7 +94,12 @@ inline int conv_bit_depth(const int c, const int bit_depth_in, const int bit_dep
 #define NORM_SCALE_IN  (float)((1<<(sizeof(TypeIn)*8))-1)
 #define NORM_SCALE_OUT (1.0f/(float)((1<<(sizeof(TypeOut)*8))-1))
 
-#define BIT_DEPTH_CONV(x) (TypeOut)conv_bit_depth((x), in_bit_depth, out_bit_depth, 0)
+#ifndef out_shift
+#define out_shift 0
+#endif
+// 色差の平均も含めて有効ビット深度に一度だけ丸め、上位詰めに戻す。
+#define CONV_BIT_DEPTH_OUT(x, offset) (TypeOut)(conv_bit_depth((x), in_bit_depth, out_bit_depth - out_shift, offset) << out_shift)
+#define BIT_DEPTH_CONV(x) CONV_BIT_DEPTH_OUT((x), 0)
 
 #define BIT_DEPTH_CONV_FLOAT(x) (TypeOut)((out_bit_depth == in_bit_depth) \
     ? (x) \
@@ -102,11 +107,11 @@ inline int conv_bit_depth(const int c, const int bit_depth_in, const int bit_dep
         ? ((x) * (float)(1 << (out_bit_depth - in_bit_depth))) \
         : ((x) * (float)(1.0f / (1 << (in_bit_depth - out_bit_depth))))))
 
-#define BIT_DEPTH_CONV_AVG(a, b) (TypeOut)conv_bit_depth((a)+(b), in_bit_depth, out_bit_depth, 1)
+#define BIT_DEPTH_CONV_AVG(a, b) CONV_BIT_DEPTH_OUT((a)+(b), 1)
 
-#define BIT_DEPTH_CONV_3x1_AVG(a, b) (TypeOut)conv_bit_depth(((a)<<1)+(a)+(b), in_bit_depth, out_bit_depth, 2)
+#define BIT_DEPTH_CONV_3x1_AVG(a, b) CONV_BIT_DEPTH_OUT(((a)<<1)+(a)+(b), 2)
 
-#define BIT_DEPTH_CONV_7x1_AVG(a, b) (TypeOut)conv_bit_depth(((a)<<3)-(a)+(b), in_bit_depth, out_bit_depth, 3)
+#define BIT_DEPTH_CONV_7x1_AVG(a, b) CONV_BIT_DEPTH_OUT(((a)<<3)-(a)+(b), 3)
 
 #define AVG3x1(a, b) ((((a)<<1)+(a)+(b)+2)>>2)
 #define AVG7x1(a, b) ((((a)<<3)-(a)+(b)+4)>>3)

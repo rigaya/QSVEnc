@@ -31,6 +31,20 @@
 #include <cstdint>
 #include "rgy_filter_cl.h"
 
+RGYOpenCLProgramAsync& RGYFilterCspCrop::requestRoundedCopy(const RGYFrameInfo& dst, const RGYFrameInfo& src, int outShift) {
+    // 出口の丸め専用プログラムはこのフィルタで保持し、実行時にメモリ形式が変わった場合も作り直す。
+    const auto options = m_cl->cspCopyOptions(dst, src) + strsprintf(" -D out_shift=%d", outShift);
+    if (m_roundedCopyOptions != options) {
+        m_roundedCopy.set(m_cl->buildResourceAsync(_T("RGY_FILTER_CL"), _T("EXE_DATA"), options.c_str()));
+        m_roundedCopyOptions = options;
+    }
+    return m_roundedCopy;
+}
+
+RGYOpenCLProgram *RGYFilterCspCrop::getCopyProgram(const RGYFrameInfo& dst, const RGYFrameInfo& src, int outShift) {
+    return outShift > 0 ? requestRoundedCopy(dst, src, outShift).get() : m_cl->getCspCopyProgram(dst, src);
+}
+
 RGY_ERR RGYFilterCspCrop::convertCspFromNV12(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     auto pCropParam = std::dynamic_pointer_cast<RGYFilterParamCrop>(m_param);
     if (!pCropParam) {
@@ -48,7 +62,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromNV12(RGYFrameInfo *pOutputFrame, const R
         }
     }
 
-    auto copyProgram = m_cl->getCspCopyProgram(*pOutputFrame, *pInputFrame);
+    auto copyProgram = getCopyProgram(*pOutputFrame, *pInputFrame, pCropParam->outShift);
     if (!copyProgram) {
         AddMessage(RGY_LOG_ERROR, _T("failed to load RGY_FILTER_CL\n"));
         return RGY_ERR_OPENCL_CRUSH;
@@ -188,7 +202,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
         }
     }
 
-    auto copyProgram = m_cl->getCspCopyProgram(*pOutputFrame, *pInputFrame);
+    auto copyProgram = getCopyProgram(*pOutputFrame, *pInputFrame, pCropParam->outShift);
     if (!copyProgram) {
         AddMessage(RGY_LOG_ERROR, _T("failed to load RGY_FILTER_CL\n"));
         return RGY_ERR_OPENCL_CRUSH;
@@ -369,7 +383,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYUV444(RGYFrameInfo *pOutputFrame, const
         }
     }
 
-    auto copyProgram = m_cl->getCspCopyProgram(*pOutputFrame, *pInputFrame);
+    auto copyProgram = getCopyProgram(*pOutputFrame, *pInputFrame, pCropParam->outShift);
     if (!copyProgram) {
         AddMessage(RGY_LOG_ERROR, _T("failed to load RGY_FILTER_CL\n"));
         return RGY_ERR_OPENCL_CRUSH;
@@ -596,7 +610,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromAYUVPacked444(RGYFrameInfo *pOutputFrame
         }
     }
 
-    auto copyProgram = m_cl->getCspCopyProgram(*pOutputFrame, *pInputFrame);
+    auto copyProgram = getCopyProgram(*pOutputFrame, *pInputFrame, pCropParam->outShift);
     if (!copyProgram) {
         AddMessage(RGY_LOG_ERROR, _T("failed to load RGY_FILTER_CL\n"));
         return RGY_ERR_OPENCL_CRUSH;
@@ -653,7 +667,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromRGB(RGYFrameInfo *pOutputFrame, const RG
         return RGY_ERR_INVALID_PARAM;
     }
 
-    auto copyProgram = m_cl->getCspCopyProgram(*pOutputFrame, *pInputFrame);
+    auto copyProgram = getCopyProgram(*pOutputFrame, *pInputFrame, pCropParam->outShift);
     if (!copyProgram) {
         AddMessage(RGY_LOG_ERROR, _T("failed to load RGY_FILTER_CL\n"));
         return RGY_ERR_OPENCL_CRUSH;
@@ -987,7 +1001,11 @@ RGY_ERR RGYFilterCspCrop::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGY
         return RGY_ERR_NONE;
     }
 
-    m_cl->requestCSPCopy(pCropParam->frameOut, pCropParam->frameIn);
+    if (pCropParam->outShift > 0) {
+        requestRoundedCopy(pCropParam->frameOut, pCropParam->frameIn, pCropParam->outShift);
+    } else {
+        m_cl->requestCSPCopy(pCropParam->frameOut, pCropParam->frameIn);
+    }
 
     auto err = AllocFrameBuf(pCropParam->frameOut, 1);
     if (err != RGY_ERR_NONE) {
@@ -1117,6 +1135,8 @@ RGY_ERR RGYFilterCspCrop::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
 }
 
 void RGYFilterCspCrop::close() {
+    m_roundedCopy.clear();
+    m_roundedCopyOptions.clear();
     m_cropChain.clear();
     m_frameBuf.clear();
     m_cl.reset();
