@@ -121,14 +121,22 @@ bool degrainMotionSearchSubgroupEnabled(const std::shared_ptr<RGYOpenCLContext> 
         || support == RGYOpenCLSubGroupSupport::STD20KHR;
 }
 
-// sgblock版 (1 subgroup = 1 block) を使うか。2: Intel拡張 (OpenCL C 1.2)、1: KHR (OpenCL C 2.0)、0: 使わない。
+// sgblock版 (1 subgroup = 1 block) を使うか。2: Intel拡張 (cl_intel_subgroups)、1: KHR (OpenCL C 2.0)、0: 使わない。
 // QSVENC_DEGRAIN_MOTION_SEARCH_SGBLOCK=0 で無効化できる。
 static int degrainMotionSearchSgblockMode(const std::shared_ptr<RGYOpenCLContext> &cl) {
     if (!degrainEnvFlagNotDisabled("QSVENC_DEGRAIN_MOTION_SEARCH_SGBLOCK") || !cl || !cl->platform()) {
         return 0;
     }
-    const auto support = cl->platform()->checkSubGroupSupport(cl->queue().devid());
-    if (support == RGYOpenCLSubGroupSupport::INTEL_EXT) {
+    const auto devid = cl->queue().devid();
+    const auto support = cl->platform()->checkSubGroupSupport(devid);
+    if (support == RGYOpenCLSubGroupSupport::NONE) {
+        return 0;
+    }
+    // OpenCL 2.0/3.0でcl_khr_subgroupsとcl_intel_subgroupsの両方を持つIntel GPUでは
+    // checkSubGroupSupport()がSTD20KHRを返すが、intel_sub_group_shuffle_xorや
+    // intel_reqd_sub_group_sizeを使う高速経路(mode=2)を使うため拡張有無を直接確認する。
+    if (support == RGYOpenCLSubGroupSupport::INTEL_EXT
+        || RGYOpenCLDevice(devid).checkExtension("cl_intel_subgroups")) {
         return 2;
     }
     if (support == RGYOpenCLSubGroupSupport::STD22 || support == RGYOpenCLSubGroupSupport::STD20KHR) {
