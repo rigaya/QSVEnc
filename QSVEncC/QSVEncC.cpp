@@ -573,6 +573,44 @@ static int printVAInfo(const TCHAR *option_name, const TCHAR *arg1, QSVDeviceNum
 }
 #endif
 
+#if defined(__linux__) && ENABLE_VAAPI
+static int printAutoDevices() {
+    struct Device {
+        tstring name;
+        bool qsv = false;
+        bool va = false;
+    };
+    std::map<QSVDeviceNum, Device> devices;
+    auto log = std::make_shared<RGYLog>(nullptr, RGY_LOG_QUIET);
+    const auto disabled = std::getenv("QSVENC_VPL_DISABLE");
+    std::string environment;
+    if (!(disabled && std::strcmp(disabled, "1") == 0)
+        && qsvVPLRuntimeAvailable(QSVDeviceNum::AUTO, nullptr, log.get(), environment)) {
+        for (const auto& dev : getDeviceList(QSVDeviceNum::AUTO, true, RGYParamInitVulkan::Disable,
+            VA_MEMORY, MFXVideoSession2Params(), nullptr, log)) {
+            auto& device = devices[dev->deviceNum()];
+            device.qsv = true;
+            if (dev->devInfo()) device.name = dev->name();
+            if (device.name.empty() && dev->hwdev()) device.name = dev->hwdev()->GetName();
+        }
+    }
+    // VA側はVPLのPCI情報に合わせて採番済み。欠番を詰めず、-dと同じ番号でまとめる。
+    for (const auto& dev : getDeviceListVA(QSVDeviceNum::AUTO, true, log)) {
+        auto& device = devices[dev->deviceNum()];
+        device.va = true;
+        if (dev->devInfo() && !dev->devInfo()->name.empty()) {
+            device.name = str_replace(str_replace(dev->devInfo()->name, "(R)", ""), "(TM)", "");
+        }
+        if (device.name.empty()) device.name = dev->name();
+    }
+    for (const auto& [id, device] : devices) {
+        const auto backend = device.qsv ? (device.va ? "QSV/VAAPI" : "QSV") : "VAAPI";
+        _ftprintf(stdout, _T("Device #%d: %s [%s]\n"), (int)id, device.name.empty() ? "Intel GPU" : device.name.c_str(), backend);
+    }
+    return devices.empty() ? -1 : 1;
+}
+#endif
+
 int parse_print_options(const TCHAR *option_name, const TCHAR *arg1, const QSVDeviceNum deviceNum, RGYParamLogLevel& loglevel, [[maybe_unused]] QSVBackend backend) {
 
 #if ENABLE_VAAPI
@@ -746,6 +784,9 @@ int parse_print_options(const TCHAR *option_name, const TCHAR *arg1, const QSVDe
         return 1;
     }
     if (0 == _tcscmp(option_name, _T("check-device"))) {
+#if defined(__linux__) && ENABLE_VAAPI
+        if (backend == QSVBackend::Auto) return printAutoDevices();
+#endif
         auto devs = getDeviceNameList();
         if (devs.size() > 0) {
             for (auto& str : devs) {
