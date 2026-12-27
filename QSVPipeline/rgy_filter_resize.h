@@ -59,11 +59,6 @@ public:
     virtual bool dependsOnHistory(const RGYParamVpp& vpp) const override { return getVppResizeType(vpp.resize_algo) != RGY_VPP_RESIZE_TYPE_OPENCL; }
     virtual RGY_ERR init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
 protected:
-    struct RGYResizeGaussPlane {
-        std::unique_ptr<RGYCLFrame> tmp;
-        RGYResizeGaussPlane();
-    };
-
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) override;
     virtual void close() override;
 
@@ -81,21 +76,18 @@ protected:
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     virtual RGY_ERR resizeFrameNisCascade(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame,
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
-    virtual RGY_ERR resizePlaneGauss2Pass(RGYFrameInfo *pOutputPlane, const RGYFrameInfo *pInputPlane, const int plane, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     virtual RGY_ERR resizeFrame(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
-    virtual RGY_ERR createGaussTmp(RGYResizeGaussPlane& planeTmp, const RGYFrameInfo& planeOut, const RGYFrameInfo& planeIn);
-    virtual void clearGaussTmp();
 
     bool m_bInterlacedWarn;
     struct ResizeTile {
         int localX;
         int localY;
-        int outputsY;
+        int outputs;
+        bool verticalFirst = false;
     } m_resizeTile = {};
     std::array<std::unique_ptr<RGYCLBuf>, RGY_MAX_PLANES> m_resizeWeights;
     std::unique_ptr<RGYCLBuf> m_weightSpline;
     std::unique_ptr<RGYCLBuf> m_weightJinc;
-    std::array<RGYResizeGaussPlane, RGY_MAX_PLANES> m_gauss2pass;
     std::unique_ptr<RGYFilterLibplaceboResample> m_libplaceboResample;
     std::unique_ptr<RGYCLFrame> m_easuOutput;
     std::array<std::unique_ptr<RGYCLBuf>, RGY_MAX_PLANES> m_easuOutputF16;

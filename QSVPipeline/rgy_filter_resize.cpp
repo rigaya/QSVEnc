@@ -357,24 +357,31 @@ static int appendResizeWeights(std::vector<float>& table, int src, int dst, int 
     const float ratio = (float)dst / src;
     const float scale = std::min(ratio, 1.0f);
     const float inv = 1.0f / ratio;
-    int rows = 0;
+    // Gaussは半径ちょうどの画素も含む。中心と半径を2*dst倍した整数で比較し、
+    // 縮小時に浮動小数点の丸めで片側の端だけが抜けるのを防ぐ。
+    const int64_t step = 2LL * dst;
+    const int64_t unit = 2LL * std::max(src, dst);
+    int span = 0;
     int blockFirst = 0;
     for (int i = 0; i < dst; i++) {
         const float pos = (i + 0.5f) * inv;
-        // Gaussの拡大では画素中心が一致すると半径ちょうどの両端も重みを持つ。
-        const int start = gauss ? (int)std::floor(pos - 0.5f) - radius : (int)std::floor(pos - 0.5f - radius / scale) + 1;
+        const int64_t center = (2LL * i + 1) * src - dst;
+        const int start = gauss
+            ? (int)((std::max<int64_t>(0, center - radius * unit) + step - 1) / step)
+            : (int)std::floor(pos - 0.5f - radius / scale) + 1;
         const int first = std::min(std::max(start, 0), src - taps);
         table[base + i] = (float)first;
         if (i % blockSize == 0) {
             blockFirst = first;
         }
-        rows = std::max(rows, first - blockFirst + taps);
+        span = std::max(span, first - blockFirst + taps);
         float sum = 0.0f;
         for (int k = 0; k < taps; k++) {
-            const float x = std::abs((first + k + 0.5f - pos) * scale);
+            const int64_t distance = std::abs((first + k) * step - center);
+            const float x = gauss ? (float)distance / (float)unit : std::abs((first + k + 0.5f - pos) * scale);
             float w = 0.0f;
             if (gauss) {
-                if (x <= radius) {
+                if (distance <= radius * unit) {
                     w = std::exp2(-(param.gaussP * 0.1f) * x * x);
                 }
             } else if (x < radius) {
@@ -393,7 +400,7 @@ static int appendResizeWeights(std::vector<float>& table, int src, int dst, int 
             table[base + (k + 1) * dst + i] /= sum;
         }
     }
-    return rows;
+    return span;
 }
 
 static bool useTextureBilinear(const RGYFilterParamResize *param) {
@@ -572,12 +579,12 @@ RGY_ERR RGYFilterResize::resizePlane(RGYFrameInfo *pOutputPlane, const RGYFrameI
             && planeOut.width == pOutputPlane->width && planeOut.height == pOutputPlane->height) {
             kernel_name = "kernel_resize_separable";
             local = RGYWorkSize(m_resizeTile.localX, m_resizeTile.localY);
-            global = RGYWorkSize(pOutputPlane->width, (pOutputPlane->height + m_resizeTile.outputsY - 1) / m_resizeTile.outputsY);
+            global = m_resizeTile.verticalFirst
+                ? RGYWorkSize(divCeil(pOutputPlane->width, m_resizeTile.outputs), pOutputPlane->height)
+                : RGYWorkSize(pOutputPlane->width, divCeil(pOutputPlane->height, m_resizeTile.outputs));
             err = m_resize.get()->kernel(kernel_name).config(queue, local, global, wait_events, event).launch(
                 (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0], pOutputPlane->width, pOutputPlane->height,
                 (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0], (cl_mem)m_resizeWeights[plane]->mem());
-        } else if (pResizeParam->interp == RGY_VPP_RESIZE_GAUSS) {
-            return resizePlaneGauss2Pass(pOutputPlane, pInputPlane, plane, queue, wait_events, event);
         } else if (useTextureBilinear(pResizeParam.get())) {
             kernel_name = "kernel_resize_texture_bilinear";
             err = m_resize.get()->kernel(kernel_name).config(queue, local, global, wait_events, event).launch(
@@ -658,52 +665,6 @@ RGY_ERR RGYFilterResize::resizePlaneJinc(RGYFrameInfo *pOutputPlane, const RGYFr
     return RGY_ERR_NONE;
 }
 
-RGY_ERR RGYFilterResize::resizePlaneGauss2Pass(RGYFrameInfo *pOutputPlane, const RGYFrameInfo *pInputPlane, const int plane, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
-    if (plane < 0 || plane >= (int)m_gauss2pass.size()) {
-        AddMessage(RGY_LOG_ERROR, _T("Invalid resize plane index: %d.\n"), plane);
-        return RGY_ERR_INVALID_PARAM;
-    }
-
-    auto& gauss2pass = m_gauss2pass[plane];
-    auto err = createGaussTmp(gauss2pass, *pOutputPlane, *pInputPlane);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-    auto pTmpPlane = &gauss2pass.tmp->frame;
-
-    const float ratioX = (float)(pOutputPlane->width) / pInputPlane->width;
-    const float ratioY = (float)(pOutputPlane->height) / pInputPlane->height;
-
-    RGYOpenCLEvent eventH;
-    err = m_resize.get()->kernel("kernel_resize_gauss_h").config(queue,
-        RGYWorkSize(RESIZE_BLOCK_X, RESIZE_BLOCK_Y),
-        RGYWorkSize(pTmpPlane->width, pTmpPlane->height),
-        wait_events, &eventH).launch(
-            (cl_mem)pTmpPlane->ptr[0], pTmpPlane->pitch[0], pTmpPlane->width, pTmpPlane->height,
-            (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0], pInputPlane->width, pInputPlane->height,
-            ratioX);
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at %s (resizePlane(%s)): %s.\n"),
-            _T("kernel_resize_gauss_h"), RGY_CSP_NAMES[pInputPlane->csp], get_err_mes(err));
-        return err;
-    }
-
-    const std::vector<RGYOpenCLEvent> waitV{ eventH };
-    err = m_resize.get()->kernel("kernel_resize_gauss_v").config(queue,
-        RGYWorkSize(RESIZE_BLOCK_X, RESIZE_BLOCK_Y),
-        RGYWorkSize(pOutputPlane->width, pOutputPlane->height),
-        waitV, event).launch(
-            (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0], pOutputPlane->width, pOutputPlane->height,
-            (cl_mem)pTmpPlane->ptr[0], pTmpPlane->pitch[0], pTmpPlane->width, pTmpPlane->height,
-            ratioY);
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at %s (resizePlane(%s)): %s.\n"),
-            _T("kernel_resize_gauss_v"), RGY_CSP_NAMES[pInputPlane->csp], get_err_mes(err));
-        return err;
-    }
-    return RGY_ERR_NONE;
-}
-
 RGY_ERR RGYFilterResize::resizeFrame(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     auto pResizeParam = std::dynamic_pointer_cast<RGYFilterParamResize>(m_param);
     if (!pResizeParam) {
@@ -764,39 +725,12 @@ RGY_ERR RGYFilterResize::resizeFrame(RGYFrameInfo *pOutputFrame, const RGYFrameI
     return RGY_ERR_NONE;
 }
 
-RGYFilterResize::RGYResizeGaussPlane::RGYResizeGaussPlane() :
-    tmp() {
-}
-
-RGYFilterResize::RGYFilterResize(shared_ptr<RGYOpenCLContext> context) : RGYFilter(context), m_bInterlacedWarn(false), m_weightSpline(), m_weightJinc(), m_gauss2pass(), m_libplaceboResample(), m_easuOutput(), m_easuOutputF16(), m_easuOutputF16Width{}, m_easuOutputF16Height{}, m_fp16Easu(false), m_nisCoefScale(), m_nisCoefUsm(), m_resize(), m_srcImagePool() {
+RGYFilterResize::RGYFilterResize(shared_ptr<RGYOpenCLContext> context) : RGYFilter(context), m_bInterlacedWarn(false), m_weightSpline(), m_weightJinc(), m_libplaceboResample(), m_easuOutput(), m_easuOutputF16(), m_easuOutputF16Width{}, m_easuOutputF16Height{}, m_fp16Easu(false), m_nisCoefScale(), m_nisCoefUsm(), m_resize(), m_srcImagePool() {
     m_name = _T("resize");
 }
 
 RGYFilterResize::~RGYFilterResize() {
     close();
-}
-
-RGY_ERR RGYFilterResize::createGaussTmp(RGYResizeGaussPlane& planeTmp, const RGYFrameInfo& planeOut, const RGYFrameInfo& planeIn) {
-    RGYFrameInfo tmpInfo(planeOut.width, planeIn.height, RGY_CSP_Y_F32, 32);
-    if (planeTmp.tmp
-        && planeTmp.tmp->frameInfo().width == tmpInfo.width
-        && planeTmp.tmp->frameInfo().height == tmpInfo.height
-        && planeTmp.tmp->frameInfo().csp == tmpInfo.csp
-        && planeTmp.tmp->frameInfo().bitdepth == tmpInfo.bitdepth) {
-        return RGY_ERR_NONE;
-    }
-    planeTmp.tmp = m_cl->createFrameBuffer(tmpInfo);
-    if (!planeTmp.tmp) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to allocate gauss resize tmp frame.\n"));
-        return RGY_ERR_MEMORY_ALLOC;
-    }
-    return RGY_ERR_NONE;
-}
-
-void RGYFilterResize::clearGaussTmp() {
-    for (auto& tmp : m_gauss2pass) {
-        tmp = RGYResizeGaussPlane();
-    }
 }
 
 RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) {
@@ -842,7 +776,6 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
             AddMessage(RGY_LOG_ERROR, _T("Failed to init libplacebo resample filter: %s.\n"), get_err_mes(sts));
             return sts;
         }
-        clearGaussTmp();
     } else {
         m_libplaceboResample.reset(); // 不要になったら解放
         pResizeParam->libplaceboResample.reset();
@@ -1075,16 +1008,21 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
                 weight = radius == 2 ? &SPLINE16_WEIGHT : radius == 3 ? &SPLINE36_WEIGHT : &SPLINE64_WEIGHT;
             }
             const bool upscaleY = pResizeParam->frameOut.height > pResizeParam->frameIn.height;
-            const bool gaussUpscale = algo == WEIGHT_GAUSS && upscaleY && pResizeParam->frameOut.width >= pResizeParam->frameIn.width;
-            int tapsX = 2 * radius + (gaussUpscale ? 1 : 0);
-            int tapsY = tapsX;
+            const bool gauss = algo == WEIGHT_GAUSS;
+            const bool verticalFirst = gauss && (!upscaleY || pResizeParam->frameOut.width < pResizeParam->frameIn.width);
+            const auto tapCount = [radius, gauss](int src, int dst) {
+                // Gaussだけは窓の幅が整数のときに両端を含む。
+                const int64_t width = 2LL * radius * std::max(src, dst);
+                return (int)((width + (gauss ? dst : dst - 1)) / dst);
+            };
+            int tapsX = 0, tapsY = 0;
             int shared_weightXdim = 0;
             int shared_weightYdim = 0;
             for (int i = 0; i < RGY_CSP_PLANES[pResizeParam->frameOut.csp]; i++) {
                 const auto planeOut = getPlane(&pResizeParam->frameOut, (RGY_PLANE)i);
                 const auto planeIn = getPlane(&pResizeParam->frameIn, (RGY_PLANE)i);
-                tapsX = std::max(tapsX, (int)std::ceil(2.0 * radius * planeIn.width / planeOut.width));
-                tapsY = std::max(tapsY, (int)std::ceil(2.0 * radius * planeIn.height / planeOut.height));
+                tapsX = std::max(tapsX, tapCount(planeIn.width, planeOut.width));
+                tapsY = std::max(tapsY, tapCount(planeIn.height, planeOut.height));
                 const float srcWindowX = getSrcWindow(radius, planeOut.width, planeIn.width);
                 shared_weightXdim = std::max(shared_weightXdim, (((int)ceil(srcWindowX) + 1) * 2));
                 const float srcWindowY = getSrcWindow(radius, planeOut.height, planeIn.height);
@@ -1092,16 +1030,20 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
             }
 
             m_resizeWeights = {};
-            int tileRows = 0;
+            int tileSpan = 0;
+            const int maxTaps = gauss ? 64 : 24;
             // 大幅な縮小ではループ展開とローカルメモリの負荷を抑えるため従来経路に戻す。
-            if (!ENCODER_MPP && (algo == WEIGHT_SPLINE || (algo == WEIGHT_LANCZOS && radius <= 4) || gaussUpscale)
-                && tapsX <= 24 && tapsY <= 24) {
+            if (!ENCODER_MPP && (algo == WEIGHT_SPLINE || (algo == WEIGHT_LANCZOS && radius <= 4) || gauss)
+                && tapsX <= maxTaps && tapsY <= maxTaps) {
                 // 縦長のタイルでグループ境界の横方向の再計算を減らす。
                 // 拡大時は少ない入力行で済むため、同じ256スレッドでより多くの出力画素を処理する。
                 constexpr ResizeTile upTile = { 8, 32, 8 };
                 constexpr ResizeTile downTile = { 1, 256, 1 };
                 static_assert(upTile.localX * upTile.localY == 256 && downTile.localX * downTile.localY == 256);
-                const auto tile = upscaleY ? upTile : downTile;
+                // Gauss縮小は縦の積和を先に行い、隣接スレッドが入力の同じ行を連続して読む。
+                // 縮小率が大きいときは出力数を抑え、共有する入力列数を制限する。
+                const auto tile = verticalFirst ? ResizeTile{ 256, 1, tapsX <= 25 ? 4 : 1, true }
+                                                : (upscaleY ? upTile : downTile);
                 size_t maxItems[3] = {};
                 const bool supported = clGetDeviceInfo(m_cl->queue().devid(), CL_DEVICE_MAX_WORK_ITEM_SIZES,
                     sizeof(maxItems), maxItems, nullptr) == CL_SUCCESS
@@ -1115,16 +1057,20 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
                         continue;
                     }
                     std::vector<float> table;
-                    appendResizeWeights(table, in.width, out.width, radius, tapsX, weight, *pResizeParam, m_resizeTile.localX);
-                    const int rows = appendResizeWeights(table, in.height, out.height, radius, tapsY, weight, *pResizeParam, m_resizeTile.localY * m_resizeTile.outputsY);
+                    const int cols = appendResizeWeights(table, in.width, out.width, radius, tapsX, weight, *pResizeParam,
+                        m_resizeTile.localX * (m_resizeTile.verticalFirst ? m_resizeTile.outputs : 1));
+                    const int rows = appendResizeWeights(table, in.height, out.height, radius, tapsY, weight, *pResizeParam,
+                        m_resizeTile.localY * (m_resizeTile.verticalFirst ? 1 : m_resizeTile.outputs));
                     m_resizeWeights[i] = m_cl->copyDataToBuffer(table.data(), table.size() * sizeof(float), CL_MEM_READ_ONLY);
                     if (m_resizeWeights[i]) {
-                        tileRows = std::max(tileRows, rows);
+                        tileSpan = std::max(tileSpan, m_resizeTile.verticalFirst ? cols : rows);
                     }
                 }
             }
 
-            const int use_local = (ENCODER_MPP) ? 0 : 1;
+            // 大幅な縮小で汎用カーネルの重みが16KiBを超える場合は直接計算する。
+            const bool largeGauss = gauss && (shared_weightXdim * RESIZE_BLOCK_X + shared_weightYdim * RESIZE_BLOCK_Y + 4 * radius) > 4096;
+            const int use_local = (ENCODER_MPP || largeGauss) ? 0 : 1;
 
             const int nisEnabled = (pResizeParam->interp == RGY_VPP_RESIZE_NIS) ? 1 : 0;
             const int nisHdrMode = (pResizeParam->interp == RGY_VPP_RESIZE_NIS) ? nisResolveHdrMode(pResizeParam.get()) : 0;
@@ -1156,10 +1102,10 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
                 bicubic_b, bicubic_c,
                 jincEnabled ? " -D JINC_KERNEL_ENABLED=1" : "",
                 dpidEnabled ? " -D DPID_KERNEL_ENABLED=1" : "");
-            if (tileRows > 0) {
-                options += strsprintf(" -D RESIZE_TAPS_X=%d -D RESIZE_TAPS_Y=%d -D RESIZE_ROWS=%d"
-                    " -D RESIZE_LOCAL_X=%d -D RESIZE_LOCAL_Y=%d -D RESIZE_OUTPUTS_Y=%d",
-                    tapsX, tapsY, tileRows, m_resizeTile.localX, m_resizeTile.localY, m_resizeTile.outputsY);
+            if (tileSpan > 0) {
+                options += strsprintf(" -D RESIZE_TAPS_X=%d -D RESIZE_TAPS_Y=%d -D RESIZE_SPAN=%d"
+                    " -D RESIZE_LOCAL_X=%d -D RESIZE_LOCAL_Y=%d -D RESIZE_OUTPUTS=%d -D RESIZE_VERTICAL_FIRST=%d",
+                    tapsX, tapsY, tileSpan, m_resizeTile.localX, m_resizeTile.localY, m_resizeTile.outputs, m_resizeTile.verticalFirst ? 1 : 0);
             }
             m_resize.set(m_cl->buildResourceAsync(_T("RGY_FILTER_RESIZE_CL"), _T("EXE_DATA"), options.c_str()));
             if (algo != WEIGHT_SPLINE) {
@@ -1186,28 +1132,6 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
                 }
             }
         }
-    }
-
-    if (pResizeParam->interp == RGY_VPP_RESIZE_GAUSS) {
-        const int planeCount = RGY_CSP_PLANES[pResizeParam->frameOut.csp];
-        for (int i = 0; i < planeCount; i++) {
-            const auto planeOut = getPlane(&pResizeParam->frameOut, (RGY_PLANE)i);
-            const auto planeIn = getPlane(&pResizeParam->frameIn, (RGY_PLANE)i);
-            if (m_resizeWeights[i]) {
-                // フィールド分離で寸法が変わった場合のみ、実行時に中間バッファを確保する。
-                m_gauss2pass[i].tmp.reset();
-                continue;
-            }
-            sts = createGaussTmp(m_gauss2pass[i], planeOut, planeIn);
-            if (sts != RGY_ERR_NONE) {
-                return sts;
-            }
-        }
-        for (int i = planeCount; i < RGY_MAX_PLANES; i++) {
-            m_gauss2pass[i].tmp.reset();
-        }
-    } else {
-        clearGaussTmp();
     }
 
     auto str = strsprintf(_T("resize(%s): %dx%d -> %dx%d"),
@@ -1313,7 +1237,6 @@ void RGYFilterResize::close() {
     m_resizeWeights = {};
     m_weightSpline.reset();
     m_weightJinc.reset();
-    clearGaussTmp();
     m_easuOutput.reset();
     for (auto &b : m_easuOutputF16) b.reset();
     m_easuOutputF16Width.fill(0);

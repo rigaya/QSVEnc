@@ -404,16 +404,49 @@ __kernel void kernel_rcas(
     }
 }
 
-#ifdef RESIZE_ROWS
-// 横方向の積和を入力行ごとに一度だけ計算し、同じグループの出力行で共有する。
+#ifdef RESIZE_SPAN
 __kernel void kernel_resize_separable(
     __global uchar *restrict pDst, const int dstPitch, const int dstWidth, const int dstHeight,
     __global const uchar *restrict pSrc, const int srcPitch, __global const float *restrict weights) {
-    __local float tmp[RESIZE_ROWS][RESIZE_LOCAL_X];
+#if RESIZE_VERTICAL_FIRST
+    // 出力1行を横に分割し、入力列ごとの縦方向の積和をグループ内で共有する。
+    __local float tmp[RESIZE_SPAN];
+    const int lx = get_local_id(0);
+    const int y = get_global_id(1);
+    const int tileWidth = RESIZE_LOCAL_X * RESIZE_OUTPUTS;
+    const int firstX = get_group_id(0) * tileWidth;
+    const int endX = min(firstX + tileWidth, dstWidth);
+    const int baseX = (int)weights[firstX];
+    const int cols = (int)weights[endX - 1] - baseX + RESIZE_TAPS_X;
+    __global const float *wy = weights + (RESIZE_TAPS_X + 1) * dstWidth;
+    const int firstY = (int)wy[y];
+    for (int col = lx; col < cols; col += RESIZE_LOCAL_X) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < RESIZE_TAPS_Y; k++) {
+            __global const Type *src = (__global const Type *)(pSrc + (size_t)(firstY + k) * srcPitch);
+            sum = fma((float)src[baseX + col], wy[(k + 1) * dstHeight + y], sum);
+        }
+        tmp[col] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int x = firstX + lx; x < endX; x += RESIZE_LOCAL_X) {
+        const int offset = (int)weights[x] - baseX;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < RESIZE_TAPS_X; k++) {
+            sum = fma(tmp[offset + k], weights[(k + 1) * dstWidth + x], sum);
+        }
+        __global Type *dst = (__global Type *)(pDst + (size_t)y * dstPitch);
+        dst[x] = (Type)(clamp(sum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
+    }
+#else
+    // 横方向の積和を入力行ごとに計算し、同じグループの出力行で共有する。
+    __local float tmp[RESIZE_SPAN][RESIZE_LOCAL_X];
     const int lx = get_local_id(0);
     const int ly = get_local_id(1);
     const int x = get_global_id(0);
-    const int tileHeight = RESIZE_LOCAL_Y * RESIZE_OUTPUTS_Y;
+    const int tileHeight = RESIZE_LOCAL_Y * RESIZE_OUTPUTS;
     const int firstY = get_group_id(1) * tileHeight;
     const int endY = min(firstY + tileHeight, dstHeight);
     __global const float *wy = weights + (RESIZE_TAPS_X + 1) * dstWidth;
@@ -449,6 +482,7 @@ __kernel void kernel_resize_separable(
         __global Type *dst = (__global Type *)(pDst + (size_t)y * dstPitch);
         dst[x] = (Type)(clamp(sum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
     }
+#endif
 }
 #endif
 
@@ -624,164 +658,6 @@ __kernel void kernel_resize_jinc(
     ptr[0] = (Type)(clamp(value, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
 }
 #endif
-
-float calc_gauss_weight(const int targetPos, const float srcPos, const float ratioClamped) {
-    const float delta = ((float)targetPos - (srcPos - 0.5f)) * ratioClamped;
-    return factor_gauss(delta);
-}
-
-#if USE_LOCAL
-void calc_gauss_weight_to_local_normalized(
-    __local float *pWeight, const float srcPos, const int srcFirst, const int srcEnd,
-    const float ratioClamped, const int weightDim) {
-    float sumWeight = 0.0f;
-    const int count = srcEnd - srcFirst + 1;
-    for (int i = 0; i < weightDim; i++) {
-        const float w = (i < count) ? calc_gauss_weight(srcFirst + i, srcPos, ratioClamped) : 0.0f;
-        pWeight[i] = w;
-        sumWeight += w;
-    }
-    if (sumWeight > 0.0f) {
-        const float invSumWeight = 1.0f / sumWeight;
-        for (int i = 0; i < weightDim; i++) {
-            pWeight[i] *= invSumWeight;
-        }
-    }
-}
-#endif
-
-__kernel void kernel_resize_gauss_h(
-    __global uchar *restrict pTmp, const int tmpPitch, const int tmpWidth, const int tmpHeight,
-    __global const uchar *restrict pSrc, const int srcPitch, const int srcWidth, const int srcHeight,
-    const float ratioX
-) {
-#if USE_LOCAL
-    __local float weightXshared[shared_weightXdim * block_x];
-#endif
-    const int threadIdX = get_local_id(0);
-    const int threadIdY = get_local_id(1);
-
-    const float ratioInvX = 1.0f / ratioX;
-    const float ratioClampedX = min(ratioX, 1.0f);
-    const float srcWindowX = radius / ratioClampedX;
-
-#if USE_LOCAL
-    if (threadIdY == 0) {
-        const int dstX = get_group_id(0) * block_x + threadIdX;
-        const float srcX = ((float)dstX + 0.5f) * ratioInvX;
-        const int srcFirstX = max(0, (int)floor(srcX - srcWindowX));
-        const int srcEndX = min(srcWidth - 1, (int)ceil(srcX + srcWindowX));
-        calc_gauss_weight_to_local_normalized(
-            weightXshared + threadIdX * shared_weightXdim,
-            srcX, srcFirstX, srcEndX, ratioClampedX, shared_weightXdim);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-#endif
-
-    const int ix = get_group_id(0) * block_x + threadIdX;
-    const int iy = get_group_id(1) * block_y + threadIdY;
-
-    if (ix < tmpWidth && iy < tmpHeight) {
-        const float srcX = ((float)ix + 0.5f) * ratioInvX;
-        const int srcFirstX = max(0, (int)floor(srcX - srcWindowX));
-        const int srcEndX = min(srcWidth - 1, (int)ceil(srcX + srcWindowX));
-#if USE_LOCAL
-        __local const float *weightX = weightXshared + threadIdX * shared_weightXdim;
-#endif
-
-        __global const Type *srcPtr = (__global const Type *)(pSrc + iy * srcPitch + srcFirstX * sizeof(Type));
-        float clr = 0.0f;
-#if !USE_LOCAL
-        float sumWeight = 0.0f;
-#endif
-        for (int i = srcFirstX; i <= srcEndX; i++, srcPtr++
-#if USE_LOCAL
-            , weightX++
-#endif
-        ) {
-#if USE_LOCAL
-            const float wx = weightX[0];
-#else
-            const float wx = calc_gauss_weight(i, srcX, ratioClampedX);
-            sumWeight += wx;
-#endif
-            clr += srcPtr[0] * wx;
-        }
-#if !USE_LOCAL
-        if (sumWeight > 0.0f) {
-            clr /= sumWeight;
-        }
-#endif
-        ((__global float *)(pTmp + iy * tmpPitch) + ix)[0] = clr;
-    }
-}
-
-__kernel void kernel_resize_gauss_v(
-    __global uchar *restrict pDst, const int dstPitch, const int dstWidth, const int dstHeight,
-    __global const uchar *restrict pTmp, const int tmpPitch, const int tmpWidth, const int tmpHeight,
-    const float ratioY
-) {
-#if USE_LOCAL
-    __local float weightYshared[shared_weightYdim * block_y];
-#endif
-    const int threadIdX = get_local_id(0);
-    const int threadIdY = get_local_id(1);
-
-    const float ratioInvY = 1.0f / ratioY;
-    const float ratioClampedY = min(ratioY, 1.0f);
-    const float srcWindowY = radius / ratioClampedY;
-
-#if USE_LOCAL
-    if (threadIdX == 0) {
-        const int dstY = get_group_id(1) * block_y + threadIdY;
-        const float srcY = ((float)dstY + 0.5f) * ratioInvY;
-        const int srcFirstY = max(0, (int)floor(srcY - srcWindowY));
-        const int srcEndY = min(tmpHeight - 1, (int)ceil(srcY + srcWindowY));
-        calc_gauss_weight_to_local_normalized(
-            weightYshared + threadIdY * shared_weightYdim,
-            srcY, srcFirstY, srcEndY, ratioClampedY, shared_weightYdim);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-#endif
-
-    const int ix = get_group_id(0) * block_x + threadIdX;
-    const int iy = get_group_id(1) * block_y + threadIdY;
-
-    if (ix < dstWidth && iy < dstHeight) {
-        const float srcY = ((float)iy + 0.5f) * ratioInvY;
-        const int srcFirstY = max(0, (int)floor(srcY - srcWindowY));
-        const int srcEndY = min(tmpHeight - 1, (int)ceil(srcY + srcWindowY));
-#if USE_LOCAL
-        __local const float *weightY = weightYshared + threadIdY * shared_weightYdim;
-#endif
-
-        float clr = 0.0f;
-#if !USE_LOCAL
-        float sumWeight = 0.0f;
-#endif
-        for (int j = srcFirstY; j <= srcEndY; j++
-#if USE_LOCAL
-            , weightY++
-#endif
-        ) {
-#if USE_LOCAL
-            const float wy = weightY[0];
-#else
-            const float wy = calc_gauss_weight(j, srcY, ratioClampedY);
-            sumWeight += wy;
-#endif
-            clr += ((__global const float *)(pTmp + j * tmpPitch) + ix)[0] * wy;
-        }
-#if !USE_LOCAL
-        if (sumWeight > 0.0f) {
-            clr /= sumWeight;
-        }
-#endif
-
-        __global Type *ptr = (__global Type *)(pDst + iy * dstPitch + ix * sizeof(Type));
-        ptr[0] = (Type)(clamp(clr, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
-    }
-}
 
 // ====================================================================
 // NIS (NVIDIA Image Scaling)
