@@ -44,32 +44,19 @@
 static const int STAB_FFT_N      = 256;
 static const int STAB_FFT_LOG2_N = 8;
 
-// 3-point parabolic interpolation: returns the offset in [-0.5, +0.5]
-// of the parabola maximum given samples at integer positions -1, 0, +1.
-static float stab_parabolic_refine(float a, float b, float c) {
-    const float denom = (a - 2.0f * b + c);
-    if (std::abs(denom) < 1e-9f) return 0.0f;
-    const float frac = 0.5f * (a - c) / denom;
-    if (frac < -0.5f) return -0.5f;
-    if (frac >  0.5f) return  0.5f;
-    return frac;
-}
-
 RGYFilterStab::RGYFilterStab(shared_ptr<RGYOpenCLContext> context) :
     RGYFilter(context),
     m_stab(),
     m_buildOptions(),
+    m_prevReal(),
     m_srcReal(),
     m_curFreq(),
     m_prevFreq(),
     m_corrFreq(),
     m_corrReal(),
-    m_corrHost(),
-    m_havePrev(false),
-    m_smoothShiftX(0.0f),
-    m_smoothShiftY(0.0f),
-    m_haveSmoothing(false),
-    m_lowTrustFrames(0) {
+    m_sums(),
+    m_state(),
+    m_havePrev(false) {
     m_name = _T("stab");
 }
 
@@ -147,34 +134,20 @@ RGY_ERR RGYFilterStab::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog
         prm->frameOut.pitch[i] = m_frameBuf[0]->frame.pitch[i];
     }
 
-    // Five 256x256 float2 buffers: source (downsampled luma packed as
-    // complex with imag=0), current frame's forward FFT, previous frame's
-    // forward FFT, normalised cross-spectrum, and the IFFT correlation
-    // output. Total ~2.5 MB of VRAM, negligible.
-    const size_t fftBytes = (size_t)STAB_FFT_N * (size_t)STAB_FFT_N * 2 * sizeof(float);
-    auto ensureBuf = [&](std::unique_ptr<RGYCLBuf> &buf, const TCHAR *name) -> RGY_ERR {
-        if (buf && buf->size() == fftBytes) return RGY_ERR_NONE;
-        buf = m_cl->createBuffer(fftBytes, CL_MEM_READ_WRITE);
-        if (!buf) {
-            AddMessage(RGY_LOG_ERROR, _T("stab: failed to allocate %s buffer (%zu bytes).\n"), name, fftBytes);
-            return RGY_ERR_MEMORY_ALLOC;
-        }
-        return RGY_ERR_NONE;
+    const size_t fftBytes = (size_t)STAB_FFT_N * STAB_FFT_N * sizeof(cl_float2);
+    auto ensureBuf = [&](std::unique_ptr<RGYCLBuf> &buf, size_t bytes) {
+        if (!buf || buf->size() != bytes) buf = m_cl->createBuffer(bytes, CL_MEM_READ_WRITE);
+        return buf != nullptr;
     };
-    if ((sts = ensureBuf(m_srcReal,  _T("srcReal")))  != RGY_ERR_NONE) return sts;
-    if ((sts = ensureBuf(m_curFreq,  _T("curFreq")))  != RGY_ERR_NONE) return sts;
-    if ((sts = ensureBuf(m_prevFreq, _T("prevFreq"))) != RGY_ERR_NONE) return sts;
-    if ((sts = ensureBuf(m_corrFreq, _T("corrFreq"))) != RGY_ERR_NONE) return sts;
-    if ((sts = ensureBuf(m_corrReal, _T("corrReal"))) != RGY_ERR_NONE) return sts;
-
-    m_corrHost.assign((size_t)STAB_FFT_N * (size_t)STAB_FFT_N * 2, 0.0f);
-
-    // Reset per-clip state on (re-)init.
-    m_havePrev       = false;
-    m_smoothShiftX   = 0.0f;
-    m_smoothShiftY   = 0.0f;
-    m_haveSmoothing  = false;
-    m_lowTrustFrames = 0;
+    // 3候補それぞれに30×30ブロックの集計領域を確保する。
+    if (!ensureBuf(m_srcReal, fftBytes) || !ensureBuf(m_prevReal, fftBytes)
+        || !ensureBuf(m_curFreq, fftBytes) || !ensureBuf(m_prevFreq, fftBytes)
+        || !ensureBuf(m_corrFreq, fftBytes) || !ensureBuf(m_corrReal, fftBytes)
+        || !ensureBuf(m_sums, 3 * 900 * sizeof(cl_float8)) || !ensureBuf(m_state, 256)) {
+        AddMessage(RGY_LOG_ERROR, _T("stab: failed to allocate analysis buffers.\n"));
+        return RGY_ERR_MEMORY_ALLOC;
+    }
+    resetTemporalState();
 
     AddMessage(RGY_LOG_DEBUG, _T("stab: FFT %dx%d, source %dx%d.\n"),
         STAB_FFT_N, STAB_FFT_N, prm->frameOut.width, prm->frameOut.height);
@@ -245,11 +218,6 @@ RGY_ERR RGYFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
     if (err != RGY_ERR_NONE) { AddMessage(RGY_LOG_ERROR, _T("stab: col FFT failed: %s.\n"), get_err_mes(err)); return err; }
 
     // ---- Stage 3: if we have a previous spectrum, run phase correlation.
-    bool  haveCorrelation = false;
-    int   peakX = 0, peakY = 0;
-    float peakValue = 0.0f, meanValue = 1.0f;
-    float refineX = 0.0f, refineY = 0.0f;
-
     if (m_havePrev) {
         // 3a: cross-spectrum.
         {
@@ -271,112 +239,26 @@ RGY_ERR RGYFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
         err = launchFFT1D(m_corrReal->mem(), m_corrReal->mem(), STAB_FFT_N, -1.0f);
         if (err != RGY_ERR_NONE) { AddMessage(RGY_LOG_ERROR, _T("stab: col IFFT failed: %s.\n"), get_err_mes(err)); return err; }
 
-        // 3c: synchronous readback of the correlation plane (float2,
-        // ~512 KB on a 256x256 FFT). The peak scan runs on the CPU.
-        {
-            const size_t bytes = (size_t)STAB_FFT_N * (size_t)STAB_FFT_N * 2 * sizeof(float);
-            RGYOpenCLEvent readEvent;
-            cl_int clerr = clEnqueueReadBuffer(queue_main.get(), m_corrReal->mem(),
-                                               CL_FALSE, 0, bytes,
-                                               m_corrHost.data(), 0, nullptr, readEvent.reset_ptr());
-            if (clerr != CL_SUCCESS) {
-                AddMessage(RGY_LOG_ERROR, _T("clEnqueueReadBuffer (stab corr) failed: %s.\n"), cl_errmes(clerr));
-                return err_cl_to_rgy(clerr);
-            }
-            readEvent.wait();
-        }
-
-        // 3d: scan for the peak in the real part. Phase correlation
-        // output is approximately real -- the imaginary part comes from
-        // arithmetic error in the FFT/IFFT chain.
-        const int N = STAB_FFT_N;
-        float pk = m_corrHost[0]; // .x of float2 element 0
-        int   pi = 0;
-        double sum = 0.0;
-        for (int i = 0; i < N * N; i++) {
-            const float v = m_corrHost[(size_t)i * 2]; // .x of float2 element i
-            sum += (double)v;
-            if (v > pk) { pk = v; pi = i; }
-        }
-        peakX = pi % N;
-        peakY = pi / N;
-        peakValue = pk;
-        meanValue = (float)(sum / (double)(N * N));
-
-        // Sub-pixel parabolic refinement around the integer peak, with
-        // wrap-around so peaks near the edges still get refined.
-        auto getPx = [&](int x, int y) -> float {
-            int xx = x;
-            int yy = y;
-            if (xx < 0) xx += N; else if (xx >= N) xx -= N;
-            if (yy < 0) yy += N; else if (yy >= N) yy -= N;
-            return m_corrHost[((size_t)yy * (size_t)N + (size_t)xx) * 2];
-        };
-        refineX = stab_parabolic_refine(getPx(peakX - 1, peakY), getPx(peakX, peakY), getPx(peakX + 1, peakY));
-        refineY = stab_parabolic_refine(getPx(peakX, peakY - 1), getPx(peakX, peakY), getPx(peakX, peakY + 1));
-
-        haveCorrelation = true;
     }
 
-    // ---- Stage 4: convert peak position to a signed shift (centre-origin)
-    //               and apply smoothing / trust gate.
-    float rawShiftX = 0.0f, rawShiftY = 0.0f, trust = 0.0f;
-    if (haveCorrelation) {
-        const int N = STAB_FFT_N;
-        // Phase correlation wraps cyclically: a peak in the upper half
-        // represents a negative shift on that axis. Convert to signed.
-        int sx = peakX;
-        int sy = peakY;
-        if (sx > N / 2) sx -= N;
-        if (sy > N / 2) sy -= N;
-        const float shiftFftX = (float)sx + refineX;
-        const float shiftFftY = (float)sy + refineY;
-        // Scale from FFT-pixel units back to source-pixel units.
-        const float scaleX = (float)prm->frameOut.width  * (1.0f / (float)N);
-        const float scaleY = (float)prm->frameOut.height * (1.0f / (float)N);
-        rawShiftX = shiftFftX * scaleX;
-        rawShiftY = shiftFftY * scaleY;
-
-        // Trust: peak height vs. correlation surface mean. A sharp single-
-        // spike peak gives trust >> 1.0; a noisy surface (scene change,
-        // large motion blur) gives trust near 1.0.
-        trust = (meanValue > 1e-12f) ? (peakValue / meanValue) : 0.0f;
-        // Map into [0, 1) for comparison against the user-facing threshold.
-        const float trustNorm = trust / (trust + 100.0f);
-
-        const float maxShift = prm->stab.max_shift;
-        if (rawShiftX >  maxShift) rawShiftX =  maxShift;
-        if (rawShiftX < -maxShift) rawShiftX = -maxShift;
-        if (rawShiftY >  maxShift) rawShiftY =  maxShift;
-        if (rawShiftY < -maxShift) rawShiftY = -maxShift;
-
-        if (trustNorm < prm->stab.trust_threshold) {
-            m_lowTrustFrames++;
-            AddMessage(RGY_LOG_DEBUG,
-                _T("stab: frame %d low-trust (trust=%.3f norm=%.3f); keeping previous smoothed shift.\n"),
-                pInputFrame->inputFrameId, trust, trustNorm);
-        } else if (!m_haveSmoothing) {
-            m_smoothShiftX  = rawShiftX;
-            m_smoothShiftY  = rawShiftY;
-            m_haveSmoothing = true;
-        } else {
-            const float d = prm->stab.damping;
-            m_smoothShiftX = d * m_smoothShiftX + (1.0f - d) * rawShiftX;
-            m_smoothShiftY = d * m_smoothShiftY + (1.0f - d) * rawShiftY;
+    // 同一キュー内で動き推定から補正まで順に実行し、ホスト側では結果を待たない。
+    err = m_stab.get()->kernel("stab_prepare").config(queue_main, RGYWorkSize(256), RGYWorkSize(256), {}, nullptr).launch(
+        m_srcReal->mem(), m_corrReal->mem(), m_state->mem(), (int)!m_havePrev);
+    if (err != RGY_ERR_NONE) return err;
+    if (m_havePrev) {
+        for (int round = 0; round < 5; round++) {
+            err = m_stab.get()->kernel("stab_measure").config(queue_main, RGYWorkSize(64), RGYWorkSize(64 * 900 * 3), {}, nullptr).launch(
+                m_srcReal->mem(), m_prevReal->mem(), m_state->mem(), m_sums->mem(), round);
+            if (err != RGY_ERR_NONE) return err;
+            err = m_stab.get()->kernel("stab_refine").config(queue_main, RGYWorkSize(128), RGYWorkSize(128 * 3), {}, nullptr).launch(
+                m_state->mem(), m_sums->mem(), round);
+            if (err != RGY_ERR_NONE) return err;
         }
-    }
+        err = m_stab.get()->kernel("stab_update").config(queue_main, RGYWorkSize(1), RGYWorkSize(1), {}, nullptr).launch(
+            m_state->mem(), prm->frameOut.width, prm->frameOut.height,
+            prm->stab.trust_threshold, prm->stab.damping, prm->stab.max_shift);
+        if (err != RGY_ERR_NONE) return err;
 
-    // ---- Stage 5: warp the input frame by the (strength-scaled) smoothed
-    // shift. The gate is m_haveSmoothing: false only on the literal first
-    // frame, or on a clip where every observed frame so far has been low-
-    // trust. Once a non-low-trust frame has set the initial smoothed
-    // value, every subsequent frame -- including low-trust frames --
-    // warps by whatever m_smoothShiftX/Y currently holds. Low-trust
-    // frames simply did not advance the smoothing this iteration; they
-    // continue applying the most recent good trajectory, which avoids
-    // visible discontinuities mid-clip.
-    const bool apply_warp = m_haveSmoothing;
-    if (apply_warp) {
         const int planes   = RGY_CSP_PLANES[pInputFrame->csp];
         const int bitDepth = RGY_CSP_BIT_DEPTH[pInputFrame->csp];
         // Chroma subsampling factors derived from the actual plane sizes
@@ -389,15 +271,13 @@ RGY_ERR RGYFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
             if (pU.width  > 0) subX = std::max(1, pY.width  / pU.width);
             if (pU.height > 0) subY = std::max(1, pY.height / pU.height);
         }
-        const float effShiftX  = prm->stab.strength * m_smoothShiftX;
-        const float effShiftY  = prm->stab.strength * m_smoothShiftY;
         const int   chromaFill = 1 << (bitDepth - 1);
 
         for (int i = 0; i < planes; i++) {
             const auto src = getPlane(pInputFrame, (RGY_PLANE)i);
             auto       dst = getPlane(pOut,        (RGY_PLANE)i);
-            const float planeShiftX = (i == 0) ? effShiftX : (effShiftX / (float)subX);
-            const float planeShiftY = (i == 0) ? effShiftY : (effShiftY / (float)subY);
+            const float planeScaleX = (i == 0) ? prm->stab.strength : (prm->stab.strength / (float)subX);
+            const float planeScaleY = (i == 0) ? prm->stab.strength : (prm->stab.strength / (float)subY);
             const int   fillValue   = (i == 0) ? 0 : chromaFill;
 
             const char *kname = "stab_warp";
@@ -407,7 +287,7 @@ RGY_ERR RGYFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
                 (cl_mem)src.ptr[0], src.pitch[0],
                 (cl_mem)dst.ptr[0], dst.pitch[0],
                 src.width, src.height,
-                planeShiftX, planeShiftY,
+                m_state->mem(), planeScaleX, planeScaleY,
                 prm->stab.border, fillValue);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("stab: %s plane %d failed: %s.\n"),
@@ -416,7 +296,7 @@ RGY_ERR RGYFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
             }
         }
     } else {
-        // No usable smoothed shift yet. Pass through unchanged.
+        // 先頭フレームをそのまま出力する。
         err = m_cl->copyFrame(pOut, pInputFrame, nullptr, queue_main, {}, event);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("stab: passthrough copy failed: %s.\n"), get_err_mes(err));
@@ -424,24 +304,9 @@ RGY_ERR RGYFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
         }
     }
 
-    // ---- Stage 6: promote current spectrum to "previous" for the next
-    //               frame's correlation. Swap the unique_ptrs so the old
-    //               m_prevFreq slot becomes the next scratch buffer.
     std::swap(m_curFreq, m_prevFreq);
+    std::swap(m_srcReal, m_prevReal);
     m_havePrev = true;
-
-    if (haveCorrelation) {
-        AddMessage(RGY_LOG_DEBUG,
-            _T("stab: frame %d raw=(%+.2f,%+.2f) smooth=(%+.2f,%+.2f) trust=%.2f %s.\n"),
-            pInputFrame->inputFrameId,
-            rawShiftX, rawShiftY,
-            m_smoothShiftX, m_smoothShiftY,
-            trust,
-            apply_warp ? _T("[warp]") : _T("[passthrough]"));
-    } else {
-        AddMessage(RGY_LOG_DEBUG, _T("stab: frame %d seeded reference spectrum.\n"),
-            pInputFrame->inputFrameId);
-    }
 
     pOut->timestamp    = pInputFrame->timestamp;
     pOut->duration     = pInputFrame->duration;
@@ -454,21 +319,15 @@ RGY_ERR RGYFilterStab::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo 
 }
 
 void RGYFilterStab::close() {
-    if (m_lowTrustFrames > 0) {
-        AddMessage(RGY_LOG_INFO, _T("stab: rejected %d low-trust frames during analysis.\n"),
-            m_lowTrustFrames);
-    }
+    m_prevReal.reset();
     m_srcReal.reset();
     m_curFreq.reset();
     m_prevFreq.reset();
     m_corrFreq.reset();
     m_corrReal.reset();
-    m_corrHost.clear();
-    m_havePrev = false;
-    m_smoothShiftX = 0.0f;
-    m_smoothShiftY = 0.0f;
-    m_haveSmoothing = false;
-    m_lowTrustFrames = 0;
+    m_state.reset();
+    m_sums.reset();
+    resetTemporalState();
     m_stab.clear();
     m_buildOptions.clear();
     m_frameBuf.clear();

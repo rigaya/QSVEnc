@@ -55,6 +55,7 @@ class RGYFilterStab : public RGYFilter {
 public:
     RGYFilterStab(shared_ptr<RGYOpenCLContext> context);
     virtual ~RGYFilterStab();
+    void resetTemporalState() override { m_havePrev = false; }
     virtual RGY_ERR init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
@@ -63,37 +64,21 @@ protected:
     virtual void close() override;
     virtual RGY_ERR checkParam(const std::shared_ptr<RGYFilterParamStab> pParam);
 
-    // Lazily compiled program: holds all four stab kernels.
     RGYOpenCLProgramAsync m_stab;
     std::string           m_buildOptions;
 
-    // Buffers (all sized to FFT_N x FFT_N).
-    // m_srcReal      : downsampled luma, real, float
-    // m_curFreq      : forward-FFT of the current frame, complex (float2)
-    // m_prevFreq     : forward-FFT of the previous frame, complex (float2)
-    // m_corrFreq     : normalised cross-spectrum, complex (float2)
-    // m_corrReal     : inverse-FFT result (real part), float -- the
-    //                  correlation plane that gets read back to host
+    // 現在と直前の縮小輝度面および位相相関用の複素数バッファ
+    std::unique_ptr<RGYCLBuf> m_prevReal;
     std::unique_ptr<RGYCLBuf> m_srcReal;
     std::unique_ptr<RGYCLBuf> m_curFreq;
     std::unique_ptr<RGYCLBuf> m_prevFreq;
     std::unique_ptr<RGYCLBuf> m_corrFreq;
     std::unique_ptr<RGYCLBuf> m_corrReal;
 
-    // Host staging for the IFFT correlation plane and the peak scan.
-    std::vector<float> m_corrHost;
-
-    // True once m_prevFreq holds a usable spectrum from the previous
-    // frame. False on the first frame after init.
+    // ブロックごとの集計結果とフレームをまたぐ補正履歴
+    std::unique_ptr<RGYCLBuf> m_sums;
+    std::unique_ptr<RGYCLBuf> m_state;
     bool m_havePrev;
-
-    // Smoothing state.
-    float m_smoothShiftX;
-    float m_smoothShiftY;
-    bool  m_haveSmoothing;
-
-    // Diagnostics.
-    int m_lowTrustFrames;
 };
 
 #endif // __RGY_FILTER_STAB_H__

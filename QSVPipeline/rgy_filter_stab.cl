@@ -248,13 +248,189 @@ inline float stab_sample(
     return (float)px;
 }
 
+// 先頭フレームでは履歴を初期化し、以降は同じキューで更新する。
+// ホスト側では構造体を解釈せず、256バイトのバッファを確保する。
+#define PAN_FRAMES 9
+typedef struct {
+    float2 correction;
+    float2 previousStats;
+    float2 gainBias;
+    float2 history[PAN_FRAMES];
+    int count;
+    int next;
+    float4 candidate[3];
+} StabState;
+typedef char StabStateSizeCheck[sizeof(StabState) <= 256 ? 1 : -1];
+
+// 輝度の上下5%を除外して平均と標準偏差を求める。
+// 相関面のピーク探索と同じ256スレッドで処理する。
+__kernel void stab_prepare(__global const float2 *luma, __global const float2 *corr,
+                           __global StabState *state, int first) {
+    const int i = get_local_id(0);
+    __local uint hist[256];
+    __local int peak[256];
+    hist[i] = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int best = i;
+    float value = -INFINITY;
+    for (int j = i; j < FFT_N * FFT_N; j += 256) {
+        if (j % 7 == 0) {
+            atomic_inc(&hist[convert_uint_sat_rte(clamp(luma[j].x, 0.0f, 1.0f) * 255.0f)]);
+        }
+        if (!first && corr[j].x > value) {
+            best = j;
+            value = corr[j].x;
+        }
+    }
+    peak[i] = best;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (i != 0) return;
+
+    const int samples = (FFT_N * FFT_N + 6) / 7;
+    const int trim = samples / 20;
+    int seen = 0;
+    float sum = 0.0f, sum2 = 0.0f;
+    int pos = 0;
+    for (int j = 0; j < 256; j++) {
+        const int end = seen + (int)hist[j];
+        const int n = max(0, min(end, samples - trim) - max(seen, trim));
+        const float v = j / 255.0f;
+        sum += n * v;
+        sum2 += n * v * v;
+        seen = end;
+        if (!first) {
+            const int p = peak[j];
+            if (corr[p].x > corr[pos].x || (corr[p].x == corr[pos].x && p < pos)) pos = p;
+        }
+    }
+    const float mean = sum / (samples - 2 * trim);
+    const float dev = sqrt(max(0.0f, sum2 / (samples - 2 * trim) - mean * mean));
+    if (first) {
+        state->count = state->next = 0;
+        state->correction = 0.0f;
+    } else {
+        const float2 prev = state->previousStats;
+        const float gain = prev.y > 0.01f ? dev / prev.y : 1.0f;
+        state->gainBias = (float2)(gain, mean - gain * prev.x);
+        int2 xy = (int2)(pos % FFT_N, pos / FFT_N);
+        xy = select(xy, xy - FFT_N, xy > FFT_N / 2);
+        state->candidate[0] = state->candidate[1] = 0.0f;
+        state->candidate[2] = (float4)(convert_float2(xy), 0.0f, all(xy == 0) ? 1.0f : 0.0f);
+    }
+    state->previousStats = (float2)(mean, dev);
+}
+
+#define BLOCKS 900
+// 各ブロックの勾配行列と残差、信頼度の分子・分母を並列に集計する。
+inline float8 stab_sum(__local float8 *tmp, float8 val, int i) {
+    tmp[i] = val;
+    for (int step = get_local_size(0) / 2; step; step >>= 1) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (i < step) tmp[i] += tmp[i + step];
+    }
+    return i == 0 ? tmp[0] : (float8)(0.0f);
+}
+
+// 8×8の外周1ブロックを除く30×30ブロック。候補は微動、原点、相関ピークの順。
+__kernel void stab_measure(__global const float2 *cur, __global const float2 *prev,
+                           __global const StabState *state, __global float8 *sums, int round) {
+    const int group = get_group_id(0);
+    const int k = group / BLOCKS, b = group % BLOCKS;
+    const float4 c = state->candidate[k];
+    if ((k == 0 && round < 2) || c.w != 0.0f) return;
+    const int i = get_local_id(0);
+    const int2 origin = (int2)(b % 30 + 1, b / 30 + 1) * 8;
+    const int2 shift = convert_int2_rtn(-c.xy);
+    const int2 start = origin + shift;
+    const int valid = all(start >= 0) && all(start + 8 < FFT_N);
+    const int p = (origin.y + i / 8) * FFT_N + origin.x + i % 8;
+    const float gx = (cur[p+1].x - cur[p-1].x) * 0.5f;
+    const float gy = (cur[p+FFT_N].x - cur[p-FFT_N].x) * 0.5f;
+    float diff = 0.0f;
+    if (valid) {
+        const int q = p + shift.y * FFT_N + shift.x;
+        const float2 f = -c.xy - convert_float2(shift);
+        const float v = mix(mix(prev[q].x, prev[q+1].x, f.x),
+                            mix(prev[q+FFT_N].x, prev[q+FFT_N+1].x, f.x), f.y);
+        diff = cur[p].x - (v * state->gainBias.x + state->gainBias.y);
+    }
+    __local float8 tmp[64];
+    float8 s = stab_sum(tmp, (float8)(gx*gx, gx*gy, gy*gy, gx*diff, gy*diff, 0, 0, 0), i);
+    if (i == 0) {
+        const float limit = round == 0 ? 0.5f : round == 1 ? 0.25f : round == 2 ? 0.12f : 0.08f;
+        const float detail = s.s0 + s.s2;
+        const float weight = 1.0f / (detail + 0.012f);
+        const float dist = dot(s.s34, s.s34) / (detail * detail + 1e-12f);
+        const float agree = valid ? weight * exp(-0.5f * dist / (limit * limit)) : 0.0f;
+        s *= agree;
+        s.s5 = agree * detail;
+        s.s6 = weight * detail;
+        sums[group] = s;
+    }
+}
+
+__kernel void stab_refine(__global StabState *state, __global const float8 *sums, int round) {
+    const int k = get_group_id(0), i = get_local_id(0);
+    float4 c = state->candidate[k];
+    if ((k == 0 && round < 2) || c.w != 0.0f) return;
+    float8 s = 0.0f;
+    for (int j = i; j < BLOCKS; j += 128) s += sums[k * BLOCKS + j];
+    __local float8 tmp[128];
+    s = stab_sum(tmp, s, i);
+    if (i == 0) {
+        const float det = s.s0 * s.s2 - s.s1 * s.s1;
+        if (det < 1e-6f) {
+            c.zw = (float2)(0.0f, 1.0f);
+        } else {
+            c.xy -= clamp((float2)(s.s2*s.s3 - s.s1*s.s4, s.s0*s.s4 - s.s1*s.s3) / det, -1.0f, 1.0f);
+            c.z = s.s5 / s.s6;
+        }
+        state->candidate[k] = c;
+    }
+}
+
+// 画面全体の移動からパン速度を除き、平滑化した位置と現在位置の差を保持する。
+__kernel void stab_update(__global StabState *state, int width, int height,
+                          float trust, float damping, float maxShift) {
+    float4 best = state->candidate[0];
+    for (int i = 1; i < 3; i++) {
+        if (state->candidate[i].z > best.z + 0.1f) best = state->candidate[i];
+    }
+    float2 move = 0.0f;
+    if (best.z < trust) {
+        state->count = state->next = 0;
+        if (best.z < trust * 0.5f) state->correction = 0.0f;
+    } else {
+        const float2 raw = best.xy * (float2)(width, height) / FFT_N;
+        state->history[state->next] = raw;
+        state->next = (state->next + 1) % PAN_FRAMES;
+        const int n = min(state->count + 1, PAN_FRAMES);
+        state->count = n;
+        if (n >= 3) {
+            // 単発の揺れがパン速度に残らないよう各軸の最大・最小を除く。
+            float2 sum = 0.0f, lo = raw, hi = raw;
+            for (int i = 0; i < n; i++) {
+                const float2 v = state->history[i];
+                sum += v;
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+            move = raw - (sum - lo - hi) / (float)(n - 2);
+            if (any(fabs(move) > maxShift)) {
+                move = 0.0f;
+                state->count = state->next = 0;
+            }
+        }
+    }
+    const float2 correction = clamp(damping * (state->correction - move), -maxShift, maxShift);
+    state->correction = select(correction, (float2)(0.0f), fabs(correction) < 0.1f);
+}
+
 // ---------------------------------------------------------------------------
 // stab_warp: bilinear-sample the input plane at (ox + 0.5 - shiftX,
 // oy + 0.5 - shiftY), writing one output pixel per work-item.
 //
-// shiftX, shiftY are in plane-pixel units. The host divides the luma
-// shift by the chroma subsampling factor before launching on chroma
-// planes, so this kernel does not need to know which plane it is on.
+// 各プレーンのサブサンプリングと補正強度を反映する。
 //
 // fill_value: pixel value used for out-of-bounds samples in BLACK mode.
 // Luma plane should pass 0; chroma planes should pass the neutral mid-
@@ -265,13 +441,21 @@ __kernel void stab_warp(
     const __global uchar *pSrc, const int srcPitch,
     __global       uchar *pDst, const int dstPitch,
     const int width, const int height,
-    const float shiftX, const float shiftY,
+    __global const StabState *state, const float scaleX, const float scaleY,
     const int border_mode,
     const int fill_value
 ) {
     const int ox = get_global_id(0);
     const int oy = get_global_id(1);
     if (ox >= width || oy >= height) return;
+
+    const float shiftX = state->correction.x * scaleX;
+    const float shiftY = state->correction.y * scaleY;
+    if (shiftX == 0.0f && shiftY == 0.0f) {
+        *(__global Type *)(pDst + oy * dstPitch + ox * sizeof(Type)) =
+            *(const __global Type *)(pSrc + oy * srcPitch + ox * sizeof(Type));
+        return;
+    }
 
     // Pixel-centre coordinate in the source after the inverse-of-camera
     // shift. The 2x2 patch we sample has its top-left corner at
