@@ -408,19 +408,18 @@ __kernel void kernel_rcas(
 __kernel void kernel_resize_separable(
     __global uchar *restrict pDst, const int dstPitch, const int dstWidth, const int dstHeight,
     __global const uchar *restrict pSrc, const int srcPitch, __global const float *restrict weights) {
-#if RESIZE_VERTICAL_FIRST
     // 出力1行を横に分割し、入力列ごとの縦方向の積和をグループ内で共有する。
     __local float tmp[RESIZE_SPAN];
     const int lx = get_local_id(0);
     const int y = get_global_id(1);
-    const int tileWidth = RESIZE_LOCAL_X * RESIZE_OUTPUTS;
+    const int tileWidth = RESIZE_TILE_WIDTH;
     const int firstX = get_group_id(0) * tileWidth;
     const int endX = min(firstX + tileWidth, dstWidth);
     const int baseX = (int)weights[firstX];
     const int cols = (int)weights[endX - 1] - baseX + RESIZE_TAPS_X;
     __global const float *wy = weights + (RESIZE_TAPS_X + 1) * dstWidth;
     const int firstY = (int)wy[y];
-    for (int col = lx; col < cols; col += RESIZE_LOCAL_X) {
+    for (int col = lx; col < cols; col += RESIZE_GROUP_SIZE) {
         float sum = 0.0f;
         #pragma unroll
         for (int k = 0; k < RESIZE_TAPS_Y; k++) {
@@ -430,7 +429,7 @@ __kernel void kernel_resize_separable(
         tmp[col] = sum;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (int x = firstX + lx; x < endX; x += RESIZE_LOCAL_X) {
+    for (int x = firstX + lx; x < endX; x += RESIZE_GROUP_SIZE) {
         const int offset = (int)weights[x] - baseX;
         float sum = 0.0f;
         #pragma unroll
@@ -440,49 +439,7 @@ __kernel void kernel_resize_separable(
         __global Type *dst = (__global Type *)(pDst + (size_t)y * dstPitch);
         dst[x] = (Type)(clamp(sum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
     }
-#else
-    // 横方向の積和を入力行ごとに計算し、同じグループの出力行で共有する。
-    __local float tmp[RESIZE_SPAN][RESIZE_LOCAL_X];
-    const int lx = get_local_id(0);
-    const int ly = get_local_id(1);
-    const int x = get_global_id(0);
-    const int tileHeight = RESIZE_LOCAL_Y * RESIZE_OUTPUTS;
-    const int firstY = get_group_id(1) * tileHeight;
-    const int endY = min(firstY + tileHeight, dstHeight);
-    __global const float *wy = weights + (RESIZE_TAPS_X + 1) * dstWidth;
-    const int baseY = (int)wy[firstY];
-    const int rows = (int)wy[endY - 1] - baseY + RESIZE_TAPS_Y;
-    if (x < dstWidth) {
-        const int firstX = (int)weights[x];
-        float wx[RESIZE_TAPS_X];
-        #pragma unroll
-        for (int k = 0; k < RESIZE_TAPS_X; k++) {
-            wx[k] = weights[(k + 1) * dstWidth + x];
-        }
-        for (int row = ly; row < rows; row += RESIZE_LOCAL_Y) {
-            __global const Type *src = (__global const Type *)(pSrc + (size_t)(baseY + row) * srcPitch) + firstX;
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < RESIZE_TAPS_X; k++) {
-                sum = fma((float)src[k], wx[k], sum);
-            }
-            tmp[row][lx] = sum;
-        }
-    }
-    // 端のグループでは出力範囲外のスレッドも横方向の処理と同期に参加する。
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (x >= dstWidth) return;
-    for (int y = firstY + ly; y < endY; y += RESIZE_LOCAL_Y) {
-        const int offset = (int)wy[y] - baseY;
-        float sum = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < RESIZE_TAPS_Y; k++) {
-            sum = fma(tmp[offset + k][lx], wy[(k + 1) * dstHeight + y], sum);
-        }
-        __global Type *dst = (__global Type *)(pDst + (size_t)y * dstPitch);
-        dst[x] = (Type)(clamp(sum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
-    }
-#endif
+
 }
 #endif
 

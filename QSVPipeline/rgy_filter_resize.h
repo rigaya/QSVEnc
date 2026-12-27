@@ -79,12 +79,7 @@ protected:
     virtual RGY_ERR resizeFrame(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
 
     bool m_bInterlacedWarn;
-    struct ResizeTile {
-        int localX;
-        int localY;
-        int outputs;
-        bool verticalFirst = false;
-    } m_resizeTile = {};
+    int m_resizeOutputs = 1;
     std::array<std::unique_ptr<RGYCLBuf>, RGY_MAX_PLANES> m_resizeWeights;
     std::unique_ptr<RGYCLBuf> m_weightSpline;
     std::unique_ptr<RGYCLBuf> m_weightJinc;

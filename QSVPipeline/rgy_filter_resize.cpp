@@ -37,9 +37,10 @@
 #include "rgy_prm.h"
 #include "nis_coef_tables.h"
 
+static constexpr int RESIZE_GROUP_SIZE = 256;
 static const int RESIZE_BLOCK_X = 32;
 static const int RESIZE_BLOCK_Y = 8;
-static_assert(RESIZE_BLOCK_X * RESIZE_BLOCK_Y <= 256, "旧世代GPU向けにワークグループは256以下に制限する");
+static_assert(RESIZE_BLOCK_X * RESIZE_BLOCK_Y <= RESIZE_GROUP_SIZE, "旧世代GPU向けにワークグループは256以下に制限する");
 static_assert(RESIZE_BLOCK_Y <= RESIZE_BLOCK_X, "RESIZE_BLOCK_Y <= RESIZE_BLOCK_X");
 
 // NIS thread-group geometry. Keep the workgroup at 256 threads or below.
@@ -349,8 +350,8 @@ static float getSrcWindow(const int radius, const int dst_size, const int src_si
 
 // 各座標の入力開始位置を並べ、その後ろに正規化済み係数をtapごとに連続配置する。
 // 端では参照窓ごと内側へ移し、範囲外の係数をゼロにして端画素の重複を防ぐ。
-static int appendResizeWeights(std::vector<float>& table, int src, int dst, int radius, int taps,
-    const std::vector<float> *spline, const RGYFilterParamResize& param, int blockSize) {
+static void appendResizeWeights(std::vector<float>& table, int src, int dst, int radius, int taps,
+    const std::vector<float> *spline, const RGYFilterParamResize& param) {
     const bool gauss = param.interp == RGY_VPP_RESIZE_GAUSS;
     const size_t base = table.size();
     table.resize(base + (size_t)dst * (taps + 1));
@@ -361,8 +362,6 @@ static int appendResizeWeights(std::vector<float>& table, int src, int dst, int 
     // 縮小時に浮動小数点の丸めで片側の端だけが抜けるのを防ぐ。
     const int64_t step = 2LL * dst;
     const int64_t unit = 2LL * std::max(src, dst);
-    int span = 0;
-    int blockFirst = 0;
     for (int i = 0; i < dst; i++) {
         const float pos = (i + 0.5f) * inv;
         const int64_t center = (2LL * i + 1) * src - dst;
@@ -371,10 +370,6 @@ static int appendResizeWeights(std::vector<float>& table, int src, int dst, int 
             : (int)std::floor(pos - 0.5f - radius / scale) + 1;
         const int first = std::min(std::max(start, 0), src - taps);
         table[base + i] = (float)first;
-        if (i % blockSize == 0) {
-            blockFirst = first;
-        }
-        span = std::max(span, first - blockFirst + taps);
         float sum = 0.0f;
         for (int k = 0; k < taps; k++) {
             const int64_t distance = std::abs((first + k) * step - center);
@@ -400,7 +395,6 @@ static int appendResizeWeights(std::vector<float>& table, int src, int dst, int 
             table[base + (k + 1) * dst + i] /= sum;
         }
     }
-    return span;
 }
 
 static bool useTextureBilinear(const RGYFilterParamResize *param) {
@@ -578,10 +572,8 @@ RGY_ERR RGYFilterResize::resizePlane(RGYFrameInfo *pOutputPlane, const RGYFrameI
         if (m_resizeWeights[plane] && planeIn.width == pInputPlane->width && planeIn.height == pInputPlane->height
             && planeOut.width == pOutputPlane->width && planeOut.height == pOutputPlane->height) {
             kernel_name = "kernel_resize_separable";
-            local = RGYWorkSize(m_resizeTile.localX, m_resizeTile.localY);
-            global = m_resizeTile.verticalFirst
-                ? RGYWorkSize(divCeil(pOutputPlane->width, m_resizeTile.outputs), pOutputPlane->height)
-                : RGYWorkSize(pOutputPlane->width, divCeil(pOutputPlane->height, m_resizeTile.outputs));
+            local = RGYWorkSize(RESIZE_GROUP_SIZE, 1);
+            global = RGYWorkSize(divCeil(pOutputPlane->width, m_resizeOutputs), pOutputPlane->height);
             err = m_resize.get()->kernel(kernel_name).config(queue, local, global, wait_events, event).launch(
                 (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0], pOutputPlane->width, pOutputPlane->height,
                 (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0], (cl_mem)m_resizeWeights[plane]->mem());
@@ -1007,9 +999,7 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
             if (algo == WEIGHT_SPLINE) {
                 weight = radius == 2 ? &SPLINE16_WEIGHT : radius == 3 ? &SPLINE36_WEIGHT : &SPLINE64_WEIGHT;
             }
-            const bool upscaleY = pResizeParam->frameOut.height > pResizeParam->frameIn.height;
             const bool gauss = algo == WEIGHT_GAUSS;
-            const bool verticalFirst = gauss && (!upscaleY || pResizeParam->frameOut.width < pResizeParam->frameIn.width);
             const auto tapCount = [radius, gauss](int src, int dst) {
                 // Gaussだけは窓の幅が整数のときに両端を含む。
                 const int64_t width = 2LL * radius * std::max(src, dst);
@@ -1035,35 +1025,34 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
             // 大幅な縮小ではループ展開とローカルメモリの負荷を抑えるため従来経路に戻す。
             if (!ENCODER_MPP && (algo == WEIGHT_SPLINE || (algo == WEIGHT_LANCZOS && radius <= 4) || gauss)
                 && tapsX <= maxTaps && tapsY <= maxTaps) {
-                // 縦長のタイルでグループ境界の横方向の再計算を減らす。
-                // 拡大時は少ない入力行で済むため、同じ256スレッドでより多くの出力画素を処理する。
-                constexpr ResizeTile upTile = { 8, 32, 8 };
-                constexpr ResizeTile downTile = { 1, 256, 1 };
-                static_assert(upTile.localX * upTile.localY == 256 && downTile.localX * downTile.localY == 256);
-                // Gauss縮小は縦の積和を先に行い、隣接スレッドが入力の同じ行を連続して読む。
-                // 縮小率が大きいときは出力数を抑え、共有する入力列数を制限する。
-                const auto tile = verticalFirst ? ResizeTile{ 256, 1, tapsX <= 25 ? 4 : 1, true }
-                                                : (upscaleY ? upTile : downTile);
                 size_t maxItems[3] = {};
                 const bool supported = clGetDeviceInfo(m_cl->queue().devid(), CL_DEVICE_MAX_WORK_ITEM_SIZES,
-                    sizeof(maxItems), maxItems, nullptr) == CL_SUCCESS
-                    && maxItems[0] >= (size_t)tile.localX && maxItems[1] >= (size_t)tile.localY;
-                m_resizeTile = supported ? tile : ResizeTile{ RESIZE_BLOCK_X, RESIZE_BLOCK_Y, 1 };
-                for (int i = 0; i < RGY_CSP_PLANES[pResizeParam->frameOut.csp]; i++) {
-                    const auto out = getPlane(&pResizeParam->frameOut, (RGY_PLANE)i);
-                    const auto in = getPlane(&pResizeParam->frameIn, (RGY_PLANE)i);
-                    if (in.width < tapsX || in.height < tapsY
-                        || (!supported && radius <= 3 && in.width >= 2 * out.width && in.height >= 2 * out.height)) {
+                    sizeof(maxItems), maxItems, nullptr) == CL_SUCCESS && maxItems[0] >= RESIZE_GROUP_SIZE;
+                // 横に最大2048画素を出力する。縮小時は入力約3072列（12KiB）を目安にSLM使用量を抑える。
+                m_resizeOutputs = 8;
+                const auto& inFrame = pResizeParam->frameIn;
+                const auto& outFrame = pResizeParam->frameOut;
+                while (m_resizeOutputs > 1 && inFrame.width > 3072
+                    && (int64_t)m_resizeOutputs * RESIZE_GROUP_SIZE * inFrame.width > 3072LL * outFrame.width) {
+                    m_resizeOutputs /= 2;
+                }
+                const int tileWidth = m_resizeOutputs * RESIZE_GROUP_SIZE;
+                for (int i = 0; supported && i < RGY_CSP_PLANES[outFrame.csp]; i++) {
+                    const auto out = getPlane(&outFrame, (RGY_PLANE)i);
+                    const auto in = getPlane(&inFrame, (RGY_PLANE)i);
+                    if (in.width < tapsX || in.height < tapsY) {
                         continue;
                     }
                     std::vector<float> table;
-                    const int cols = appendResizeWeights(table, in.width, out.width, radius, tapsX, weight, *pResizeParam,
-                        m_resizeTile.localX * (m_resizeTile.verticalFirst ? m_resizeTile.outputs : 1));
-                    const int rows = appendResizeWeights(table, in.height, out.height, radius, tapsY, weight, *pResizeParam,
-                        m_resizeTile.localY * (m_resizeTile.verticalFirst ? 1 : m_resizeTile.outputs));
+                    appendResizeWeights(table, in.width, out.width, radius, tapsX, weight, *pResizeParam);
+                    appendResizeWeights(table, in.height, out.height, radius, tapsY, weight, *pResizeParam);
                     m_resizeWeights[i] = m_cl->copyDataToBuffer(table.data(), table.size() * sizeof(float), CL_MEM_READ_ONLY);
                     if (m_resizeWeights[i]) {
-                        tileSpan = std::max(tileSpan, m_resizeTile.verticalFirst ? cols : rows);
+                        // カーネルと同じ開始位置の差から、端のタイルも含めて必要な入力列数を求める。
+                        for (int x = 0; x < out.width; x += tileWidth) {
+                            const int last = std::min(x + tileWidth, out.width) - 1;
+                            tileSpan = std::max(tileSpan, (int)table[last] - (int)table[x] + tapsX);
+                        }
                     }
                 }
             }
@@ -1104,8 +1093,8 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
                 dpidEnabled ? " -D DPID_KERNEL_ENABLED=1" : "");
             if (tileSpan > 0) {
                 options += strsprintf(" -D RESIZE_TAPS_X=%d -D RESIZE_TAPS_Y=%d -D RESIZE_SPAN=%d"
-                    " -D RESIZE_LOCAL_X=%d -D RESIZE_LOCAL_Y=%d -D RESIZE_OUTPUTS=%d -D RESIZE_VERTICAL_FIRST=%d",
-                    tapsX, tapsY, tileSpan, m_resizeTile.localX, m_resizeTile.localY, m_resizeTile.outputs, m_resizeTile.verticalFirst ? 1 : 0);
+                    " -D RESIZE_GROUP_SIZE=%d -D RESIZE_TILE_WIDTH=%d",
+                    tapsX, tapsY, tileSpan, RESIZE_GROUP_SIZE, RESIZE_GROUP_SIZE * m_resizeOutputs);
             }
             m_resize.set(m_cl->buildResourceAsync(_T("RGY_FILTER_RESIZE_CL"), _T("EXE_DATA"), options.c_str()));
             if (algo != WEIGHT_SPLINE) {
