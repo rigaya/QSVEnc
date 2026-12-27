@@ -409,14 +409,16 @@ __kernel void kernel_rcas(
 __kernel void kernel_resize_separable(
     __global uchar *restrict pDst, const int dstPitch, const int dstWidth, const int dstHeight,
     __global const uchar *restrict pSrc, const int srcPitch, __global const float *restrict weights) {
-    __local float tmp[RESIZE_ROWS][block_x];
+    __local float tmp[RESIZE_ROWS][RESIZE_LOCAL_X];
     const int lx = get_local_id(0);
     const int ly = get_local_id(1);
     const int x = get_global_id(0);
-    const int y = get_global_id(1);
+    const int tileHeight = RESIZE_LOCAL_Y * RESIZE_OUTPUTS_Y;
+    const int firstY = get_group_id(1) * tileHeight;
+    const int endY = min(firstY + tileHeight, dstHeight);
     __global const float *wy = weights + (RESIZE_TAPS_X + 1) * dstWidth;
-    const int baseY = (int)wy[y - ly];
-    const int rows = (int)wy[min(y - ly + block_y, dstHeight) - 1] - baseY + RESIZE_TAPS_Y;
+    const int baseY = (int)wy[firstY];
+    const int rows = (int)wy[endY - 1] - baseY + RESIZE_TAPS_Y;
     if (x < dstWidth) {
         const int firstX = (int)weights[x];
         float wx[RESIZE_TAPS_X];
@@ -424,7 +426,7 @@ __kernel void kernel_resize_separable(
         for (int k = 0; k < RESIZE_TAPS_X; k++) {
             wx[k] = weights[(k + 1) * dstWidth + x];
         }
-        for (int row = ly; row < rows; row += block_y) {
+        for (int row = ly; row < rows; row += RESIZE_LOCAL_Y) {
             __global const Type *src = (__global const Type *)(pSrc + (size_t)(baseY + row) * srcPitch) + firstX;
             float sum = 0.0f;
             #pragma unroll
@@ -436,7 +438,8 @@ __kernel void kernel_resize_separable(
     }
     // 端のグループでは出力範囲外のスレッドも横方向の処理と同期に参加する。
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (x < dstWidth && y < dstHeight) {
+    if (x >= dstWidth) return;
+    for (int y = firstY + ly; y < endY; y += RESIZE_LOCAL_Y) {
         const int offset = (int)wy[y] - baseY;
         float sum = 0.0f;
         #pragma unroll

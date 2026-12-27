@@ -87,6 +87,11 @@ protected:
     virtual void clearGaussTmp();
 
     bool m_bInterlacedWarn;
+    struct ResizeTile {
+        int localX;
+        int localY;
+        int outputsY;
+    } m_resizeTile = {};
     std::array<std::unique_ptr<RGYCLBuf>, RGY_MAX_PLANES> m_resizeWeights;
     std::unique_ptr<RGYCLBuf> m_weightSpline;
     std::unique_ptr<RGYCLBuf> m_weightJinc;
