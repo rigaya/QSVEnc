@@ -408,10 +408,15 @@ __kernel void kernel_rcas(
 __kernel void kernel_resize_separable(
     __global uchar *restrict pDst, const int dstPitch, const int dstWidth, const int dstHeight,
     __global const uchar *restrict pSrc, const int srcPitch, __global const float *restrict weights) {
-    // 出力1行を横に分割し、入力列ごとの縦方向の積和をグループ内で共有する。
-    __local float tmp[RESIZE_SPAN];
+    // 2行同時処理では縦方向の積和を行ごとに保持し、横方向の係数を共有する。
+#if RESIZE_ROWS == 2
+    typedef float2 ResizeSum;
+#else
+    typedef float ResizeSum;
+#endif
+    __local ResizeSum tmp[RESIZE_SPAN];
     const int lx = get_local_id(0);
-    const int y = get_global_id(1);
+    const int y = get_global_id(1) * RESIZE_ROWS;
     const int tileWidth = RESIZE_TILE_WIDTH;
     const int firstX = get_group_id(0) * tileWidth;
     const int endX = min(firstX + tileWidth, dstWidth);
@@ -419,25 +424,39 @@ __kernel void kernel_resize_separable(
     const int cols = (int)weights[endX - 1] - baseX + RESIZE_TAPS_X;
     __global const float *wy = weights + (RESIZE_TAPS_X + 1) * dstWidth;
     const int firstY = (int)wy[y];
+#if RESIZE_ROWS == 2
+    const int nextY = (int)wy[y + 1];
+#endif
     for (int col = lx; col < cols; col += RESIZE_GROUP_SIZE) {
-        float sum = 0.0f;
+        ResizeSum sum = 0.0f;
         #pragma unroll
         for (int k = 0; k < RESIZE_TAPS_Y; k++) {
             __global const Type *src = (__global const Type *)(pSrc + (size_t)(firstY + k) * srcPitch);
+#if RESIZE_ROWS == 2
+            __global const Type *src2 = (__global const Type *)(pSrc + (size_t)(nextY + k) * srcPitch);
+            sum = fma((float2)(src[baseX + col], src2[baseX + col]), vload2(0, wy + (k + 1) * dstHeight + y), sum);
+#else
             sum = fma((float)src[baseX + col], wy[(k + 1) * dstHeight + y], sum);
+#endif
         }
         tmp[col] = sum;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int x = firstX + lx; x < endX; x += RESIZE_GROUP_SIZE) {
         const int offset = (int)weights[x] - baseX;
-        float sum = 0.0f;
+        ResizeSum sum = 0.0f;
         #pragma unroll
         for (int k = 0; k < RESIZE_TAPS_X; k++) {
-            sum = fma(tmp[offset + k], weights[(k + 1) * dstWidth + x], sum);
+            sum = fma(tmp[offset + k], (ResizeSum)weights[(k + 1) * dstWidth + x], sum);
         }
         __global Type *dst = (__global Type *)(pDst + (size_t)y * dstPitch);
-        dst[x] = (Type)(clamp(sum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f);
+        sum = clamp(sum, 0.0f, (float)((1 << bit_depth) - 1)) + 0.5f;
+#if RESIZE_ROWS == 2
+        dst[x] = (Type)sum.x;
+        dst[dstPitch / sizeof(Type) + x] = (Type)sum.y;
+#else
+        dst[x] = (Type)sum;
+#endif
     }
 
 }

@@ -540,6 +540,15 @@ RGY_ERR RGYFilterResize::resizeFrameNisCascade(RGYFrameInfo *pOutputFrame, const
     return RGY_ERR_NONE;
 }
 
+// 半径4の縦横2倍拡大では、2行の横方向の係数読み出しを共通化する。
+// 色差面を含めて行を対にできる場合だけ使い、端数のある場合は従来通り1行ずつ処理する。
+static int resizeRowsPerGroup(const RGYFilterParamResize& param) {
+    const auto& in = param.frameIn;
+    const auto& out = param.frameOut;
+    return get_radius(param.interp) == 4 && RGY_CSP_BIT_DEPTH[out.csp] == 8
+        && out.width == in.width * 2 && out.height == in.height * 2 && out.height % 4 == 0 ? 2 : 1;
+}
+
 RGY_ERR RGYFilterResize::resizePlane(RGYFrameInfo *pOutputPlane, const RGYFrameInfo *pInputPlane, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     return resizePlane(pOutputPlane, pInputPlane, 0, queue, wait_events, event);
 }
@@ -573,7 +582,7 @@ RGY_ERR RGYFilterResize::resizePlane(RGYFrameInfo *pOutputPlane, const RGYFrameI
             && planeOut.width == pOutputPlane->width && planeOut.height == pOutputPlane->height) {
             kernel_name = "kernel_resize_separable";
             local = RGYWorkSize(RESIZE_GROUP_SIZE, 1);
-            global = RGYWorkSize(divCeil(pOutputPlane->width, m_resizeOutputs), pOutputPlane->height);
+            global = RGYWorkSize(divCeil(pOutputPlane->width, m_resizeOutputs), pOutputPlane->height / resizeRowsPerGroup(*pResizeParam));
             err = m_resize.get()->kernel(kernel_name).config(queue, local, global, wait_events, event).launch(
                 (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0], pOutputPlane->width, pOutputPlane->height,
                 (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0], (cl_mem)m_resizeWeights[plane]->mem());
@@ -1093,8 +1102,8 @@ RGY_ERR RGYFilterResize::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
                 dpidEnabled ? " -D DPID_KERNEL_ENABLED=1" : "");
             if (tileSpan > 0) {
                 options += strsprintf(" -D RESIZE_TAPS_X=%d -D RESIZE_TAPS_Y=%d -D RESIZE_SPAN=%d"
-                    " -D RESIZE_GROUP_SIZE=%d -D RESIZE_TILE_WIDTH=%d",
-                    tapsX, tapsY, tileSpan, RESIZE_GROUP_SIZE, RESIZE_GROUP_SIZE * m_resizeOutputs);
+                    " -D RESIZE_GROUP_SIZE=%d -D RESIZE_TILE_WIDTH=%d -D RESIZE_ROWS=%d",
+                    tapsX, tapsY, tileSpan, RESIZE_GROUP_SIZE, RESIZE_GROUP_SIZE * m_resizeOutputs, resizeRowsPerGroup(*pResizeParam));
             }
             m_resize.set(m_cl->buildResourceAsync(_T("RGY_FILTER_RESIZE_CL"), _T("EXE_DATA"), options.c_str()));
             if (algo != WEIGHT_SPLINE) {
