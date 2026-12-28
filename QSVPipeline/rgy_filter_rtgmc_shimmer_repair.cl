@@ -959,12 +959,11 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
     const int width,
     const int height
 ) {
-    __local uint verticalPos[RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H][RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_X];
-    __local uint verticalNeg[RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H][RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_X];
-    __local uint localPos[RTGMC_SHIMMER_REPAIR_TILE_U8X4_L_H][30];
-    __local uint localNeg[RTGMC_SHIMMER_REPAIR_TILE_U8X4_L_H][30];
-    __local uint origIn[RTGMC_SHIMMER_REPAIR_TILE_U8X4_H][30];
-    __local uint origDiff[RTGMC_SHIMMER_REPAIR_TILE_U8X4_H][30];
+    // SLM使用量を14,272B→5,632Bへ削減し、Gen9等でワークグループ同時実行数(Occupancy)を引き上げる。
+    // verticalPos/NegとlocalPos/NegはStage 2で一時レジスタ配列経由のバリアを挟んで同一バッファを再利用し、
+    // origIn/origDiffはL1キャッシュからの再ロードに切り替える。
+    __local uint tilePos[RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H][RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_X];
+    __local uint tileNeg[RTGMC_SHIMMER_REPAIR_TILE_U8X4_V_H][RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_X];
 
     const int lx = (int)get_local_id(0);
     const int ly = (int)get_local_id(1);
@@ -989,76 +988,85 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
         uchar4 d1 = rtgmc_repair_delta_u4(refCol[(baseY + 1) * refPitch4], inCol[(baseY + 1) * inPitch4]);
         uchar4 d2 = rtgmc_repair_delta_u4(refCol[(baseY + 2) * refPitch4], inCol[(baseY + 2) * inPitch4]);
         uchar4 d3 = rtgmc_repair_delta_u4(refCol[(baseY + 3) * refPitch4], inCol[(baseY + 3) * inPitch4]);
-        const int saveCol = (lx >= 1 && lx <= 30);
         for (int iy = vRowBegin; iy < vRowEnd; iy++) {
             const int curY = y0 - 1 + iy;
             const uint inU = inCol[curY * inPitch4];
             const uint refU = refCol[curY * refPitch4];
             const uchar4 d4 = rtgmc_repair_delta_u4(refU, inU);
-            if (saveCol) {
-                const int oy = iy - 1;
-                if ((uint)oy < (uint)RTGMC_SHIMMER_REPAIR_TILE_U8X4_H) {
-                    origIn[oy][lx - 1] = inU;
-                    origDiff[oy][lx - 1] = as_uint(d4);
-                }
-            }
             const uchar4 pos = min(min(min(d0, d1), min(d2, d3)), d4);
             const uchar4 neg = max(max(max(d0, d1), max(d2, d3)), d4);
-            verticalPos[iy][lx] = as_uint(pos);
-            verticalNeg[iy][lx] = as_uint(neg);
+            tilePos[iy][lx] = as_uint(pos);
+            tileNeg[iy][lx] = as_uint(neg);
             d0 = d1; d1 = d2; d2 = d3; d3 = d4;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
+        uint outPosArr[5];
+        uint outNegArr[5];
+        const int rowBegin = ly * 5;
         if (lx < 30) {
-            const int rowBegin = ly * 5;
-            const int rowEnd = rowBegin + 5;
-            ushort4 hp0 = rtgmc_repair_hsum3_u4(verticalPos[rowBegin + 0][lx], verticalPos[rowBegin + 0][lx + 1], verticalPos[rowBegin + 0][lx + 2]);
-            ushort4 hp1 = rtgmc_repair_hsum3_u4(verticalPos[rowBegin + 1][lx], verticalPos[rowBegin + 1][lx + 1], verticalPos[rowBegin + 1][lx + 2]);
-            ushort4 hn0 = rtgmc_repair_hsum3_u4(verticalNeg[rowBegin + 0][lx], verticalNeg[rowBegin + 0][lx + 1], verticalNeg[rowBegin + 0][lx + 2]);
-            ushort4 hn1 = rtgmc_repair_hsum3_u4(verticalNeg[rowBegin + 1][lx], verticalNeg[rowBegin + 1][lx + 1], verticalNeg[rowBegin + 1][lx + 2]);
-            for (int iy = rowBegin; iy < rowEnd; iy++) {
-                const ushort4 hp2 = rtgmc_repair_hsum3_u4(verticalPos[iy + 2][lx], verticalPos[iy + 2][lx + 1], verticalPos[iy + 2][lx + 2]);
-                const ushort4 hn2 = rtgmc_repair_hsum3_u4(verticalNeg[iy + 2][lx], verticalNeg[iy + 2][lx + 1], verticalNeg[iy + 2][lx + 2]);
-                const uchar4 cPos = as_uchar4(verticalPos[iy + 1][lx + 1]);
-                const uchar4 cNeg = as_uchar4(verticalNeg[iy + 1][lx + 1]);
+            ushort4 hp0 = rtgmc_repair_hsum3_u4(tilePos[rowBegin + 0][lx], tilePos[rowBegin + 0][lx + 1], tilePos[rowBegin + 0][lx + 2]);
+            ushort4 hp1 = rtgmc_repair_hsum3_u4(tilePos[rowBegin + 1][lx], tilePos[rowBegin + 1][lx + 1], tilePos[rowBegin + 1][lx + 2]);
+            ushort4 hn0 = rtgmc_repair_hsum3_u4(tileNeg[rowBegin + 0][lx], tileNeg[rowBegin + 0][lx + 1], tileNeg[rowBegin + 0][lx + 2]);
+            ushort4 hn1 = rtgmc_repair_hsum3_u4(tileNeg[rowBegin + 1][lx], tileNeg[rowBegin + 1][lx + 1], tileNeg[rowBegin + 1][lx + 2]);
+            #pragma unroll
+            for (int k = 0; k < 5; k++) {
+                const int iy = rowBegin + k;
+                const ushort4 hp2 = rtgmc_repair_hsum3_u4(tilePos[iy + 2][lx], tilePos[iy + 2][lx + 1], tilePos[iy + 2][lx + 2]);
+                const ushort4 hn2 = rtgmc_repair_hsum3_u4(tileNeg[iy + 2][lx], tileNeg[iy + 2][lx + 1], tileNeg[iy + 2][lx + 2]);
+                const uchar4 cPos = as_uchar4(tilePos[iy + 1][lx + 1]);
+                const uchar4 cNeg = as_uchar4(tileNeg[iy + 1][lx + 1]);
                 const uint4 sumP = convert_uint4(hp0 + hp1 + hp2);
                 const uint4 sumN = convert_uint4(hn0 + hn1 + hn2);
                 const uchar4 meanPos = convert_uchar4(((sumP + 4u) * 7282u) >> 16u);
                 const uchar4 meanNeg = convert_uchar4(((sumN + 4u) * 7282u) >> 16u);
-                localPos[iy][lx] = as_uint(min(cPos, meanPos));
-                localNeg[iy][lx] = as_uint(max(cNeg, meanNeg));
+                outPosArr[k] = as_uint(min(cPos, meanPos));
+                outNegArr[k] = as_uint(max(cNeg, meanNeg));
                 hp0 = hp1; hp1 = hp2;
                 hn0 = hn1; hn1 = hn2;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lx < 30) {
+            #pragma unroll
+            for (int k = 0; k < 5; k++) {
+                tilePos[rowBegin + k][lx] = outPosArr[k];
+                tileNeg[rowBegin + k][lx] = outNegArr[k];
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
         if (lx < 30) {
             const int dstPitch4 = dstPitch >> 2;
-            __global uint *dstCol = (__global uint *)pDst + (x0 >> 2) + lx;
+            const int outWx = (x0 >> 2) + lx;
+            const __global uint *inOutCol = (const __global uint *)pInput + outWx;
+            const __global uint *refOutCol = (const __global uint *)pReference + outWx;
+            __global uint *dstCol = (__global uint *)pDst + outWx;
             const int iyBase = ly * 4;
-            uchar4 p0 = as_uchar4(localPos[iyBase + 0][lx]);
-            uchar4 p1 = as_uchar4(localPos[iyBase + 1][lx]);
-            uchar4 p2 = as_uchar4(localPos[iyBase + 2][lx]);
-            uchar4 p3 = as_uchar4(localPos[iyBase + 3][lx]);
-            uchar4 n0 = as_uchar4(localNeg[iyBase + 0][lx]);
-            uchar4 n1 = as_uchar4(localNeg[iyBase + 1][lx]);
-            uchar4 n2 = as_uchar4(localNeg[iyBase + 2][lx]);
-            uchar4 n3 = as_uchar4(localNeg[iyBase + 3][lx]);
+            uchar4 p0 = as_uchar4(tilePos[iyBase + 0][lx]);
+            uchar4 p1 = as_uchar4(tilePos[iyBase + 1][lx]);
+            uchar4 p2 = as_uchar4(tilePos[iyBase + 2][lx]);
+            uchar4 p3 = as_uchar4(tilePos[iyBase + 3][lx]);
+            uchar4 n0 = as_uchar4(tileNeg[iyBase + 0][lx]);
+            uchar4 n1 = as_uchar4(tileNeg[iyBase + 1][lx]);
+            uchar4 n2 = as_uchar4(tileNeg[iyBase + 2][lx]);
+            uchar4 n3 = as_uchar4(tileNeg[iyBase + 3][lx]);
             #pragma unroll
             for (int k = 0; k < 4; k++) {
                 const int iy = iyBase + k;
-                const uchar4 p4 = as_uchar4(localPos[iy + 4][lx]);
-                const uchar4 n4 = as_uchar4(localNeg[iy + 4][lx]);
-                const uchar4 in4 = as_uchar4(origIn[iy][lx]);
-                const uchar4 diff4 = as_uchar4(origDiff[iy][lx]);
+                const int y = y0 + iy;
+                const uchar4 p4 = as_uchar4(tilePos[iy + 4][lx]);
+                const uchar4 n4 = as_uchar4(tileNeg[iy + 4][lx]);
+                const uint inU = inOutCol[y * inPitch4];
+                const uint refU = refOutCol[y * refPitch4];
+                const uchar4 in4 = as_uchar4(inU);
+                const uchar4 diff4 = rtgmc_repair_delta_u4(refU, inU);
                 const uchar4 upper = max(max(p0, p1), max(max(p2, p3), p4));
                 const uchar4 lower = min(min(n0, n1), min(min(n2, n3), n4));
                 uchar4 limDiff = select(diff4, max(upper, (uchar4)128), convert_uchar4(diff4 >= (uchar4)129));
                 limDiff = select(limDiff, min(lower, (uchar4)128), convert_uchar4(diff4 <= (uchar4)127));
                 const short4 outS = clamp(convert_short4(in4) + convert_short4(limDiff) - (short4)128, (short4)0, (short4)255);
-                dstCol[(y0 + iy) * dstPitch4] = as_uint(convert_uchar4(outS));
+                dstCol[y * dstPitch4] = as_uint(convert_uchar4(outS));
                 p0 = p1; p1 = p2; p2 = p3; p3 = p4;
                 n0 = n1; n1 = n2; n2 = n3; n3 = n4;
             }
@@ -1079,13 +1087,16 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
         uchar4 d3 = rtgmc_repair_delta_clamped_u4(pInput, inputPitch, pReference, referencePitch, xBase, baseY + 3, width, height);
         for (int iy = vRowBegin; iy < vRowEnd; iy++) {
             const uchar4 d4 = rtgmc_repair_delta_clamped_u4(pInput, inputPitch, pReference, referencePitch, xBase, y0 - 1 + iy, width, height);
-            verticalPos[iy][lx] = as_uint(min(min(min(d0, d1), min(d2, d3)), d4));
-            verticalNeg[iy][lx] = as_uint(max(max(max(d0, d1), max(d2, d3)), d4));
+            tilePos[iy][lx] = as_uint(min(min(min(d0, d1), min(d2, d3)), d4));
+            tileNeg[iy][lx] = as_uint(max(max(max(d0, d1), max(d2, d3)), d4));
             d0 = d1; d1 = d2; d2 = d3; d3 = d4;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    uint edgePosArr[5];
+    uint edgeNegArr[5];
+    const int edgeRowBegin = ly * 5;
     if (lx < 30) {
         const int x = x0 + lx * 4;
         const uchar4 interiorX = (uchar4)(
@@ -1093,17 +1104,16 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
             (uchar)((x + 1 > 0 && x + 1 < width - 1) ? 0xFF : 0),
             (uchar)((x + 2 > 0 && x + 2 < width - 1) ? 0xFF : 0),
             (uchar)((x + 3 > 0 && x + 3 < width - 1) ? 0xFF : 0));
-        const int rowBegin = ly * 5;
-        const int rowEnd = rowBegin + 5;
-        ushort4 hp0 = rtgmc_repair_hsum3_u4(verticalPos[rowBegin + 0][lx], verticalPos[rowBegin + 0][lx + 1], verticalPos[rowBegin + 0][lx + 2]);
-        ushort4 hp1 = rtgmc_repair_hsum3_u4(verticalPos[rowBegin + 1][lx], verticalPos[rowBegin + 1][lx + 1], verticalPos[rowBegin + 1][lx + 2]);
-        ushort4 hn0 = rtgmc_repair_hsum3_u4(verticalNeg[rowBegin + 0][lx], verticalNeg[rowBegin + 0][lx + 1], verticalNeg[rowBegin + 0][lx + 2]);
-        ushort4 hn1 = rtgmc_repair_hsum3_u4(verticalNeg[rowBegin + 1][lx], verticalNeg[rowBegin + 1][lx + 1], verticalNeg[rowBegin + 1][lx + 2]);
-        for (int iy = rowBegin; iy < rowEnd; iy++) {
-            const ushort4 hp2 = rtgmc_repair_hsum3_u4(verticalPos[iy + 2][lx], verticalPos[iy + 2][lx + 1], verticalPos[iy + 2][lx + 2]);
-            const ushort4 hn2 = rtgmc_repair_hsum3_u4(verticalNeg[iy + 2][lx], verticalNeg[iy + 2][lx + 1], verticalNeg[iy + 2][lx + 2]);
-            const uchar4 cPos = as_uchar4(verticalPos[iy + 1][lx + 1]);
-            const uchar4 cNeg = as_uchar4(verticalNeg[iy + 1][lx + 1]);
+        ushort4 hp0 = rtgmc_repair_hsum3_u4(tilePos[edgeRowBegin + 0][lx], tilePos[edgeRowBegin + 0][lx + 1], tilePos[edgeRowBegin + 0][lx + 2]);
+        ushort4 hp1 = rtgmc_repair_hsum3_u4(tilePos[edgeRowBegin + 1][lx], tilePos[edgeRowBegin + 1][lx + 1], tilePos[edgeRowBegin + 1][lx + 2]);
+        ushort4 hn0 = rtgmc_repair_hsum3_u4(tileNeg[edgeRowBegin + 0][lx], tileNeg[edgeRowBegin + 0][lx + 1], tileNeg[edgeRowBegin + 0][lx + 2]);
+        ushort4 hn1 = rtgmc_repair_hsum3_u4(tileNeg[edgeRowBegin + 1][lx], tileNeg[edgeRowBegin + 1][lx + 1], tileNeg[edgeRowBegin + 1][lx + 2]);
+        for (int k = 0; k < 5; k++) {
+            const int iy = edgeRowBegin + k;
+            const ushort4 hp2 = rtgmc_repair_hsum3_u4(tilePos[iy + 2][lx], tilePos[iy + 2][lx + 1], tilePos[iy + 2][lx + 2]);
+            const ushort4 hn2 = rtgmc_repair_hsum3_u4(tileNeg[iy + 2][lx], tileNeg[iy + 2][lx + 1], tileNeg[iy + 2][lx + 2]);
+            const uchar4 cPos = as_uchar4(tilePos[iy + 1][lx + 1]);
+            const uchar4 cNeg = as_uchar4(tileNeg[iy + 1][lx + 1]);
             const int logicalY = y0 - 2 + iy;
             uchar4 outPos = cPos;
             uchar4 outNeg = cNeg;
@@ -1115,10 +1125,17 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
                 outPos = select(cPos, min(cPos, meanPos), interiorX);
                 outNeg = select(cNeg, max(cNeg, meanNeg), interiorX);
             }
-            localPos[iy][lx] = as_uint(outPos);
-            localNeg[iy][lx] = as_uint(outNeg);
+            edgePosArr[k] = as_uint(outPos);
+            edgeNegArr[k] = as_uint(outNeg);
             hp0 = hp1; hp1 = hp2;
             hn0 = hn1; hn1 = hn2;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lx < 30) {
+        for (int k = 0; k < 5; k++) {
+            tilePos[edgeRowBegin + k][lx] = edgePosArr[k];
+            tileNeg[edgeRowBegin + k][lx] = edgeNegArr[k];
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -1129,12 +1146,12 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
         for (int iy = ly; iy < RTGMC_SHIMMER_REPAIR_TILE_U8X4_H; iy += RTGMC_SHIMMER_REPAIR_TILE_U8X4_LOCAL_Y) {
             const int y = y0 + iy;
             if (y >= height) break;
-            uchar4 upper = as_uchar4(localPos[iy][lx]);
-            uchar4 lower = as_uchar4(localNeg[iy][lx]);
+            uchar4 upper = as_uchar4(tilePos[iy][lx]);
+            uchar4 lower = as_uchar4(tileNeg[iy][lx]);
             #pragma unroll
             for (int dy = 1; dy < 5; dy++) {
-                upper = max(upper, as_uchar4(localPos[iy + dy][lx]));
-                lower = min(lower, as_uchar4(localNeg[iy + dy][lx]));
+                upper = max(upper, as_uchar4(tilePos[iy + dy][lx]));
+                lower = min(lower, as_uchar4(tileNeg[iy + dy][lx]));
             }
             if (x + 3 < width && (((inputPitch | referencePitch | dstPitch) & 3) == 0)) {
                 const uint inU = ((const __global uint *)(pInput + y * inputPitch))[x >> 2];
