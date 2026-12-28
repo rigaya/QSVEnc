@@ -920,108 +920,120 @@ __kernel void kernel_kfm_ucf_analyze_partial(
     const __global uchar *src0, const __global uchar *src1,
     const int diffPitch, const int diffWidth4, const int diffHeight, const int srcYOffset) {
     const int baseX = get_global_id(0) * 4;
-    const int y = get_global_id(1);
     const int localLinear = get_local_id(0) + 32 * get_local_id(1);
     const int groupLinear = get_group_id(0) + get_num_groups(0) * get_group_id(1);
-    // 横16画素を担当しても部分和は256 * 16 * 6 * 65535でuintに収まる。
+    // 8bitは縦2行ペア×横16画素(32画素/スレッド)を処理しても部分和は256*32*1530=12.5Mでuintに収まる。
     __local uint partial[6][256];
     uint sums[6] = { 0, 0, 0, 0, 0, 0 };
 #if bit_depth <= 8
-    // 8bitでは16byte整列uint4ロードとshort4演算で命令数・メモリアクセスを削減する。
-    if (y < noiseHeight) {
-        if (baseX + 3 < noiseWidth4 && ((noisePitch & 15) == 0)) {
-            const int byteOff = y * noisePitch + (baseX << 2);
-            const uint4 w0 = *(const __global uint4 *)(noise0 + byteOff);
-            const uint4 w1 = *(const __global uint4 *)(noise1 + byteOff);
-            const uint4 w2 = *(const __global uint4 *)(noise2 + byteOff);
-            const uint a0[4] = { w0.x, w0.y, w0.z, w0.w };
-            const uint a1[4] = { w1.x, w1.y, w1.z, w1.w };
-            const uint a2[4] = { w2.x, w2.y, w2.z, w2.w };
-            #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const short4 s0 = convert_short4(as_uchar4(a0[j]));
-                const short4 s1 = convert_short4(as_uchar4(a1[j]));
-                const short4 s2 = convert_short4(as_uchar4(a2[j]));
-                sums[0] += kfm_ucf_hsum_us4(abs(s0 - (short4)128));
-                sums[1] += kfm_ucf_hsum_us4(abs(s1 - (short4)128));
-                sums[2] += kfm_ucf_hsum_us4(abs(s1 - s0));
-                sums[3] += kfm_ucf_hsum_us4(abs(s2 - s1));
-            }
-        } else {
-            const int pitch4 = noisePitch >> 2;
-            const int rowOff = y * pitch4;
-            for (int j = 0; j < 4; j++) {
-                const int x = baseX + j;
-                if (x < noiseWidth4) {
-                    const int off = x + rowOff;
-                    const short4 s0 = convert_short4(((const __global uchar4 *)noise0)[off]);
-                    const short4 s1 = convert_short4(((const __global uchar4 *)noise1)[off]);
-                    const short4 s2 = convert_short4(((const __global uchar4 *)noise2)[off]);
+    // 8bitでは偶数行y0と奇数行y0+1をペア処理し、src0(10->6行)・src1(5->3行)の重複読込40%削減、
+    // y&1の分岐発散解消、およびworkgroup数・リダクション回数の半減を同時に実現する。
+    const int y0 = (int)get_global_id(1) * 2;
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        const int y = y0 + r;
+        if (y < noiseHeight) {
+            if (baseX + 3 < noiseWidth4 && ((noisePitch & 15) == 0)) {
+                const int byteOff = y * noisePitch + (baseX << 2);
+                const uint4 w0 = *(const __global uint4 *)(noise0 + byteOff);
+                const uint4 w1 = *(const __global uint4 *)(noise1 + byteOff);
+                const uint4 w2 = *(const __global uint4 *)(noise2 + byteOff);
+                const uint a0[4] = { w0.x, w0.y, w0.z, w0.w };
+                const uint a1[4] = { w1.x, w1.y, w1.z, w1.w };
+                const uint a2[4] = { w2.x, w2.y, w2.z, w2.w };
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const short4 s0 = convert_short4(as_uchar4(a0[j]));
+                    const short4 s1 = convert_short4(as_uchar4(a1[j]));
+                    const short4 s2 = convert_short4(as_uchar4(a2[j]));
                     sums[0] += kfm_ucf_hsum_us4(abs(s0 - (short4)128));
                     sums[1] += kfm_ucf_hsum_us4(abs(s1 - (short4)128));
                     sums[2] += kfm_ucf_hsum_us4(abs(s1 - s0));
                     sums[3] += kfm_ucf_hsum_us4(abs(s2 - s1));
                 }
+            } else {
+                const int pitch4 = noisePitch >> 2;
+                const int rowOff = y * pitch4;
+                for (int j = 0; j < 4; j++) {
+                    const int x = baseX + j;
+                    if (x < noiseWidth4) {
+                        const int off = x + rowOff;
+                        const short4 s0 = convert_short4(((const __global uchar4 *)noise0)[off]);
+                        const short4 s1 = convert_short4(((const __global uchar4 *)noise1)[off]);
+                        const short4 s2 = convert_short4(((const __global uchar4 *)noise2)[off]);
+                        sums[0] += kfm_ucf_hsum_us4(abs(s0 - (short4)128));
+                        sums[1] += kfm_ucf_hsum_us4(abs(s1 - (short4)128));
+                        sums[2] += kfm_ucf_hsum_us4(abs(s1 - s0));
+                        sums[3] += kfm_ucf_hsum_us4(abs(s2 - s1));
+                    }
+                }
             }
         }
     }
-    if (y < diffHeight) {
-        const int yy = y + srcYOffset;
-        if (baseX + 3 < diffWidth4 && ((diffPitch & 15) == 0)) {
-            const int bx = baseX << 2;
-            const uint4 va0 = *(const __global uint4 *)(src0 + (yy - 2) * diffPitch + bx);
-            const uint4 vb0 = *(const __global uint4 *)(src0 + (yy - 1) * diffPitch + bx);
-            const uint4 vc0 = *(const __global uint4 *)(src0 + (yy + 0) * diffPitch + bx);
-            const uint4 vd0 = *(const __global uint4 *)(src0 + (yy + 1) * diffPitch + bx);
-            const uint4 ve0 = *(const __global uint4 *)(src0 + (yy + 2) * diffPitch + bx);
-            sums[4] += kfm_ucf_combe_u4_8bit(va0.x, vb0.x, vc0.x, vd0.x, ve0.x)
-                     + kfm_ucf_combe_u4_8bit(va0.y, vb0.y, vc0.y, vd0.y, ve0.y)
-                     + kfm_ucf_combe_u4_8bit(va0.z, vb0.z, vc0.z, vd0.z, ve0.z)
-                     + kfm_ucf_combe_u4_8bit(va0.w, vb0.w, vc0.w, vd0.w, ve0.w);
-            if (y & 1) {
-                const uint4 vb1 = *(const __global uint4 *)(src1 + (yy - 1) * diffPitch + bx);
-                const uint4 vd1 = *(const __global uint4 *)(src1 + (yy + 1) * diffPitch + bx);
-                sums[5] += kfm_ucf_combe_u4_8bit(va0.x, vb1.x, vc0.x, vd1.x, ve0.x)
-                         + kfm_ucf_combe_u4_8bit(va0.y, vb1.y, vc0.y, vd1.y, ve0.y)
-                         + kfm_ucf_combe_u4_8bit(va0.z, vb1.z, vc0.z, vd1.z, ve0.z)
-                         + kfm_ucf_combe_u4_8bit(va0.w, vb1.w, vc0.w, vd1.w, ve0.w);
-            } else {
-                const uint4 va1 = *(const __global uint4 *)(src1 + (yy - 2) * diffPitch + bx);
-                const uint4 vc1 = *(const __global uint4 *)(src1 + (yy + 0) * diffPitch + bx);
-                const uint4 ve1 = *(const __global uint4 *)(src1 + (yy + 2) * diffPitch + bx);
-                sums[5] += kfm_ucf_combe_u4_8bit(va1.x, vb0.x, vc1.x, vd0.x, ve1.x)
-                         + kfm_ucf_combe_u4_8bit(va1.y, vb0.y, vc1.y, vd0.y, ve1.y)
-                         + kfm_ucf_combe_u4_8bit(va1.z, vb0.z, vc1.z, vd0.z, ve1.z)
-                         + kfm_ucf_combe_u4_8bit(va1.w, vb0.w, vc1.w, vd0.w, ve1.w);
-            }
-        } else {
-            const int pitch4 = diffPitch >> 2;
-            const __global uint *f0 = (const __global uint *)src0;
-            const __global uint *f1 = (const __global uint *)src1;
-            for (int j = 0; j < 4; j++) {
-                const int x = baseX + j;
-                if (x < diffWidth4) {
-                    const uint a0 = f0[x + (yy - 2) * pitch4];
-                    const uint b0 = f0[x + (yy - 1) * pitch4];
-                    const uint c0 = f0[x + yy * pitch4];
-                    const uint d0 = f0[x + (yy + 1) * pitch4];
-                    const uint e0 = f0[x + (yy + 2) * pitch4];
-                    sums[4] += kfm_ucf_combe_u4_8bit(a0, b0, c0, d0, e0);
-                    if (y & 1) {
-                        const uint b = f1[x + (yy - 1) * pitch4];
-                        const uint d = f1[x + (yy + 1) * pitch4];
-                        sums[5] += kfm_ucf_combe_u4_8bit(a0, b, c0, d, e0);
-                    } else {
-                        const uint a = f1[x + (yy - 2) * pitch4];
-                        const uint c = f1[x + yy * pitch4];
-                        const uint e = f1[x + (yy + 2) * pitch4];
-                        sums[5] += kfm_ucf_combe_u4_8bit(a, b0, c, d0, e);
+    if (y0 + 1 < diffHeight && baseX + 3 < diffWidth4 && ((diffPitch & 15) == 0)) {
+        const int yy = y0 + srcYOffset;
+        const int bx = baseX << 2;
+        const uint4 va0 = *(const __global uint4 *)(src0 + (yy - 2) * diffPitch + bx);
+        const uint4 vb0 = *(const __global uint4 *)(src0 + (yy - 1) * diffPitch + bx);
+        const uint4 vc0 = *(const __global uint4 *)(src0 + (yy + 0) * diffPitch + bx);
+        const uint4 vd0 = *(const __global uint4 *)(src0 + (yy + 1) * diffPitch + bx);
+        const uint4 ve0 = *(const __global uint4 *)(src0 + (yy + 2) * diffPitch + bx);
+        const uint4 va1 = *(const __global uint4 *)(src1 + (yy - 2) * diffPitch + bx);
+        const uint4 vc1 = *(const __global uint4 *)(src1 + (yy + 0) * diffPitch + bx);
+        const uint4 ve1 = *(const __global uint4 *)(src1 + (yy + 2) * diffPitch + bx);
+        // 偶数行 y0
+        sums[4] += kfm_ucf_combe_u4_8bit(va0.x, vb0.x, vc0.x, vd0.x, ve0.x)
+                 + kfm_ucf_combe_u4_8bit(va0.y, vb0.y, vc0.y, vd0.y, ve0.y)
+                 + kfm_ucf_combe_u4_8bit(va0.z, vb0.z, vc0.z, vd0.z, ve0.z)
+                 + kfm_ucf_combe_u4_8bit(va0.w, vb0.w, vc0.w, vd0.w, ve0.w);
+        sums[5] += kfm_ucf_combe_u4_8bit(va1.x, vb0.x, vc1.x, vd0.x, ve1.x)
+                 + kfm_ucf_combe_u4_8bit(va1.y, vb0.y, vc1.y, vd0.y, ve1.y)
+                 + kfm_ucf_combe_u4_8bit(va1.z, vb0.z, vc1.z, vd0.z, ve1.z)
+                 + kfm_ucf_combe_u4_8bit(va1.w, vb0.w, vc1.w, vd0.w, ve1.w);
+        // 奇数行 y0 + 1 (src1のyy/yy+2行は偶数行と完全共通のため追加ロード不要)
+        const uint4 vf0 = *(const __global uint4 *)(src0 + (yy + 3) * diffPitch + bx);
+        sums[4] += kfm_ucf_combe_u4_8bit(vb0.x, vc0.x, vd0.x, ve0.x, vf0.x)
+                 + kfm_ucf_combe_u4_8bit(vb0.y, vc0.y, vd0.y, ve0.y, vf0.y)
+                 + kfm_ucf_combe_u4_8bit(vb0.z, vc0.z, vd0.z, ve0.z, vf0.z)
+                 + kfm_ucf_combe_u4_8bit(vb0.w, vc0.w, vd0.w, ve0.w, vf0.w);
+        sums[5] += kfm_ucf_combe_u4_8bit(vb0.x, vc1.x, vd0.x, ve1.x, vf0.x)
+                 + kfm_ucf_combe_u4_8bit(vb0.y, vc1.y, vd0.y, ve1.y, vf0.y)
+                 + kfm_ucf_combe_u4_8bit(vb0.z, vc1.z, vd0.z, ve1.z, vf0.z)
+                 + kfm_ucf_combe_u4_8bit(vb0.w, vc1.w, vd0.w, ve1.w, vf0.w);
+    } else {
+        const int pitch4 = diffPitch >> 2;
+        const __global uint *f0 = (const __global uint *)src0;
+        const __global uint *f1 = (const __global uint *)src1;
+        for (int r = 0; r < 2; r++) {
+            const int y = y0 + r;
+            if (y < diffHeight) {
+                const int yy = y + srcYOffset;
+                for (int j = 0; j < 4; j++) {
+                    const int x = baseX + j;
+                    if (x < diffWidth4) {
+                        const uint a0 = f0[x + (yy - 2) * pitch4];
+                        const uint b0 = f0[x + (yy - 1) * pitch4];
+                        const uint c0 = f0[x + yy * pitch4];
+                        const uint d0 = f0[x + (yy + 1) * pitch4];
+                        const uint e0 = f0[x + (yy + 2) * pitch4];
+                        sums[4] += kfm_ucf_combe_u4_8bit(a0, b0, c0, d0, e0);
+                        if (y & 1) {
+                            const uint b = f1[x + (yy - 1) * pitch4];
+                            const uint d = f1[x + (yy + 1) * pitch4];
+                            sums[5] += kfm_ucf_combe_u4_8bit(a0, b, c0, d, e0);
+                        } else {
+                            const uint a = f1[x + (yy - 2) * pitch4];
+                            const uint c = f1[x + yy * pitch4];
+                            const uint e = f1[x + (yy + 2) * pitch4];
+                            sums[5] += kfm_ucf_combe_u4_8bit(a, b0, c, d0, e);
+                        }
                     }
                 }
             }
         }
     }
 #else
+    const int y = get_global_id(1);
     #pragma unroll
     for (int j = 0; j < 4; j++) {
         const int x = baseX + j;

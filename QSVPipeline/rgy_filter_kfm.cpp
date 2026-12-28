@@ -3239,11 +3239,13 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
     const int localX = 32;
     const int localY = 8;
     const int planes = RGY_CSP_PLANES[noise0.frame->frame.csp];
+    const bool pairRows = RGY_CSP_BIT_DEPTH[noise0.frame->frame.csp] <= 8;
     int partialCount = 0;
     for (int i = 0; i < planes; i++) {
         const auto n = getPlane(&noise0.frame->frame, (RGY_PLANE)i);
         const auto d = getPlane(&source0.paddedFrame->frame, (RGY_PLANE)i);
-        partialCount += divCeil(divCeil(std::max(n.width, d.width) >> 2, 4), localX) * divCeil(d.height, localY);
+        const int workH = pairRows ? divCeil(d.height, 2) : d.height;
+        partialCount += divCeil(divCeil(std::max(n.width, d.width) >> 2, 4), localX) * divCeil(workH, localY);
     }
     if (partialCount <= 0) {
         return RGY_ERR_INVALID_PARAM;
@@ -3309,10 +3311,11 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
         if (width4 <= 0 || workHeight <= 0) {
             continue;
         }
-        const int count = divCeil(divCeil(width4, 4), localX) * divCeil(workHeight, localY);
+        const int dispatchH = pairRows ? divCeil(workHeight, 2) : workHeight;
+        const int count = divCeil(divCeil(width4, 4), localX) * divCeil(dispatchH, localY);
         RGYOpenCLEvent event;
         auto sts = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_analyze_partial")
-            .config(queue, RGYWorkSize(localX, localY), RGYWorkSize(divCeil(width4, 4), workHeight), waits, &event)
+            .config(queue, RGYWorkSize(localX, localY), RGYWorkSize(divCeil(width4, 4), dispatchH), waits, &event)
             .launch(m_ucfNoisePartialBuf->mem(), offset,
                 (cl_mem)n0.ptr[0], (cl_mem)n1.ptr[0], (cl_mem)n2.ptr[0], n0.pitch[0], noiseWidth4, n0.height,
                 (cl_mem)d0.ptr[0], (cl_mem)d1.ptr[0], d0.pitch[0], diffWidth4, height, vpad);
