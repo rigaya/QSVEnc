@@ -56,7 +56,9 @@ struct RGYNnediWorkGroup {
 };
 
 static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_DEFAULT = { 32, 16, 16, 32 };
-static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_256 = { 32, 8, 16, 16 };
+// max_work_group_size=256世代(Gen9等)では128スレッド(8 HWスレッド/WG)にすることで
+// Subsliceあたり7 WG(Occupancy 100%)と4行タイルの空タイル早期スキップを引き出す。
+static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_256 = { 32, 4, 16, 8 };
 
 #if ENCODER_QSV || ENCODER_VCEENC
 // XMXとWMMAのB行列はK方向16要素をまとめ、SoftmaxとElliottを交互に並べる。
