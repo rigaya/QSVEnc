@@ -571,7 +571,8 @@ void RGYFilterDegrain::requestDegrainMotionSearchProgram(const std::string &norm
             // 1 work-groupで処理するblock数は、実際のsubgroup数そのもの。
             // カーネルはsubgroup幅8以上を前提にlocal memoryを確保しているので (幅を固定した場合はその幅)、
             // 幅と数の積がwork-groupに一致し、数が確保した範囲に収まる場合だけ使う。それ以外は従来版にする。
-            const RGYWorkSize sgblockLocal(DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE);
+            const int sgblockLocalSize = getDegrainMotionSearchSgblockLocalSize(normalizedBuildOptions);
+            const RGYWorkSize sgblockLocal(sgblockLocalSize);
             auto kernel = program->kernel("kernel_degrain_mv_search_sgblock").config(cl->queue(), sgblockLocal, sgblockLocal);
             const int subgroupSize = (int)kernel.subGroupSize();
             const int subgroupCount = (int)kernel.subGroupCount();
@@ -584,8 +585,8 @@ void RGYFilterDegrain::requestDegrainMotionSearchProgram(const std::string &norm
                 ? std::atoi(normalizedBuildOptions.c_str() + reqdPos + strlen(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION)) : 8;
             const bool usable = subgroupSize == refineSize && subgroupCount == refineCount
                 && subgroupSize >= minSubgroupSize && subgroupCount >= 1
-                && subgroupSize * subgroupCount == DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE
-                && subgroupCount <= DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE / minSubgroupSize;
+                && subgroupSize * subgroupCount == sgblockLocalSize
+                && subgroupCount <= sgblockLocalSize / minSubgroupSize;
             sgblockBlocksPerGroup->store(usable ? subgroupCount : 0);
             if (log) {
                 log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP, _T("degrain動き探索%sのsgblockは探索が幅%d・%d群、空間補正が幅%d・%d群(%s)。\n"),

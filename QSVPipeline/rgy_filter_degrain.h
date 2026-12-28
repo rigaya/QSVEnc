@@ -43,7 +43,17 @@
 // 動き探索のsgblock版 (1 subgroup = 1 block) の設定。ホスト側とカーネル側で一致させる。
 static constexpr int DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE = 64;
 static constexpr const char *DEGRAIN_MOTION_SEARCH_SGBLOCK_OPTION_PREFIX = " -D DEGRAIN_MOTION_SEARCH_SGBLOCK=";
+static constexpr const char *DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE_OPTION = " -D DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE=";
 static constexpr const char *DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION = " -D DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG=";
+
+static inline int getDegrainMotionSearchSgblockLocalSize(const std::string &buildOptions) {
+    const auto pos = buildOptions.find(DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE_OPTION);
+    if (pos == std::string::npos) {
+        return DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE;
+    }
+    const int val = std::atoi(buildOptions.c_str() + pos + std::strlen(DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE_OPTION));
+    return (val > 0) ? val : DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE;
+}
 
 // 一時入力viewの所有者。cacheの専用shared_ptrへ移した後はdataListから外し、
 // 解析画像や出力へ所有参照を伝搬させない。所有frame自身へ添付すると自己循環する。
