@@ -251,7 +251,11 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
         return RGY_ERR_NONE;
     }
     //Y
-    if (pOutputFrame->csp == pInputFrame->csp) {
+    if (pOutputFrame->csp == pInputFrame->csp
+        || (pOutputFrame->csp != RGY_CSP_YUV444_F32
+            && pInputFrame->mem_type == RGY_MEM_TYPE_GPU
+            && pOutputFrame->mem_type == RGY_MEM_TYPE_GPU
+            && RGY_CSP_BIT_DEPTH[pOutputFrame->csp] == RGY_CSP_BIT_DEPTH[pInputFrame->csp])) {
         auto planeDst = getPlane(pOutputFrame, RGY_PLANE_Y);
         auto planeSrc = getPlane(pInputFrame, RGY_PLANE_Y);
         auto err = m_cl->copyPlane(&planeDst, &planeSrc, &pCropParam->crop, queue, wait_events);
@@ -302,7 +306,12 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
         //cl_image_format val;
         //clGetImageInfo((cl_mem)planeDstC.ptr[0], CL_IMAGE_FORMAT, sizeof(val), &val, nullptr);
         RGYWorkSize local(32, 8);
-        RGYWorkSize global(planeSrcU.width, planeSrcU.height);
+        const auto isImageMemory = [](const RGY_MEM_TYPE memType) {
+            return memType == RGY_MEM_TYPE_GPU_IMAGE || memType == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
+        };
+        const bool vectorStore = !isImageMemory(planeDstC.mem_type)
+            && !isImageMemory(planeSrcU.mem_type) && !isImageMemory(planeSrcV.mem_type);
+        RGYWorkSize global(vectorStore ? (planeSrcU.width + 3) / 4 : planeSrcU.width, planeSrcU.height);
         auto err = copyProgram->kernel("kernel_crop_yv12_nv12").config(queue, local, global, event).launch(
             (cl_mem)planeDstC.ptr[0], planeDstC.pitch[0],
             (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0], planeSrcU.pitch[0], planeSrcU.width, planeSrcU.height,

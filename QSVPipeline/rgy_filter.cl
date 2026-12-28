@@ -662,6 +662,36 @@ __kernel void kernel_crop_yv12_nv12(
     int cropX,     // 輝度と同じcropを想定
     int cropY      // 輝度と同じcropを想定
 ) {
+#if !IMAGE_SRC && !IMAGE_DST
+    // バッファ同士では横4画素をまとめて読み出し、NV12のUVインターリーブ8要素として一括書出しする。
+    const int uv_x = get_global_id(0) * 4;
+    const int uv_y = get_global_id(1);
+    if (uv_y < uvHeight) {
+        if (uv_x + 3 < uvWidth) {
+            const int srcRow = (uv_y + (cropY >> 1)) * srcPitch;
+            const int srcX = uv_x + (cropX >> 1);
+            const TypeIn4 pixSrcU = vload4(0, ((const __global TypeIn *)(srcU + srcRow)) + srcX);
+            const TypeIn4 pixSrcV = vload4(0, ((const __global TypeIn *)(srcV + srcRow)) + srcX);
+            const TypeOut4 pixDstUV01 = (TypeOut4)(
+                BIT_DEPTH_CONV(pixSrcU.s0), BIT_DEPTH_CONV(pixSrcV.s0),
+                BIT_DEPTH_CONV(pixSrcU.s1), BIT_DEPTH_CONV(pixSrcV.s1));
+            const TypeOut4 pixDstUV23 = (TypeOut4)(
+                BIT_DEPTH_CONV(pixSrcU.s2), BIT_DEPTH_CONV(pixSrcV.s2),
+                BIT_DEPTH_CONV(pixSrcU.s3), BIT_DEPTH_CONV(pixSrcV.s3));
+            __global TypeOut *dstPtr = ((__global TypeOut *)(dst + uv_y * dstPitch)) + (uv_x << 1);
+            vstore4(pixDstUV01, 0, dstPtr);
+            vstore4(pixDstUV23, 1, dstPtr);
+        } else {
+            for (int i = 0; i < 4 && uv_x + i < uvWidth; i++) {
+                const TypeIn pixSrcU = LOAD(srcU, uv_x + i + (cropX >> 1), uv_y + (cropY >> 1));
+                const TypeIn pixSrcV = LOAD(srcV, uv_x + i + (cropX >> 1), uv_y + (cropY >> 1));
+                const TypeOut pixDstU = BIT_DEPTH_CONV(pixSrcU);
+                const TypeOut pixDstV = BIT_DEPTH_CONV(pixSrcV);
+                STORE_NV12_UV(dst, uv_x + i, uv_y, pixDstU, pixDstV);
+            }
+        }
+    }
+#else
     const int uv_x = get_global_id(0);
     const int uv_y = get_global_id(1);
 
@@ -672,6 +702,7 @@ __kernel void kernel_crop_yv12_nv12(
         const TypeOut pixDstV = BIT_DEPTH_CONV(pixSrcV);
         STORE_NV12_UV(dst, uv_x, uv_y, pixDstU, pixDstV);
     }
+#endif
 }
 
 __kernel void kernel_crop_c_yv12_yuv444(
