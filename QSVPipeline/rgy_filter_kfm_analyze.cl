@@ -30,6 +30,14 @@
 #define Type uchar
 #endif
 
+#ifndef KFM_ANALYZE_SUBGROUP
+#define KFM_ANALYZE_SUBGROUP 0
+#endif
+
+#if KFM_ANALYZE_SUBGROUP == 2
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#endif
+
 #define KFM_CAT_(a, b) a##b
 #define KFM_CAT(a, b) KFM_CAT_(a, b)
 #define Type16 KFM_CAT(Type, 16)
@@ -549,6 +557,243 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean(
         if (ls1) atomic_add((volatile __global int *)&dst[idx1].lshima, (int)ls1);
     }
 }
+
+#if bit_depth == 8 && KFM_ANALYZE_SUBGROUP == 2
+// 縦に隣接する2ブロック(by0, by0+1)の4x8列を12行ロードで同時計算し、
+// 中央4行(a4..a7, b4..b7)のロードと差分演算を再利用する。
+static inline void kfm_analyze_col4_pair_8bit(
+    const __global uchar4 *f0_4,
+    const __global uchar4 *f1_4,
+    const int pitch4,
+    const int parity,
+    const int col4,
+    const int by0,
+    const int hasSecond,
+    short4 *outCol0,
+    short4 *outCol1) {
+    const int yBase = by0 * 4;
+    const short4 a0 = convert_short4(f0_4[col4 + (yBase + 0) * pitch4]);
+    const short4 a1 = convert_short4(f0_4[col4 + (yBase + 1) * pitch4]);
+    const short4 a2 = convert_short4(f0_4[col4 + (yBase + 2) * pitch4]);
+    const short4 a3 = convert_short4(f0_4[col4 + (yBase + 3) * pitch4]);
+    const short4 a4 = convert_short4(f0_4[col4 + (yBase + 4) * pitch4]);
+    const short4 a5 = convert_short4(f0_4[col4 + (yBase + 5) * pitch4]);
+    const short4 a6 = convert_short4(f0_4[col4 + (yBase + 6) * pitch4]);
+    const short4 a7 = convert_short4(f0_4[col4 + (yBase + 7) * pitch4]);
+    const short4 b0 = convert_short4(f1_4[col4 + (yBase + 0) * pitch4]);
+    const short4 b1 = convert_short4(f1_4[col4 + (yBase + 1) * pitch4]);
+    const short4 b2 = convert_short4(f1_4[col4 + (yBase + 2) * pitch4]);
+    const short4 b3 = convert_short4(f1_4[col4 + (yBase + 3) * pitch4]);
+    const short4 b4 = convert_short4(f1_4[col4 + (yBase + 4) * pitch4]);
+    const short4 b5 = convert_short4(f1_4[col4 + (yBase + 5) * pitch4]);
+    const short4 b6 = convert_short4(f1_4[col4 + (yBase + 6) * pitch4]);
+    const short4 b7 = convert_short4(f1_4[col4 + (yBase + 7) * pitch4]);
+
+    const short4 dE46 = kfm_absdiff_s4(a4, a6);
+    const short4 dO57 = kfm_absdiff_s4(a5, a7);
+    const short4 d56  = kfm_absdiff_s4(a5, a6);
+    const short4 m0_46 = kfm_absdiff_s4(a4, b4) + kfm_absdiff_s4(a6, b6);
+    const short4 m1_57 = kfm_absdiff_s4(a5, b5) + kfm_absdiff_s4(a7, b7);
+
+    const short4 diffE_a0 = kfm_absdiff_s4(a0, a2) + kfm_absdiff_s4(a2, a4) + dE46;
+    const short4 diffO_a0 = kfm_absdiff_s4(a1, a3) + kfm_absdiff_s4(a3, a5) + dO57;
+    const short4 same0 =
+        kfm_absdiff_s4(a1, a2) + kfm_absdiff_s4(a2, a3) + kfm_absdiff_s4(a3, a4) +
+        kfm_absdiff_s4(a4, a5) + d56 - diffE_a0 - diffO_a0 + kfm_absdiff_s4(a0, a7);
+    short4 mixed0;
+    short4 dEB46 = (short4)0;
+    short4 dOB57 = (short4)0;
+    short4 dA5B6 = (short4)0;
+    short4 dB5A6 = (short4)0;
+    if (parity) {
+        dEB46 = kfm_absdiff_s4(b4, b6);
+        dA5B6 = kfm_absdiff_s4(a5, b6);
+        const short4 diffE_b0 = kfm_absdiff_s4(b0, b2) + kfm_absdiff_s4(b2, b4) + dEB46;
+        mixed0 = kfm_absdiff_s4(a1, b2) + kfm_absdiff_s4(b2, a3) + kfm_absdiff_s4(a3, b4) +
+                 kfm_absdiff_s4(b4, a5) + dA5B6 - diffE_b0 - diffO_a0 + kfm_absdiff_s4(b0, a7);
+    } else {
+        dOB57 = kfm_absdiff_s4(b5, b7);
+        dB5A6 = kfm_absdiff_s4(b5, a6);
+        const short4 diffO_b0 = kfm_absdiff_s4(b1, b3) + kfm_absdiff_s4(b3, b5) + dOB57;
+        mixed0 = kfm_absdiff_s4(b1, a2) + kfm_absdiff_s4(a2, b3) + kfm_absdiff_s4(b3, a4) +
+                 kfm_absdiff_s4(a4, b5) + dB5A6 - diffE_a0 - diffO_b0 + kfm_absdiff_s4(a0, b7);
+    }
+    const short4 move0_0 = kfm_absdiff_s4(a0, b0) + kfm_absdiff_s4(a2, b2) + m0_46;
+    const short4 move1_0 = kfm_absdiff_s4(a1, b1) + kfm_absdiff_s4(a3, b3) + m1_57;
+    const short4 combe0_0 = parity ? same0 : mixed0;
+    const short4 combe1_0 = parity ? mixed0 : same0;
+    *outCol0 = (short4)((short)kfm_hsum_s4(combe0_0), (short)kfm_hsum_s4(move0_0),
+                        (short)kfm_hsum_s4(combe1_0), (short)kfm_hsum_s4(move1_0));
+
+    if (!hasSecond) {
+        *outCol1 = (short4)0;
+        return;
+    }
+
+    const short4 a8  = convert_short4(f0_4[col4 + (yBase + 8) * pitch4]);
+    const short4 a9  = convert_short4(f0_4[col4 + (yBase + 9) * pitch4]);
+    const short4 a10 = convert_short4(f0_4[col4 + (yBase + 10) * pitch4]);
+    const short4 a11 = convert_short4(f0_4[col4 + (yBase + 11) * pitch4]);
+    const short4 b8  = convert_short4(f1_4[col4 + (yBase + 8) * pitch4]);
+    const short4 b9  = convert_short4(f1_4[col4 + (yBase + 9) * pitch4]);
+    const short4 b10 = convert_short4(f1_4[col4 + (yBase + 10) * pitch4]);
+    const short4 b11 = convert_short4(f1_4[col4 + (yBase + 11) * pitch4]);
+
+    const short4 diffE_a1 = dE46 + kfm_absdiff_s4(a6, a8) + kfm_absdiff_s4(a8, a10);
+    const short4 diffO_a1 = dO57 + kfm_absdiff_s4(a7, a9) + kfm_absdiff_s4(a9, a11);
+    const short4 same1 =
+        d56 + kfm_absdiff_s4(a6, a7) + kfm_absdiff_s4(a7, a8) +
+        kfm_absdiff_s4(a8, a9) + kfm_absdiff_s4(a9, a10) - diffE_a1 - diffO_a1 + kfm_absdiff_s4(a4, a11);
+    short4 mixed1;
+    if (parity) {
+        const short4 diffE_b1 = dEB46 + kfm_absdiff_s4(b6, b8) + kfm_absdiff_s4(b8, b10);
+        mixed1 = dA5B6 + kfm_absdiff_s4(b6, a7) + kfm_absdiff_s4(a7, b8) +
+                 kfm_absdiff_s4(b8, a9) + kfm_absdiff_s4(a9, b10) - diffE_b1 - diffO_a1 + kfm_absdiff_s4(b4, a11);
+    } else {
+        const short4 diffO_b1 = dOB57 + kfm_absdiff_s4(b7, b9) + kfm_absdiff_s4(b9, b11);
+        mixed1 = dB5A6 + kfm_absdiff_s4(a6, b7) + kfm_absdiff_s4(b7, a8) +
+                 kfm_absdiff_s4(a8, b9) + kfm_absdiff_s4(b9, a10) - diffE_a1 - diffO_b1 + kfm_absdiff_s4(a4, b11);
+    }
+    const short4 move0_1 = m0_46 + kfm_absdiff_s4(a8, b8) + kfm_absdiff_s4(a10, b10);
+    const short4 move1_1 = m1_57 + kfm_absdiff_s4(a9, b9) + kfm_absdiff_s4(a11, b11);
+    const short4 combe0_1 = parity ? same1 : mixed1;
+    const short4 combe1_1 = parity ? mixed1 : same1;
+    *outCol1 = (short4)((short)kfm_hsum_s4(combe0_1), (short)kfm_hsum_s4(move0_1),
+                        (short)kfm_hsum_s4(combe1_1), (short)kfm_hsum_s4(move1_1));
+}
+
+// Intel SIMD16向け高速版:
+// 1) local=(16,8)で横16レーン=1サブグループとし、intel_sub_group_shuffle_downで隣接列を直接共有
+//    (SLM lcol 2KBとbarrierを完全廃止しつつWG並列度を維持)
+// 2) 1スレッドで縦2ブロック(12行)を連続処理し、重複4行のグローバル読込(-25%)と差分演算を削減
+// 3) カウンタ集計もsub_group_reduce_addでSLMを64Bへ圧縮し、barrierを3回->1回へ削減
+__attribute__((reqd_work_group_size(16, 8, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void kernel_kfm_analyze_count_cmflags_clean_sg16(
+    __global FMCount *dst,
+    const int dstOffset,
+    const __global uchar *prevSrc0,
+    const __global uchar *prevSrc1,
+    const __global uchar *curSrc0,
+    const __global uchar *curSrc1,
+    const int prevSrcPitch,
+    const int curSrcPitch,
+    const int width,
+    const int height,
+    const int prevParity,
+    const int curParity,
+    const int countParity,
+    const int pixelStep,
+    const int pixelOffset,
+    const int threshM,
+    const int threshS,
+    const int threshLS,
+    const int cleanThresh,
+    __global uchar4 *clean,
+    const int cleanOffset) {
+    (void)prevParity;
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x = (int)get_group_id(0) * 15 + lx;
+    const int y0 = (int)get_global_id(1) * 2;
+    const int has0 = (y0 < height);
+    const int has1 = (y0 + 1 < height);
+
+    short4 col0 = (short4)0;
+    short4 col1 = (short4)0;
+    if (x <= width && has0) {
+        const int pitch4 = curSrcPitch >> 2;
+        const __global uchar4 *f0_4 = (const __global uchar4 *)curSrc0;
+        const __global uchar4 *f1_4 = (const __global uchar4 *)curSrc1;
+        kfm_analyze_col4_pair_8bit(f0_4, f1_4, pitch4, curParity, x, y0, has1, &col0, &col1);
+    }
+
+    const uint2 c0u = as_uint2(col0);
+    const short4 col0R = as_short4((uint2)(
+        intel_sub_group_shuffle_down(c0u.x, 0u, 1u),
+        intel_sub_group_shuffle_down(c0u.y, 0u, 1u)));
+    const uint2 c1u = as_uint2(col1);
+    const short4 col1R = as_short4((uint2)(
+        intel_sub_group_shuffle_down(c1u.x, 0u, 1u),
+        intel_sub_group_shuffle_down(c1u.y, 0u, 1u)));
+
+    uint pack0 = 0u;
+    uint pack1 = 0u;
+    const bool validX = (lx < 15) && (x < width);
+    if (validX && has0) {
+        const uchar4 curBlock = convert_uchar4(clamp((col0 + col0R) >> (short4)4, (short4)0, (short4)255));
+        uchar2 v0 = (uchar2)(curBlock.x, curBlock.y);
+        uchar2 v1 = (uchar2)(curBlock.z, curBlock.w);
+        if (v0.y <= cleanThresh && v0.x > 0) {
+            const uchar prevMove1 = kfm_analyze_block_move1(prevSrc0, prevSrc1, prevSrcPitch, pixelStep, pixelOffset, x, y0);
+            if (prevMove1 <= cleanThresh) {
+                v0.x = 0;
+            }
+        }
+        if (curBlock.y <= cleanThresh && v1.y <= cleanThresh) {
+            v1.x = 0;
+        }
+        if (clean) {
+            clean[cleanOffset + y0 * (width + 1) + x] = (uchar4)(v0, v1);
+        }
+        pack0 += (uint)(v0.y >= threshM) | ((uint)(v0.x >= threshS) << 10) | ((uint)(v0.x >= threshLS) << 20);
+        pack1 += (uint)(v1.y >= threshM) | ((uint)(v1.x >= threshS) << 10) | ((uint)(v1.x >= threshLS) << 20);
+    }
+    if (validX && has1) {
+        const int y1 = y0 + 1;
+        const uchar4 curBlock = convert_uchar4(clamp((col1 + col1R) >> (short4)4, (short4)0, (short4)255));
+        uchar2 v0 = (uchar2)(curBlock.x, curBlock.y);
+        uchar2 v1 = (uchar2)(curBlock.z, curBlock.w);
+        if (v0.y <= cleanThresh && v0.x > 0) {
+            const uchar prevMove1 = kfm_analyze_block_move1(prevSrc0, prevSrc1, prevSrcPitch, pixelStep, pixelOffset, x, y1);
+            if (prevMove1 <= cleanThresh) {
+                v0.x = 0;
+            }
+        }
+        if (curBlock.y <= cleanThresh && v1.y <= cleanThresh) {
+            v1.x = 0;
+        }
+        if (clean) {
+            clean[cleanOffset + y1 * (width + 1) + x] = (uchar4)(v0, v1);
+        }
+        pack0 += (uint)(v0.y >= threshM) | ((uint)(v0.x >= threshS) << 10) | ((uint)(v0.x >= threshLS) << 20);
+        pack1 += (uint)(v1.y >= threshM) | ((uint)(v1.x >= threshS) << 10) | ((uint)(v1.x >= threshLS) << 20);
+    }
+
+    // 1WG最大15*16=240ブロック(<1024)のため10bit x 3パックが桁溢れなく収まる。
+    const uint sg0 = sub_group_reduce_add(pack0);
+    const uint sg1 = sub_group_reduce_add(pack1);
+    __local uint lpack0[8];
+    __local uint lpack1[8];
+    if (lx == 0) {
+        lpack0[ly] = sg0;
+        lpack1[ly] = sg1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (ly == 0) {
+        const uint total0 = sub_group_reduce_add((lx < 8) ? lpack0[lx] : 0u);
+        const uint total1 = sub_group_reduce_add((lx < 8) ? lpack1[lx] : 0u);
+        if (lx == 0) {
+            dst += dstOffset;
+            const int idx0 = (countParity == 0) ? 1 : 0;
+            const int idx1 = 1 - idx0;
+            const uint m0 = total0 & 1023u;
+            const uint s0 = (total0 >> 10) & 1023u;
+            const uint ls0 = (total0 >> 20) & 1023u;
+            const uint m1 = total1 & 1023u;
+            const uint s1 = (total1 >> 10) & 1023u;
+            const uint ls1 = (total1 >> 20) & 1023u;
+            if (m0)  atomic_add((volatile __global int *)&dst[idx0].move, (int)m0);
+            if (s0)  atomic_add((volatile __global int *)&dst[idx0].shima, (int)s0);
+            if (ls0) atomic_add((volatile __global int *)&dst[idx0].lshima, (int)ls0);
+            if (m1)  atomic_add((volatile __global int *)&dst[idx1].move, (int)m1);
+            if (s1)  atomic_add((volatile __global int *)&dst[idx1].shima, (int)s1);
+            if (ls1) atomic_add((volatile __global int *)&dst[idx1].lshima, (int)ls1);
+        }
+    }
+}
+#endif
 
 __kernel void kernel_kfm_count_cmflags_2planes(
     __global FMCount *dst,

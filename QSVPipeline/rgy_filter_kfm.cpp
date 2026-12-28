@@ -929,6 +929,15 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
         bitDepth > 8 ? "ushort" : "uchar",
         bitDepth);
     const auto subgroupSupport = m_cl->platform()->checkSubGroupSupport(m_cl->queue().devid());
+    const auto dev = RGYOpenCLDevice(m_cl->queue().devid());
+    const auto devInfo = dev.info();
+    const bool hasIntelSubgroups = (subgroupSupport == RGYOpenCLSubGroupSupport::INTEL_EXT)
+        || dev.checkExtension("cl_intel_subgroups");
+    const bool hasIntelReqdSg = dev.checkExtension("cl_intel_required_subgroup_size");
+    // Gen9/Gen11等の128GRF世代ではSLM 4KBと3回barrierの負荷が大きいためSIMD16+2ブロック融合版が
+    // 約19%高速化するが、Xe以降の256GRF世代(Arc A310等)ではUVのWG並列度低下で逆効果になるため世代で使い分ける。
+    const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
+    m_analyzeIntelSg16 = (bitDepth == 8) && hasIntelSubgroups && hasIntelReqdSg && isIntelGen11OrOlder;
     for (size_t i = 0; i < KFM_RESOURCE_NAMES.size(); ++i) {
         auto programOptions = options;
         if (i == KFM_PROG_UCF) {
@@ -939,6 +948,8 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
                 || subgroupSupport == RGYOpenCLSubGroupSupport::STD22) {
                 programOptions += " -cl-std=CL2.0 -D KFM_UCF_SUBGROUP=1";
             }
+        } else if (i == KFM_PROG_ANALYZE && m_analyzeIntelSg16) {
+            programOptions += " -D KFM_ANALYZE_SUBGROUP=2";
         }
         if (i == KFM_PROG_UCF && programOptions != options) {
             m_programs[i].set(m_cl->threadPool()->enqueue([
@@ -4881,10 +4892,17 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             const int threshShima = chroma ? KFM_THRESH_SHIMA_C : KFM_THRESH_SHIMA_Y;
             const int cleanThresh = chroma ? KFM_CLEAN_THRESH_C : KFM_CLEAN_THRESH_Y;
             RGYOpenCLEvent countEvent;
-            RGYWorkSize countLocal(32, 8);
-            RGYWorkSize countGlobal(useFusedFMCount ? (divCeil(gridWidth - 1, 31) * 32) : (gridWidth - 1), gridHeight - 1);
+            const bool useAnalyzeSg16 = useFusedFMCount && m_analyzeIntelSg16
+                && RGY_CSP_BIT_DEPTH[prevSrc0.csp] == 8
+                && pixelStep == 1 && pixelOffset == 0
+                && (curSrc0.pitch[0] & 3) == 0;
+            RGYWorkSize countLocal = useAnalyzeSg16 ? RGYWorkSize(16, 8) : RGYWorkSize(32, 8);
+            RGYWorkSize countGlobal = useAnalyzeSg16
+                ? RGYWorkSize(divCeil(gridWidth - 1, 15) * 16, divCeil(gridHeight - 1, 2))
+                : RGYWorkSize(useFusedFMCount ? (divCeil(gridWidth - 1, 31) * 32) : (gridWidth - 1), gridHeight - 1);
             if (useFusedFMCount) {
-                sts = m_programs[KFM_PROG_ANALYZE].get()->kernel("kernel_kfm_analyze_count_cmflags_clean").config(queue, countLocal, countGlobal, { prevCountEvent }, &countEvent).launch(
+                const char *countKernel = useAnalyzeSg16 ? "kernel_kfm_analyze_count_cmflags_clean_sg16" : "kernel_kfm_analyze_count_cmflags_clean";
+                sts = m_programs[KFM_PROG_ANALYZE].get()->kernel(countKernel).config(queue, countLocal, countGlobal, { prevCountEvent }, &countEvent).launch(
                     (cl_mem)pending.countBuf->mem(),
                     dstOffset,
                     (cl_mem)prevSrc0.ptr[0],

@@ -635,6 +635,7 @@ protected:
     };
 
     std::array<RGYOpenCLProgramAsync, 7> m_programs;
+    bool m_analyzeIntelSg16 = false;
     std::unique_ptr<RGYFilterRtgmc> m_rtgmc;
     std::unique_ptr<RGYFilterRtgmc> m_deint60Rtgmc;
     std::unique_ptr<RGYFilterRtgmc> m_before60Rtgmc;
