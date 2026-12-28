@@ -873,9 +873,10 @@ RGY_ERR RGYFilterNnedi::classifyPixelsAndSeedOutput(const RGYFrameInfo *pInputFr
         const int height = dstPlane.height >> 1;
         const auto valueRange = nnediPlaneValueRange(prm->nnedi.clamp, pInputFrame->csp, (RGY_PLANE)iplane, RGY_CSP_BIT_DEPTH[pInputFrame->csp]);
 
-        RGYWorkSize local(m_tileGroupsX, m_tileRows);
+        const int preLocalY = m_tileRows / 2;
+        RGYWorkSize local(m_tileGroupsX, preLocalY);
         RGYWorkSize global(((width4 + m_tileGroupsX - 1) / m_tileGroupsX) * m_tileGroupsX,
-            ((height + m_tileRows - 1) / m_tileRows) * m_tileRows);
+            ((height + m_tileRows - 1) / m_tileRows) * preLocalY);
         const auto &waitHere = (iplane == firstEnabledPlane) ? wait_events : std::vector<RGYOpenCLEvent>();
         auto err = m_nnedi.get()->kernel("kernel_nnedi_prescreen_cubic").config(queue, local, global, waitHere, (iplane == lastEnabledPlane) ? event : nullptr).launch(
             (cl_mem)dstPlane.ptr[0], dstPlane.pitch[0] * 2, (int)dstOffset,

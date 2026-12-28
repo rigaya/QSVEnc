@@ -506,20 +506,78 @@ static inline void nnedi_predictor_write_result(
     *(__global Type *)(pDst + dstOffset + y * dstPitch + x * (int)sizeof(Type)) = (Type)clamp(nnedi_round_to_pixel_match(result * scale), valMin, valMax);
 }
 
+#define NNEDI_PRE_LOCAL_Y (NNEDI_TILE_ROWS / 2)
+#define NNEDI_PRE_THREADS (NNEDI_TILE_GROUPS_X * NNEDI_PRE_LOCAL_Y)
+
 static inline void nnedi_prescreen_cache_weights(
     __local float4 *restrict prescreenWeights,
     const __global float *restrict weights,
-    const int tid
+    const int tid,
+    const int stride
 ) {
     // Prescreener weights are a compact fp32 MLP block:
     // [sample][hidden4], hidden scale/bias, [outputLane][hidden4], output bias.
     // Caching it as one float4 array keeps the kernel layout tied to GPU vector
     // reads instead of the source weight-file prescreener packing.
     const __global float4 *weights4 = (const __global float4 *)weights;
-    for (int i = tid; i < NNEDI_PRE_WEIGHT_FLOAT4_COUNT; i += NNEDI_TILE_MASK_COUNT) {
+    for (int i = tid; i < NNEDI_PRE_WEIGHT_FLOAT4_COUNT; i += stride) {
         prescreenWeights[i] = weights4[i];
     }
 }
+
+#if NNEDI_BIT_DEPTH <= 8
+static inline void nnedi_prescreen_accumulate_pair_row_u8(
+    const uint a0, const uint a1, const uint a2, const uint a3, const uint a4,
+    const uint b0, const uint b1, const uint b2, const uint b3, const uint b4,
+    const __local float4 *restrict weights,
+    float4 *restrict hiddenDot0,
+    float4 *restrict hiddenDot1
+) {
+    // 重みweights[0..15]を1回だけSLMから読み出し、縦に隣接する2行分(sum0/sum1)へ同時にFMA適用する。
+    // これにより重みSLMロードを半減させつつ、2本の独立FMAチェーンで命令レベル並列性(ILP)を引き出す。
+    float4 sum0 = (float4)(0.0f);
+    float4 sum1 = (float4)(0.0f);
+    float4 w;
+    {
+        const uchar4 ua = as_uchar4(a0);
+        const uchar4 ub = as_uchar4(b0);
+        w = weights[ 0]; sum0 = fma((float4)((float)ua.z), w, sum0); sum1 = fma((float4)((float)ub.z), w, sum1);
+        w = weights[ 1]; sum0 = fma((float4)((float)ua.w), w, sum0); sum1 = fma((float4)((float)ub.w), w, sum1);
+    }
+    {
+        const float4 fa = convert_float4(as_uchar4(a1));
+        const float4 fb = convert_float4(as_uchar4(b1));
+        w = weights[ 2]; sum0 = fma((float4)(fa.x), w, sum0); sum1 = fma((float4)(fb.x), w, sum1);
+        w = weights[ 3]; sum0 = fma((float4)(fa.y), w, sum0); sum1 = fma((float4)(fb.y), w, sum1);
+        w = weights[ 4]; sum0 = fma((float4)(fa.z), w, sum0); sum1 = fma((float4)(fb.z), w, sum1);
+        w = weights[ 5]; sum0 = fma((float4)(fa.w), w, sum0); sum1 = fma((float4)(fb.w), w, sum1);
+    }
+    {
+        const float4 fa = convert_float4(as_uchar4(a2));
+        const float4 fb = convert_float4(as_uchar4(b2));
+        w = weights[ 6]; sum0 = fma((float4)(fa.x), w, sum0); sum1 = fma((float4)(fb.x), w, sum1);
+        w = weights[ 7]; sum0 = fma((float4)(fa.y), w, sum0); sum1 = fma((float4)(fb.y), w, sum1);
+        w = weights[ 8]; sum0 = fma((float4)(fa.z), w, sum0); sum1 = fma((float4)(fb.z), w, sum1);
+        w = weights[ 9]; sum0 = fma((float4)(fa.w), w, sum0); sum1 = fma((float4)(fb.w), w, sum1);
+    }
+    {
+        const float4 fa = convert_float4(as_uchar4(a3));
+        const float4 fb = convert_float4(as_uchar4(b3));
+        w = weights[10]; sum0 = fma((float4)(fa.x), w, sum0); sum1 = fma((float4)(fb.x), w, sum1);
+        w = weights[11]; sum0 = fma((float4)(fa.y), w, sum0); sum1 = fma((float4)(fb.y), w, sum1);
+        w = weights[12]; sum0 = fma((float4)(fa.z), w, sum0); sum1 = fma((float4)(fb.z), w, sum1);
+        w = weights[13]; sum0 = fma((float4)(fa.w), w, sum0); sum1 = fma((float4)(fb.w), w, sum1);
+    }
+    {
+        const uchar4 ua = as_uchar4(a4);
+        const uchar4 ub = as_uchar4(b4);
+        w = weights[14]; sum0 = fma((float4)((float)ua.x), w, sum0); sum1 = fma((float4)((float)ub.x), w, sum1);
+        w = weights[15]; sum0 = fma((float4)((float)ua.y), w, sum0); sum1 = fma((float4)((float)ub.y), w, sum1);
+    }
+    *hiddenDot0 += sum0;
+    *hiddenDot1 += sum1;
+}
+#endif
 
 static inline float4 nnedi_prescreen_accumulate_aligned_window4(
     const int4 v0,
@@ -749,7 +807,11 @@ static inline void nnedi_prescreen_write_cubic4(
     }
 }
 
-__attribute__((reqd_work_group_size(NNEDI_TILE_GROUPS_X, NNEDI_TILE_ROWS, 1)))
+__attribute__((reqd_work_group_size(NNEDI_TILE_GROUPS_X, NNEDI_PRE_LOCAL_Y, 1)))
+#if NNEDI_PRE_THREADS <= 64 && defined(NNEDI_PRED_REQD_SUBGROUP_SIZE) && NNEDI_PRED_REQD_SUBGROUP_SIZE == 16
+// Gen9等で64スレッドWGがSIMD32(2 HWスレッド/WG)になりSLM上限でOccupancyが低下するのを防ぐ。
+__attribute__((intel_reqd_sub_group_size(16)))
+#endif
 __kernel void kernel_nnedi_prescreen_cubic(
     __global uchar *restrict pDst, const int dstPitch, const int dstOffset,
     const __global uchar *restrict pRef, const int refPitch, const int refOffset,
@@ -757,25 +819,29 @@ __kernel void kernel_nnedi_prescreen_cubic(
     __global uchar *restrict candidateMask, __global int *restrict numblocks,
     const int width4, const int width, const int height, const int valMin, const int valMax
 ) {
+    // 1スレッドが縦に隣接する2行(ty0, ty1)を担当し、5行分のrefTile読込と重みSLMロードを共有する。
     const int tx = get_local_id(0);
     const int ty = get_local_id(1);
-    const int tid = tx + ty * 32;
-    const int xbase = tx + get_group_id(0) * 32;
-    const int ybase = ty + get_group_id(1) * NNEDI_TILE_ROWS;
+    const int ty0 = ty << 1;
+    const int ty1 = ty0 + 1;
+    const int tid = tx + ty * NNEDI_TILE_GROUPS_X;
+    const int xbase = tx + get_group_id(0) * NNEDI_TILE_GROUPS_X;
+    const int ybase0 = ty0 + get_group_id(1) * NNEDI_TILE_ROWS;
+    const int ybase1 = ybase0 + 1;
 
     __local float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
 #if NNEDI_BIT_DEPTH <= 8
-    // 5x4窓の横5倍・縦4倍(計20倍)の重複グローバル読込とfallback cubicの4回再読込を排除するため、
-    // タイル+halo(36x19 uint = 2.8KB, stride 37でバンク競合回避)を1回のbarrierでSLMへキャッシュする。
+    // 5x4窓の横5倍・縦4倍の重複グローバル読込とfallback cubicの4回再読込を排除するため、
+    // タイル+haloを1回のbarrierでSLMへキャッシュする (stride +5でバンク競合回避)。
     __local uint refTile[NNEDI_TILE_ROWS + 3][NNEDI_TILE_GROUPS_X + 5];
 #endif
 #if NNEDI_INTEL_SUBGROUP
     __local int candidateCount[64];
 #else
-    __local int candidateCount[NNEDI_TILE_MASK_COUNT];
+    __local int candidateCount[NNEDI_PRE_THREADS];
 #endif
 
-    nnedi_prescreen_cache_weights(prescreenWeights, weights, tid);
+    nnedi_prescreen_cache_weights(prescreenWeights, weights, tid, NNEDI_PRE_THREADS);
 #if NNEDI_BIT_DEPTH <= 8
     {
         const int tileW4 = NNEDI_TILE_GROUPS_X + 4;
@@ -784,7 +850,7 @@ __kernel void kernel_nnedi_prescreen_cubic(
         const int gyBase = get_group_id(1) * NNEDI_TILE_ROWS;
         const __global uint *refU = (const __global uint *)(pRef + refOffset);
         const int refPitch4 = refPitch >> 2;
-        for (int idx = tid; idx < tileTotal; idx += NNEDI_TILE_MASK_COUNT) {
+        for (int idx = tid; idx < tileTotal; idx += NNEDI_PRE_THREADS) {
             const int cy = idx / tileW4;
             const int cx = idx - cy * tileW4;
             const int rx = gxBase + cx;
@@ -795,37 +861,71 @@ __kernel void kernel_nnedi_prescreen_cubic(
 #endif
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    float4 result = (float4)(1.0f, 1.0f, 1.0f, 1.0f);
-    const bool valid = xbase < width4 && ybase < height;
+    float4 result0 = (float4)(1.0f, 1.0f, 1.0f, 1.0f);
+    float4 result1 = (float4)(1.0f, 1.0f, 1.0f, 1.0f);
+    const bool validX = xbase < width4;
+    const bool valid0 = validX && ybase0 < height;
+    const bool valid1 = validX && ybase1 < height;
     const int xpixel = xbase << 2;
-    const int validLaneMask = valid ? nnedi_prescreen_valid_lane_mask(xpixel, width) : 0;
-    if (valid) {
+    const int validLaneMask0 = valid0 ? nnedi_prescreen_valid_lane_mask(xpixel, width) : 0;
+    const int validLaneMask1 = valid1 ? nnedi_prescreen_valid_lane_mask(xpixel, width) : 0;
+
 #if NNEDI_BIT_DEPTH <= 8
-        float4 hiddenDot = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    uint c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u, c4 = 0u;
+    if (valid0) {
+        float4 hiddenDot0 = (float4)(0.0f);
+        float4 hiddenDot1 = (float4)(0.0f);
+        uint a0 = refTile[ty0 + 0][tx + 0];
+        uint a1 = refTile[ty0 + 0][tx + 1];
+        uint a2 = refTile[ty0 + 0][tx + 2];
+        uint a3 = refTile[ty0 + 0][tx + 3];
+        uint a4 = refTile[ty0 + 0][tx + 4];
+        c0 = a2;
+
         #pragma unroll
         for (int y = 0; y < NNEDI_PRE_SAMPLE_ROWS; y++) {
-            const int4 v0 = convert_int4(as_uchar4(refTile[ty + y][tx + 0]));
-            const int4 v1 = convert_int4(as_uchar4(refTile[ty + y][tx + 1]));
-            const int4 v2 = convert_int4(as_uchar4(refTile[ty + y][tx + 2]));
-            const int4 v3 = convert_int4(as_uchar4(refTile[ty + y][tx + 3]));
-            const int4 v4 = convert_int4(as_uchar4(refTile[ty + y][tx + 4]));
+            const uint b0 = refTile[ty0 + y + 1][tx + 0];
+            const uint b1 = refTile[ty0 + y + 1][tx + 1];
+            const uint b2 = refTile[ty0 + y + 1][tx + 2];
+            const uint b3 = refTile[ty0 + y + 1][tx + 3];
+            const uint b4 = refTile[ty0 + y + 1][tx + 4];
+            if (y == 0) c1 = b2;
+            else if (y == 1) c2 = b2;
+            else if (y == 2) c3 = b2;
+            else c4 = b2;
             const __local float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
-            hiddenDot += nnedi_prescreen_accumulate_aligned_window4(v0, v1, v2, v3, v4, rowWeights);
+            nnedi_prescreen_accumulate_pair_row_u8(
+                a0, a1, a2, a3, a4,
+                b0, b1, b2, b3, b4,
+                rowWeights, &hiddenDot0, &hiddenDot1);
+            a0 = b0; a1 = b1; a2 = b2; a3 = b3; a4 = b4;
         }
-        const float4 hiddenActivation = nnedi_prescreen_hidden_activation4(hiddenDot, prescreenWeights);
-        result = nnedi_prescreen_output_logits4(hiddenActivation, prescreenWeights);
-#else
-        result = nnedi_prescreen_classify4(
-            pRef, refPitch, refOffset, xbase, ybase,
-            prescreenWeights);
-#endif
+        result0 = nnedi_prescreen_output_logits4(
+            nnedi_prescreen_hidden_activation4(hiddenDot0, prescreenWeights), prescreenWeights);
+        if (valid1) {
+            result1 = nnedi_prescreen_output_logits4(
+                nnedi_prescreen_hidden_activation4(hiddenDot1, prescreenWeights), prescreenWeights);
+        }
     }
+#else
+    if (valid0) {
+        result0 = nnedi_prescreen_classify4(pRef, refPitch, refOffset, xbase, ybase0, prescreenWeights);
+    }
+    if (valid1) {
+        result1 = nnedi_prescreen_classify4(pRef, refPitch, refOffset, xbase, ybase1, prescreenWeights);
+    }
+#endif
 
-    const int mask = nnedi_prescreen_candidate_mask(result, validLaneMask);
-    const int num = nnedi_prescreen_lane_count(mask);
+    const int mask0 = nnedi_prescreen_candidate_mask(result0, validLaneMask0);
+    const int mask1 = nnedi_prescreen_candidate_mask(result1, validLaneMask1);
+    const int num0 = nnedi_prescreen_lane_count(mask0);
+    const int num1 = nnedi_prescreen_lane_count(mask1);
     const int bid = get_group_id(0) + get_group_id(1) * get_num_groups(0);
-    candidateMask[bid * NNEDI_TILE_MASK_COUNT + tid] = (uchar)mask;
+    const int maskBase = bid * NNEDI_TILE_MASK_COUNT;
+    candidateMask[maskBase + tx + ty0 * NNEDI_TILE_GROUPS_X] = (uchar)mask0;
+    candidateMask[maskBase + tx + ty1 * NNEDI_TILE_GROUPS_X] = (uchar)mask1;
 
+    const int num = num0 + num1;
 #if NNEDI_INTEL_SUBGROUP
     const int sgSum = sub_group_reduce_add(num);
     if (get_sub_group_local_id() == 0u) {
@@ -848,7 +948,7 @@ __kernel void kernel_nnedi_prescreen_cubic(
 #else
     candidateCount[tid] = num;
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (int stride = NNEDI_TILE_MASK_COUNT >> 1; stride > 0; stride >>= 1) {
+    for (int stride = NNEDI_PRE_THREADS >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) {
             candidateCount[tid] += candidateCount[tid + stride];
         }
@@ -859,30 +959,54 @@ __kernel void kernel_nnedi_prescreen_cubic(
     }
 #endif
 
-    if (num < 4 && valid) {
+    if (num0 < 4 && valid0) {
 #if NNEDI_BIT_DEPTH <= 8
-        const int4 upperOuterPixels = convert_int4(as_uchar4(refTile[ty + 0][tx + 2]));
-        const int4 upperInnerPixels = convert_int4(as_uchar4(refTile[ty + 1][tx + 2]));
-        const int4 lowerInnerPixels = convert_int4(as_uchar4(refTile[ty + 2][tx + 2]));
-        const int4 lowerOuterPixels = convert_int4(as_uchar4(refTile[ty + 3][tx + 2]));
         const int4 cubicInterpolatedPixels = nnedi_keys_cubic_fallback4(
-            upperOuterPixels, upperInnerPixels, lowerInnerPixels, lowerOuterPixels, valMin, valMax);
-        __global uchar *dstPixels = pDst + dstOffset + ybase * dstPitch + xpixel;
-        if (validLaneMask == 15) {
+            convert_int4(as_uchar4(c0)),
+            convert_int4(as_uchar4(c1)),
+            convert_int4(as_uchar4(c2)),
+            convert_int4(as_uchar4(c3)), valMin, valMax);
+        __global uchar *dstPixels = pDst + dstOffset + ybase0 * dstPitch + xpixel;
+        if (validLaneMask0 == 15) {
             vstore4(convert_uchar4(cubicInterpolatedPixels), 0, dstPixels);
         } else {
-            if (validLaneMask & 1) dstPixels[0] = (uchar)cubicInterpolatedPixels.x;
-            if (validLaneMask & 2) dstPixels[1] = (uchar)cubicInterpolatedPixels.y;
-            if (validLaneMask & 4) dstPixels[2] = (uchar)cubicInterpolatedPixels.z;
-            if (validLaneMask & 8) dstPixels[3] = (uchar)cubicInterpolatedPixels.w;
+            if (validLaneMask0 & 1) dstPixels[0] = (uchar)cubicInterpolatedPixels.x;
+            if (validLaneMask0 & 2) dstPixels[1] = (uchar)cubicInterpolatedPixels.y;
+            if (validLaneMask0 & 4) dstPixels[2] = (uchar)cubicInterpolatedPixels.z;
+            if (validLaneMask0 & 8) dstPixels[3] = (uchar)cubicInterpolatedPixels.w;
         }
 #else
         nnedi_prescreen_write_cubic4(
             pDst, dstPitch, dstOffset,
             pRef, refPitch, refOffset,
-            xbase, ybase, xpixel,
+            xbase, ybase0, xpixel,
             valMin, valMax,
-            validLaneMask);
+            validLaneMask0);
+#endif
+    }
+    if (num1 < 4 && valid1) {
+#if NNEDI_BIT_DEPTH <= 8
+        const int4 cubicInterpolatedPixels = nnedi_keys_cubic_fallback4(
+            convert_int4(as_uchar4(c1)),
+            convert_int4(as_uchar4(c2)),
+            convert_int4(as_uchar4(c3)),
+            convert_int4(as_uchar4(c4)), valMin, valMax);
+        __global uchar *dstPixels = pDst + dstOffset + ybase1 * dstPitch + xpixel;
+        if (validLaneMask1 == 15) {
+            vstore4(convert_uchar4(cubicInterpolatedPixels), 0, dstPixels);
+        } else {
+            if (validLaneMask1 & 1) dstPixels[0] = (uchar)cubicInterpolatedPixels.x;
+            if (validLaneMask1 & 2) dstPixels[1] = (uchar)cubicInterpolatedPixels.y;
+            if (validLaneMask1 & 4) dstPixels[2] = (uchar)cubicInterpolatedPixels.z;
+            if (validLaneMask1 & 8) dstPixels[3] = (uchar)cubicInterpolatedPixels.w;
+        }
+#else
+        nnedi_prescreen_write_cubic4(
+            pDst, dstPitch, dstOffset,
+            pRef, refPitch, refOffset,
+            xbase, ybase1, xpixel,
+            valMin, valMax,
+            validLaneMask1);
 #endif
     }
 }
