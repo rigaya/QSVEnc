@@ -73,6 +73,8 @@
 // spatial refineへ平坦判定を渡す間だけscore_primaryの上位bitを使用する。
 // export_sadが最終SADでscore_primaryを正規化するため外部表現には残らない。
 #define DEGRAIN_MOTION_SEARCH_FLAT_FLAG 0x80000000u
+// 2分割探索(init_hex6 -> refine8)で後段のsquare8を省略すべきブロックを示す一時フラグ。
+#define DEGRAIN_MOTION_SEARCH_DONE_FLAG 0x40000000u
 
 #ifndef DEGRAIN_PIXEL_BYTES
 #define DEGRAIN_PIXEL_BYTES 1
@@ -2980,6 +2982,233 @@ __kernel void kernel_degrain_mv_search_sgblock(
     }
 #endif
 }
+
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC && DEGRAIN_SEARCH_PARAM >= 2
+// Gen9等(128GRF環境)向け2分割探索の前半: flat判定 + 初期3候補 + hex6のみを実行する。
+// hex6とsquare8を別カーネルに分離してライブレジスタとインライン展開を抑え、レジスタスピルを大幅削減する。
+__attribute__((reqd_work_group_size(DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE, 1, 1)))
+#ifdef DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG
+__attribute__((intel_reqd_sub_group_size(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG)))
+#endif
+__kernel void kernel_degrain_mv_search_init_hex6_sgblock(
+    __global const uchar *sourcePlane,
+    __global const uchar *referencePlane,
+    __global const uchar *subpelPlanes,
+    const int subpelPlaneStride,
+    __global degrain_mv_internal_t *vectors,
+    const int pitch,
+    const int width,
+    const int height,
+    const int planeBase,
+    const int blockCount,
+    const int blocksX,
+    const int blocksY,
+    const int step) {
+    __local degrain_motion_search_search_context_t contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS];
+
+    const int subgroupId = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int block = (int)get_group_id(0) * (int)get_num_sub_groups() + subgroupId;
+    const int kernelWidth = degrain_motion_search_const_width(width);
+    const int kernelHeight = degrain_motion_search_const_height(height);
+    const int kernelBlocksX = degrain_motion_search_const_blocks_x(blocksX);
+    const int kernelBlocksY = degrain_motion_search_const_blocks_y(blocksY);
+    const int kernelStep = degrain_motion_search_const_step(step);
+    if (sourcePlane == 0 || referencePlane == 0 || kernelBlocksX <= 0 || kernelBlocksY <= 0 || block >= blockCount
+        || subgroupId >= DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS) {
+        return;
+    }
+    const int blockGridX = block % kernelBlocksX;
+    const int blockGridY = block / kernelBlocksX;
+    if (blockGridY >= kernelBlocksY) {
+        return;
+    }
+    __local degrain_motion_search_search_context_t *context = &contextAll[subgroupId];
+
+    const int sourceBaseX = blockGridX * kernelStep;
+    const int sourceBaseY = blockGridY * kernelStep;
+    uint4 s0, s1, s2, s3;
+    degrain_motion_search_sgblock_load_src_reg(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane, &s0, &s1, &s2, &s3);
+    const degrain_mv_internal_t initialSeed = vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)];
+    if (lane == 0) {
+        *context = degrain_motion_search_make_search_context(initialSeed, width, height, blockGridX, blockGridY, kernelStep);
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int isFlat = degrain_motion_search_sgblock_flat_reg(s0, s1, s2, s3);
+    const int numCand = isFlat ? 1 : 3;
+    int px0 = 0, py0 = 0, px1 = 0, py1 = 0;
+    uint sad0 = 0u, sad1 = 0u;
+    degrain_motion_search_candidate_cost_t best = degrain_motion_search_make_candidate_cost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+
+    // flat時のzero評価と初期3候補評価を1ループにまとめ、sad_regのインライン展開を1箇所に絞る。
+    __attribute__((opencl_unroll_hint(1)))
+    for (int c = 0; c < numCand; c++) {
+        int mx = 0;
+        int my = 0;
+        if (!isFlat) {
+            const degrain_motion_search_candidate_t cand = degrain_motion_search_load_base_candidate(vectors, context, c, planeBase, blockCount, block);
+            mx = cand.pos_x;
+            my = cand.pos_y;
+        }
+        uint sad;
+        if (c == 1 && mx == px0 && my == py0) {
+            sad = sad0;
+        } else if (c == 2 && mx == px0 && my == py0) {
+            sad = sad0;
+        } else if (c == 2 && mx == px1 && my == py1) {
+            sad = sad1;
+        } else {
+            sad = degrain_motion_search_sgblock_sad_reg(
+                s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+                blockGridX, blockGridY, kernelStep, mx, my, lane);
+        }
+        if (c == 0) {
+            px0 = mx; py0 = my; sad0 = sad;
+        } else if (c == 1) {
+            px1 = mx; py1 = my; sad1 = sad;
+        }
+        if (isFlat) {
+            best.pos_x = 0;
+            best.pos_y = 0;
+            best.sad_metric = sad;
+            best.score_primary = sad | DEGRAIN_MOTION_SEARCH_DONE_FLAG;
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+            best.score_primary |= DEGRAIN_MOTION_SEARCH_FLAT_FLAG;
+#endif
+        } else {
+            const degrain_motion_search_candidate_cost_t cc = degrain_motion_search_make_candidate_cost(
+                mx, my, sad, sad + degrain_motion_search_scaled_sad_penalty(sad, degrain_motion_search_initial_cost_scale(c)));
+            if (c == 0 || degrain_motion_search_candidate_cost_prefers(cc, best)) {
+                best = cc;
+            }
+        }
+    }
+
+    if (isFlat) {
+        if (lane == 0) {
+            vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
+                degrain_motion_search_candidate_cost_to_saved_vector(best);
+        }
+        return;
+    }
+
+#if DEGRAIN_MOTION_SEARCH_EARLY_SAD_THRESHOLD >= 0
+    const int skipFullSearch = (DEGRAIN_MOTION_SEARCH_EARLY_SAD_THRESHOLD == 0)
+        ? (best.sad_metric == 0u)
+        : (best.sad_metric < (uint)DEGRAIN_MOTION_SEARCH_EARLY_SAD_THRESHOLD);
+#else
+    const int skipFullSearch = 0;
+#endif
+    if (skipFullSearch) {
+        best.score_primary = best.sad_metric | DEGRAIN_MOTION_SEARCH_DONE_FLAG;
+        if (lane == 0) {
+            vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
+                degrain_motion_search_candidate_cost_to_saved_vector(best);
+        }
+        return;
+    }
+
+    best = degrain_motion_search_sgblock_refine_reg(
+        s0, s1, s2, s3, referencePlane, context, best, 6, pitch, kernelWidth, kernelHeight,
+        blockGridX, blockGridY, kernelStep, lane);
+    if (lane == 0) {
+        vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] =
+            degrain_motion_search_candidate_cost_to_saved_vector(best);
+    }
+}
+
+// Gen9等向け2分割探索の後半: square8のみを実行し、writeToFinal=1ならvectorsFinalへ直接書き出す。
+// DONE_FLAG付きのflat/早期終了ブロックはソースをロードせず即座に確定値を書き出す。
+__attribute__((reqd_work_group_size(DEGRAIN_MOTION_SEARCH_SGBLOCK_LOCAL_SIZE, 1, 1)))
+#ifdef DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG
+__attribute__((intel_reqd_sub_group_size(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG)))
+#endif
+__kernel void kernel_degrain_mv_search_refine8_sgblock(
+    __global const uchar *sourcePlane,
+    __global const uchar *referencePlane,
+    __global const uchar *subpelPlanes,
+    const int subpelPlaneStride,
+    __global degrain_mv_internal_t *vectors,
+    __global const degrain_mv_internal_t *vectorsPrev,
+    __global degrain_mv_internal_t *vectorsFinal,
+    const int pitch,
+    const int width,
+    const int height,
+    const int planeBase,
+    const int finalBase,
+    const int blockCount,
+    const int blocksX,
+    const int blocksY,
+    const int step,
+    const int writeToFinal) {
+    __local degrain_motion_search_search_context_t contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS];
+
+    const int subgroupId = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int block = (int)get_group_id(0) * (int)get_num_sub_groups() + subgroupId;
+    const int kernelWidth = degrain_motion_search_const_width(width);
+    const int kernelHeight = degrain_motion_search_const_height(height);
+    const int kernelBlocksX = degrain_motion_search_const_blocks_x(blocksX);
+    const int kernelBlocksY = degrain_motion_search_const_blocks_y(blocksY);
+    const int kernelStep = degrain_motion_search_const_step(step);
+    if (sourcePlane == 0 || referencePlane == 0 || kernelBlocksX <= 0 || kernelBlocksY <= 0 || block >= blockCount
+        || subgroupId >= DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS) {
+        return;
+    }
+    const int blockGridX = block % kernelBlocksX;
+    const int blockGridY = block / kernelBlocksX;
+    if (blockGridY >= kernelBlocksY) {
+        return;
+    }
+
+    const int curIdx = degrain_motion_search_vec_current_index(planeBase, blockCount, block);
+    const degrain_motion_search_saved_vector_t baseVector = vectors[curIdx];
+    if ((baseVector.score_primary & DEGRAIN_MOTION_SEARCH_DONE_FLAG) != 0u) {
+        if (lane == 0) {
+            degrain_motion_search_saved_vector_t outVec = baseVector;
+            outVec.score_primary &= ~DEGRAIN_MOTION_SEARCH_DONE_FLAG;
+            if (writeToFinal) {
+                vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] = outVec;
+            } else {
+                vectors[curIdx] = outVec;
+            }
+        }
+        return;
+    }
+
+    __local degrain_motion_search_search_context_t *context = &contextAll[subgroupId];
+    const int sourceBaseX = blockGridX * kernelStep;
+    const int sourceBaseY = blockGridY * kernelStep;
+    uint4 s0, s1, s2, s3;
+    degrain_motion_search_sgblock_load_src_reg(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane, &s0, &s1, &s2, &s3);
+    const degrain_mv_internal_t initialSeed =
+        vectorsPrev[degrain_motion_search_vec_prev_index(planeBase, blockCount, block)];
+    if (lane == 0) {
+        *context = degrain_motion_search_make_search_context(initialSeed, width, height, blockGridX, blockGridY, kernelStep);
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+    degrain_motion_search_candidate_cost_t best;
+    best.pos_x = baseVector.pos_x;
+    best.pos_y = baseVector.pos_y;
+    best.sad_metric = baseVector.sad_metric;
+    best.score_primary = baseVector.score_primary;
+
+    best = degrain_motion_search_sgblock_refine_reg(
+        s0, s1, s2, s3, referencePlane, context, best, 8, pitch, kernelWidth, kernelHeight,
+        blockGridX, blockGridY, kernelStep, lane);
+    best.score_primary = best.sad_metric;
+    if (lane == 0) {
+        const degrain_motion_search_saved_vector_t outVec = degrain_motion_search_candidate_cost_to_saved_vector(best);
+        if (writeToFinal) {
+            vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] = outVec;
+        } else {
+            vectors[curIdx] = outVec;
+        }
+    }
+}
+#endif
 
 // 1 subgroup = 1 block で spatial refine を行う版 (kernel_degrain_mv_spatial_refine とビット一致)。
 // 256スレッド×約18回workgroup barrierの旧経路を置き換え、barrier 0回 + 16byte整列uint4ロードで処理する。

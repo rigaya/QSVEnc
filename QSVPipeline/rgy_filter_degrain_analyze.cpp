@@ -519,11 +519,11 @@ RGY_ERR RGYFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<RGYFilterPa
             if (reqdSubgroupSize > 0) {
                 sgblockOptions += strsprintf("%s%d", DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION, reqdSubgroupSize);
             }
-            // Gen9/Gen11等の128GRF環境ではshort4事前展開が大きなレジスタスピルを招くため、
-            // uint4シフトベースの軽量refine経路を選択する。
+            // Gen9/Gen11等の128GRF環境ではhex6+square8の1カーネル融合が大きなレジスタスピルを招くため、
+            // 2カーネル分割(init_hex6 + refine8)を選択してスピルを抑える。
             const auto devInfo = RGYOpenCLDevice(m_cl->queue().devid()).info();
             if (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12) {
-                sgblockOptions += " -D DEGRAIN_MOTION_SEARCH_SGBLOCK_COMPACT_REFINE=1";
+                sgblockOptions += " -D DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1";
             }
         }
         for (auto *options : { &motionSearchWorkspace.buildOptionsLevel0, &motionSearchWorkspace.buildOptionsLevel1 }) {
@@ -1611,29 +1611,85 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         RGYOpenCLEvent searchLevel1Event;
         profileStepStart = profileNow();
         std::vector<RGYOpenCLEvent> searchLevel1Wait = { seedLevel1Event, downsampleEvents[0], downsampleEvents[dir + 1] };
-        err = programL1->kernel(sgblockL1 > 0 ? "kernel_degrain_mv_search_sgblock" : "kernel_degrain_mv_search_parallel").config(
-            queue, sgblockL1 > 0 ? sgblockLocal : searchLocal1, sgblockL1 > 0 ? sgblockGlobal(blockCount1, sgblockL1) : searchGlobal1,
-            searchLevel1Wait, &searchLevel1Event).launch(
-                level1Planes[0]->mem(),
-                level1Planes[dir + 1]->mem(),
-                useSubpelPlanes ? ws.subpelLevel1->mem() : level1Planes[dir + 1]->mem(),
-                useSubpelPlanes ? subpelL1Stride : 0,
-                ws.level1.vectors->mem(),
-                m_analysis.lumaLevel1Pitch,
-                m_analysis.lumaLevel1Width,
-                m_analysis.lumaLevel1Height,
-                planeBase1,
-                blockCount1,
-                m_analysis.layoutLevel1.blocksX,
-                m_analysis.layoutLevel1.blocksY,
-                m_analysis.layoutLevel1.step);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level1 search stub: %s.\n"), get_err_mes(err));
-            return err;
+        const int level1SpatialRefineCount = spatialRefineCount(1);
+        const bool useSplitSearchL1 = (sgblockL1 > 0)
+            && (ws.buildOptionsLevel1.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1") != std::string::npos)
+            && (prm->degrain.searchParam >= 2)
+            && (prm->degrain.pel <= 1)
+            && (m_analysis.layoutLevel1.blockSize == 32);
+        bool level1WroteFinal = false;
+        if (useSplitSearchL1) {
+            RGYOpenCLEvent initHex6Event;
+            err = programL1->kernel("kernel_degrain_mv_search_init_hex6_sgblock").config(
+                queue, sgblockLocal, sgblockGlobal(blockCount1, sgblockL1),
+                searchLevel1Wait, &initHex6Event).launch(
+                    level1Planes[0]->mem(),
+                    level1Planes[dir + 1]->mem(),
+                    useSubpelPlanes ? ws.subpelLevel1->mem() : level1Planes[dir + 1]->mem(),
+                    useSubpelPlanes ? subpelL1Stride : 0,
+                    ws.level1.vectors->mem(),
+                    m_analysis.lumaLevel1Pitch,
+                    m_analysis.lumaLevel1Width,
+                    m_analysis.lumaLevel1Height,
+                    planeBase1,
+                    blockCount1,
+                    m_analysis.layoutLevel1.blocksX,
+                    m_analysis.layoutLevel1.blocksY,
+                    m_analysis.layoutLevel1.step);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level1 init_hex6: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            const int writeToFinal1 = (level1SpatialRefineCount <= 0) ? 1 : 0;
+            err = programL1->kernel("kernel_degrain_mv_search_refine8_sgblock").config(
+                queue, sgblockLocal, sgblockGlobal(blockCount1, sgblockL1),
+                { initHex6Event }, &searchLevel1Event).launch(
+                    level1Planes[0]->mem(),
+                    level1Planes[dir + 1]->mem(),
+                    useSubpelPlanes ? ws.subpelLevel1->mem() : level1Planes[dir + 1]->mem(),
+                    useSubpelPlanes ? subpelL1Stride : 0,
+                    ws.level1.vectors->mem(),
+                    ws.level1.vectorsPrev->mem(),
+                    ws.level1.vectorsFinal->mem(),
+                    m_analysis.lumaLevel1Pitch,
+                    m_analysis.lumaLevel1Width,
+                    m_analysis.lumaLevel1Height,
+                    planeBase1,
+                    blockBase1,
+                    blockCount1,
+                    m_analysis.layoutLevel1.blocksX,
+                    m_analysis.layoutLevel1.blocksY,
+                    m_analysis.layoutLevel1.step,
+                    writeToFinal1);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level1 refine8: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            level1WroteFinal = (writeToFinal1 != 0);
+        } else {
+            err = programL1->kernel(sgblockL1 > 0 ? "kernel_degrain_mv_search_sgblock" : "kernel_degrain_mv_search_parallel").config(
+                queue, sgblockL1 > 0 ? sgblockLocal : searchLocal1, sgblockL1 > 0 ? sgblockGlobal(blockCount1, sgblockL1) : searchGlobal1,
+                searchLevel1Wait, &searchLevel1Event).launch(
+                    level1Planes[0]->mem(),
+                    level1Planes[dir + 1]->mem(),
+                    useSubpelPlanes ? ws.subpelLevel1->mem() : level1Planes[dir + 1]->mem(),
+                    useSubpelPlanes ? subpelL1Stride : 0,
+                    ws.level1.vectors->mem(),
+                    m_analysis.lumaLevel1Pitch,
+                    m_analysis.lumaLevel1Width,
+                    m_analysis.lumaLevel1Height,
+                    planeBase1,
+                    blockCount1,
+                    m_analysis.layoutLevel1.blocksX,
+                    m_analysis.layoutLevel1.blocksY,
+                    m_analysis.layoutLevel1.step);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level1 search stub: %s.\n"), get_err_mes(err));
+                return err;
+            }
         }
         RGYOpenCLEvent level1VectorReadyEvent = searchLevel1Event;
-        const int level1SpatialRefineCount = spatialRefineCount(1);
-        if (level1SpatialRefineCount <= 0) {
+        if (level1SpatialRefineCount <= 0 && !level1WroteFinal) {
             RGYOpenCLEvent copyEvent;
             err = copyMotionSearchVectors(ws.level1.vectors.get(), (size_t)planeBase1 + vectorSentinelCount,
                 ws.level1.vectorsFinal.get(), (size_t)blockBase1, blockCount1, { level1VectorReadyEvent },
@@ -1753,29 +1809,85 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
 
         RGYOpenCLEvent searchLevel0Event;
         profileStepStart = profileNow();
-        err = programL0->kernel(sgblockL0 > 0 ? "kernel_degrain_mv_search_sgblock" : "kernel_degrain_mv_search_parallel").config(
-            queue, sgblockL0 > 0 ? sgblockLocal : searchLocal0, sgblockL0 > 0 ? sgblockGlobal(blockCount0, sgblockL0) : searchGlobal0,
-            { interpolateEvent }, &searchLevel0Event).launch(
-                planeMem(planeCur),
-                planeMem(refPlanes[dir]),
-                useSubpelPlanes ? ws.subpelLevel0->mem() : planeMem(refPlanes[dir]),
-                useSubpelPlanes ? subpelL0Stride : 0,
-                ws.level0.vectors->mem(),
-                planeCur.pitch[0],
-                planeCur.width,
-                planeCur.height,
-                planeBase0,
-                blockCount0,
-                m_analysis.layout.blocksX,
-                m_analysis.layout.blocksY,
-                m_analysis.layout.step);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level0 search stub: %s.\n"), get_err_mes(err));
-            return err;
+        const int level0SpatialRefineCount = spatialRefineCount(0);
+        const bool useSplitSearchL0 = (sgblockL0 > 0)
+            && (ws.buildOptionsLevel0.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1") != std::string::npos)
+            && (prm->degrain.searchParam >= 2)
+            && (prm->degrain.pel <= 1)
+            && (m_analysis.layout.blockSize == 32);
+        bool level0WroteFinal = false;
+        if (useSplitSearchL0) {
+            RGYOpenCLEvent initHex6Event;
+            err = programL0->kernel("kernel_degrain_mv_search_init_hex6_sgblock").config(
+                queue, sgblockLocal, sgblockGlobal(blockCount0, sgblockL0),
+                { interpolateEvent }, &initHex6Event).launch(
+                    planeMem(planeCur),
+                    planeMem(refPlanes[dir]),
+                    useSubpelPlanes ? ws.subpelLevel0->mem() : planeMem(refPlanes[dir]),
+                    useSubpelPlanes ? subpelL0Stride : 0,
+                    ws.level0.vectors->mem(),
+                    planeCur.pitch[0],
+                    planeCur.width,
+                    planeCur.height,
+                    planeBase0,
+                    blockCount0,
+                    m_analysis.layout.blocksX,
+                    m_analysis.layout.blocksY,
+                    m_analysis.layout.step);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level0 init_hex6: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            const int writeToFinal0 = (level0SpatialRefineCount <= 0) ? 1 : 0;
+            err = programL0->kernel("kernel_degrain_mv_search_refine8_sgblock").config(
+                queue, sgblockLocal, sgblockGlobal(blockCount0, sgblockL0),
+                { initHex6Event }, &searchLevel0Event).launch(
+                    planeMem(planeCur),
+                    planeMem(refPlanes[dir]),
+                    useSubpelPlanes ? ws.subpelLevel0->mem() : planeMem(refPlanes[dir]),
+                    useSubpelPlanes ? subpelL0Stride : 0,
+                    ws.level0.vectors->mem(),
+                    ws.level0.vectorsPrev->mem(),
+                    ws.level0.vectorsFinal->mem(),
+                    planeCur.pitch[0],
+                    planeCur.width,
+                    planeCur.height,
+                    planeBase0,
+                    blockBase0,
+                    blockCount0,
+                    m_analysis.layout.blocksX,
+                    m_analysis.layout.blocksY,
+                    m_analysis.layout.step,
+                    writeToFinal0);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level0 refine8: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            level0WroteFinal = (writeToFinal0 != 0);
+        } else {
+            err = programL0->kernel(sgblockL0 > 0 ? "kernel_degrain_mv_search_sgblock" : "kernel_degrain_mv_search_parallel").config(
+                queue, sgblockL0 > 0 ? sgblockLocal : searchLocal0, sgblockL0 > 0 ? sgblockGlobal(blockCount0, sgblockL0) : searchGlobal0,
+                { interpolateEvent }, &searchLevel0Event).launch(
+                    planeMem(planeCur),
+                    planeMem(refPlanes[dir]),
+                    useSubpelPlanes ? ws.subpelLevel0->mem() : planeMem(refPlanes[dir]),
+                    useSubpelPlanes ? subpelL0Stride : 0,
+                    ws.level0.vectors->mem(),
+                    planeCur.pitch[0],
+                    planeCur.width,
+                    planeCur.height,
+                    planeBase0,
+                    blockCount0,
+                    m_analysis.layout.blocksX,
+                    m_analysis.layout.blocksY,
+                    m_analysis.layout.step);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level0 search stub: %s.\n"), get_err_mes(err));
+                return err;
+            }
         }
         RGYOpenCLEvent level0VectorReadyEvent = searchLevel0Event;
-        const int level0SpatialRefineCount = spatialRefineCount(0);
-        if (level0SpatialRefineCount <= 0) {
+        if (level0SpatialRefineCount <= 0 && !level0WroteFinal) {
             RGYOpenCLEvent copyEvent;
             err = copyMotionSearchVectors(ws.level0.vectors.get(), (size_t)planeBase0 + vectorSentinelCount,
                 ws.level0.vectorsFinal.get(), (size_t)blockBase0, blockCount0, { level0VectorReadyEvent },
