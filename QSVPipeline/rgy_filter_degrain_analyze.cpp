@@ -521,12 +521,13 @@ RGY_ERR RGYFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<RGYFilterPa
                 sgblockExtraOptions += strsprintf("%s%d", DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION, reqdSubgroupSize);
             }
             // Gen9/Gen11等の128GRF環境ではhex6+square8の1カーネル融合が大きなレジスタスピルを招くため、
-            // 2カーネル分割(init_hex6 + refine8)を選択し、さらにWG内ブロック間待ちを抑えるためL0=32/L1=16とする。
+            // 2カーネル分割(init_hex6 + refine8)を選択し、さらに早期終了によるWG内ブロック間待ちを
+            // 完全に解消するため1WG=1ブロック(L0=16/L1=16)とする。
             const auto devInfo = RGYOpenCLDevice(m_cl->queue().devid()).info();
             if (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12) {
                 sgblockExtraOptions += " -D DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1";
                 if (reqdSubgroupSize == 16) {
-                    sgblockLocalSizeL0 = 32;
+                    sgblockLocalSizeL0 = 16;
                     sgblockLocalSizeL1 = 16;
                 }
             }
