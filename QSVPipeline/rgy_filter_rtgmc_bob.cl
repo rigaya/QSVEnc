@@ -185,40 +185,35 @@ static inline uint rtgmc_bob_interp_u4(
     return as_uint(convert_uchar4(clamp(val, (int4)0, (int4)255)));
 }
 
-// YV12 8bit向け3プレーン融合・ペア2行x16画素(uint4) bobカーネル:
-// 1スレッドがコピー行と補間行のペア2行 x 横16画素 (計32画素) を一括処理し、
-// コピー行のソース読込を補間行タップと共有しつつ、Y/U/Vの3起動を1起動へ統合する。
-__attribute__((reqd_work_group_size(rtgmc_bob_block_x, rtgmc_bob_block_y, 1)))
-__kernel void kernel_rtgmc_bob_420_u8x16(
-    __global uchar *restrict dstY, __global uchar *restrict dstU, __global uchar *restrict dstV,
-    const int dstPitchY, const int dstPitchUV,
-    const __global uchar *restrict srcY, const __global uchar *restrict srcU, const __global uchar *restrict srcV,
-    const int srcPitchY, const int srcPitchUV,
-    const int widthY16,
-    const int heightY,
-    const int preservedParity,
-    const int phaseQuarter
+static inline uint rtgmc_bob_interp_half_u4(
+    const uint p0, const uint p1, const uint p2, const uint p3
 ) {
-    const int x = (int)get_global_id(0);
-    const int y = (int)get_global_id(1);
-    const int pairHY = heightY >> 1;
-    const int pairHUV = heightY >> 2;
-    if (x >= widthY16 || y >= pairHY + pairHUV) {
-        return;
-    }
+    // 内部行のCatmull-Rom (b=0, c=0.5, x=-1.5,-0.5,+0.5,+1.5) の重みは厳密に (-1, 9, 9, -1)/16。
+    // 8bit画素では分子が [-502, 4598] に収まるためshort4整数演算でfloat除算版とbit-exactに一致する。
+    const short4 s0 = convert_short4(as_uchar4(p0));
+    const short4 s1 = convert_short4(as_uchar4(p1));
+    const short4 s2 = convert_short4(as_uchar4(p2));
+    const short4 s3 = convert_short4(as_uchar4(p3));
+    const short4 val = ((s1 + s2) * (short4)9 - (s0 + s3) + (short4)8) >> (short4)4;
+    return as_uint(convert_uchar4(clamp(val, (short4)0, (short4)255)));
+}
 
-    const int chroma = (y >= pairHY);
-    const int halfW16 = widthY16 >> 1;
-    const int isV = chroma && (x >= halfW16);
-    const int col = isV ? (x - halfW16) : x;
-    const int yPair = chroma ? (y - pairHY) : y;
-    const int planeH = chroma ? (heightY >> 1) : heightY;
+static inline uint4 rtgmc_bob_interp_half_u16(
+    const uint4 r0, const uint4 r1, const uint4 r2, const uint4 r3
+) {
+    return (uint4)(
+        rtgmc_bob_interp_half_u4(r0.x, r1.x, r2.x, r3.x),
+        rtgmc_bob_interp_half_u4(r0.y, r1.y, r2.y, r3.y),
+        rtgmc_bob_interp_half_u4(r0.z, r1.z, r2.z, r3.z),
+        rtgmc_bob_interp_half_u4(r0.w, r1.w, r2.w, r3.w));
+}
 
-    __global uchar *pDst = chroma ? (isV ? dstV : dstU) : dstY;
-    const __global uchar *pSrc = chroma ? (isV ? srcV : srcU) : srcY;
-    const int dstPitch = chroma ? dstPitchUV : dstPitchY;
-    const int srcPitch = chroma ? srcPitchUV : srcPitchY;
-
+static inline void rtgmc_bob_process_pair_general(
+    __global uchar *restrict pDst, const int dstPitch,
+    const __global uchar *restrict pSrc, const int srcPitch,
+    const int col, const int yPair, const int planeH,
+    const int preservedParity, const int phaseQuarter
+) {
     const int copyY = (yPair << 1) + preservedParity;
     const int interpY = (yPair << 1) + (1 - preservedParity);
 
@@ -260,5 +255,73 @@ __kernel void kernel_rtgmc_bob_420_u8x16(
         rtgmc_bob_interp_u4(r0.z, r1.z, r2.z, r3.z, w0, w1, w2, w3, weightSum),
         rtgmc_bob_interp_u4(r0.w, r1.w, r2.w, r3.w, w0, w1, w2, w3, weightSum));
     ((__global uint4 *)(pDst + interpY * dstPitch))[col] = outVal;
+}
+
+// YV12 8bit向け3プレーン融合・縦2ペア(4行)x16画素(uint4) bobカーネル:
+// 1スレッドが縦に隣接する2ペア(コピー2行+補間2行=計64画素)を一括処理する。
+// 内部行では5回のソース行ロードを両補間行とコピー行で共有し、定数重み(-1,9,9,-1)/16をshort4整数で計算する。
+__attribute__((reqd_work_group_size(16, 8, 1)))
+__kernel void kernel_rtgmc_bob_420_u8x16(
+    __global uchar *restrict dstY, __global uchar *restrict dstU, __global uchar *restrict dstV,
+    const int dstPitchY, const int dstPitchUV,
+    const __global uchar *restrict srcY, const __global uchar *restrict srcU, const __global uchar *restrict srcV,
+    const int srcPitchY, const int srcPitchUV,
+    const int widthY16,
+    const int heightY,
+    const int preservedParity,
+    const int phaseQuarter
+) {
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    const int pairHY = heightY >> 1;
+    const int pairHUV = heightY >> 2;
+    const int pair2HY = (pairHY + 1) >> 1;
+    const int pair2HUV = (pairHUV + 1) >> 1;
+    if (x >= widthY16 || y >= pair2HY + pair2HUV) {
+        return;
+    }
+
+    const int chroma = (y >= pair2HY);
+    const int halfW16 = widthY16 >> 1;
+    const int isV = chroma && (x >= halfW16);
+    const int col = isV ? (x - halfW16) : x;
+    const int yPair0 = (chroma ? (y - pair2HY) : y) << 1;
+    const int yPair1 = yPair0 + 1;
+    const int pairH = chroma ? pairHUV : pairHY;
+    const int planeH = chroma ? (heightY >> 1) : heightY;
+
+    __global uchar *pDst = chroma ? (isV ? dstV : dstU) : dstY;
+    const __global uchar *pSrc = chroma ? (isV ? srcV : srcU) : srcY;
+    const int dstPitch = chroma ? dstPitchUV : dstPitchY;
+    const int srcPitch = chroma ? srcPitchUV : srcPitchY;
+
+    const int sourceHeight = (planeH + 1 - preservedParity) >> 1;
+    const int baseField = yPair0 - 1 - preservedParity;
+    const int isStdPhase = (preservedParity == 0 && phaseQuarter == 1)
+        || (preservedParity == 1 && phaseQuarter == -1);
+    if (isStdPhase && yPair1 < pairH && baseField >= 0 && baseField + 4 < sourceHeight) {
+        const int row0 = preservedParity + (baseField + 0) * 2;
+        const uint4 r0 = ((const __global uint4 *)(pSrc + (row0 + 0) * srcPitch))[col];
+        const uint4 r1 = ((const __global uint4 *)(pSrc + (row0 + 2) * srcPitch))[col];
+        const uint4 r2 = ((const __global uint4 *)(pSrc + (row0 + 4) * srcPitch))[col];
+        const uint4 r3 = ((const __global uint4 *)(pSrc + (row0 + 6) * srcPitch))[col];
+        const uint4 r4 = ((const __global uint4 *)(pSrc + (row0 + 8) * srcPitch))[col];
+
+        const int copyY0 = (yPair0 << 1) + preservedParity;
+        const int interpY0 = (yPair0 << 1) + (1 - preservedParity);
+        const int copyY1 = copyY0 + 2;
+        const int interpY1 = interpY0 + 2;
+
+        ((__global uint4 *)(pDst + copyY0 * dstPitch))[col] = (preservedParity == 0) ? r1 : r2;
+        ((__global uint4 *)(pDst + interpY0 * dstPitch))[col] = rtgmc_bob_interp_half_u16(r0, r1, r2, r3);
+        ((__global uint4 *)(pDst + copyY1 * dstPitch))[col] = (preservedParity == 0) ? r2 : r3;
+        ((__global uint4 *)(pDst + interpY1 * dstPitch))[col] = rtgmc_bob_interp_half_u16(r1, r2, r3, r4);
+        return;
+    }
+
+    rtgmc_bob_process_pair_general(pDst, dstPitch, pSrc, srcPitch, col, yPair0, planeH, preservedParity, phaseQuarter);
+    if (yPair1 < pairH) {
+        rtgmc_bob_process_pair_general(pDst, dstPitch, pSrc, srcPitch, col, yPair1, planeH, preservedParity, phaseQuarter);
+    }
 }
 #endif

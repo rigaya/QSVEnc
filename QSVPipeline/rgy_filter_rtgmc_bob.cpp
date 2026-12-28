@@ -161,9 +161,10 @@ RGY_ERR RGYFilterRtgmcBob::processFrame(RGYFrameInfo *pOutputFrame, const RGYFra
             && ((dstY.pitch[0] | dstU.pitch[0] | srcY.pitch[0] | srcU.pitch[0]) & 15) == 0;
         if (canBob420) {
             const int widthY16 = dstY.width >> 4;
-            const int totalPairH = (dstY.height >> 1) + (dstU.height >> 1);
-            RGYWorkSize local(RTGMC_BOB_BLOCK_X, RTGMC_BOB_BLOCK_Y);
-            RGYWorkSize global(widthY16, totalPairH);
+            const int pair2HY = ((dstY.height >> 1) + 1) >> 1;
+            const int pair2HUV = ((dstU.height >> 1) + 1) >> 1;
+            RGYWorkSize local(16, 8);
+            RGYWorkSize global(widthY16, pair2HY + pair2HUV);
             auto err = m_rtgmcBob.get()->kernel("kernel_rtgmc_bob_420_u8x16").config(queue, local, global, wait_events, event).launch(
                 (cl_mem)dstY.ptr[0], (cl_mem)dstU.ptr[0], (cl_mem)dstV.ptr[0],
                 dstY.pitch[0], dstU.pitch[0],
