@@ -636,9 +636,10 @@ static inline void kfm_ucf_preprocess(
 }
 
 // 8bit 平面向け分離4画素並列高速パス:
-// 1) 64スレッド x 4列 = 256列 (出力240列 + 左右halo最大16列) を1パスで4B整列uintロード
+// 1) 64スレッド x 4列 = 256列 (出力240列 + 左右halo最大16列) を1行ずつストリーミングで4B整列uintロードし、
+//    sample[12]/origTileを廃止してライブレジスタとSLM(2,208B->1,168B)を大幅削減
 // 2) coeffV(36 float)をSLMへ1度だけキャッシュし、36回のグローバル再読込を排除
-// 3) H段では4列分のSLM参照を12列で共有しつつcoeffHをfloat4一括ロードして4行で共有、出力は4B一括ストア
+// 3) H段では4列分のfloat4スライディング窓(c0..c3)でuchar->float変換を144回->48回(1/3)へ削減し、出力は4B一括ストア
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void kernel_kfm_ucf_preprocess_fast8(
     __global uchar *dst, const int dstPitch,
@@ -650,7 +651,6 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
     const int nmin, const int range) {
 #if bit_depth == 8
     __local uint tile[256];
-    __local uint origTile[256];
     __local float lCoeffV[36];
     const int lane = (int)get_local_id(0);
     const int baseX = (int)get_group_id(0) * 240;
@@ -662,8 +662,6 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
     const int alignedOrigin = max(origin & ~3, 0);
     const int begin0 = offsetV[y];
     const int fastV = (y + 3 < height && offsetV[y + 3] == begin0 + 3);
-    const int origOff = baseX - alignedOrigin;
-    const int canUseOrigTile = fastV && (begin0 + 4 == y) && (origOff >= 0) && (origOff + 239 < 256) && (alignedOrigin + origOff + 239 < width);
 
     if (fastV && lane < 36) {
         lCoeffV[lane] = coeffV[y * 9 + lane];
@@ -672,16 +670,17 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
 
     const int colBase = alignedOrigin + lane * 4;
     if (fastV) {
-        uchar4 raw[12];
-        float4 sample[12];
+        float4 v0 = (float4)0.0f, v1 = (float4)0.0f, v2 = (float4)0.0f, v3 = (float4)0.0f;
         const int alignedLoad = (colBase + 3 < width) && (((srcPitch | srcXOffset) & 3) == 0);
         if (alignedLoad) {
             const int sx = colBase + srcXOffset;
             #pragma unroll
             for (int i = 0; i < 12; i++) {
-                const uchar4 px = as_uchar4(*(const __global uint *)(src + ((begin0 + i) * srcYStep + srcYOffset) * srcPitch + sx));
-                raw[i] = px;
-                sample[i] = convert_float4(px);
+                const float4 px = convert_float4(as_uchar4(*(const __global uint *)(src + ((begin0 + i) * srcYStep + srcYOffset) * srcPitch + sx)));
+                if (i < 9)               v0 = fma(px, (float4)lCoeffV[ 0 + i    ], v0);
+                if (i >= 1 && i < 10)    v1 = fma(px, (float4)lCoeffV[ 9 + i - 1], v1);
+                if (i >= 2 && i < 11)    v2 = fma(px, (float4)lCoeffV[18 + i - 2], v2);
+                if (i >= 3)              v3 = fma(px, (float4)lCoeffV[27 + i - 3], v3);
             }
         } else {
             const int sx0 = min(width - 1, colBase + 0) + srcXOffset;
@@ -691,24 +690,12 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
             #pragma unroll
             for (int i = 0; i < 12; i++) {
                 const __global uchar *rowPtr = src + ((begin0 + i) * srcYStep + srcYOffset) * srcPitch;
-                const uchar4 px = (uchar4)(rowPtr[sx0], rowPtr[sx1], rowPtr[sx2], rowPtr[sx3]);
-                raw[i] = px;
-                sample[i] = convert_float4(px);
+                const float4 px = convert_float4((uchar4)(rowPtr[sx0], rowPtr[sx1], rowPtr[sx2], rowPtr[sx3]));
+                if (i < 9)               v0 = fma(px, (float4)lCoeffV[ 0 + i    ], v0);
+                if (i >= 1 && i < 10)    v1 = fma(px, (float4)lCoeffV[ 9 + i - 1], v1);
+                if (i >= 2 && i < 11)    v2 = fma(px, (float4)lCoeffV[18 + i - 2], v2);
+                if (i >= 3)              v3 = fma(px, (float4)lCoeffV[27 + i - 3], v3);
             }
-        }
-        if (canUseOrigTile) {
-            origTile[lane * 4 + 0] = as_uint((uchar4)(raw[4].x, raw[5].x, raw[6].x, raw[7].x));
-            origTile[lane * 4 + 1] = as_uint((uchar4)(raw[4].y, raw[5].y, raw[6].y, raw[7].y));
-            origTile[lane * 4 + 2] = as_uint((uchar4)(raw[4].z, raw[5].z, raw[6].z, raw[7].z));
-            origTile[lane * 4 + 3] = as_uint((uchar4)(raw[4].w, raw[5].w, raw[6].w, raw[7].w));
-        }
-        float4 v0 = (float4)0.0f, v1 = (float4)0.0f, v2 = (float4)0.0f, v3 = (float4)0.0f;
-        #pragma unroll
-        for (int i = 0; i < 9; i++) {
-            v0 = fma(sample[0 + i], (float4)lCoeffV[0 + i], v0);
-            v1 = fma(sample[1 + i], (float4)lCoeffV[9 + i], v1);
-            v2 = fma(sample[2 + i], (float4)lCoeffV[18 + i], v2);
-            v3 = fma(sample[3 + i], (float4)lCoeffV[27 + i], v3);
         }
         const uchar4 u0 = convert_uchar4(convert_int4(clamp(v0, 0.0f, 255.0f) + 0.5f));
         const uchar4 u1 = convert_uchar4(convert_int4(clamp(v1, 0.0f, 255.0f) + 0.5f));
@@ -757,34 +744,32 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
     const int fastH = (x + 3 < width) && (y + 3 < height) && ((dstPitch & 3) == 0)
         && (offsetH[x + 3] == offsetH[x] + 3) && (start0 >= 0) && (start0 + 11 < 256);
     if (fastH) {
-        uchar4 t[12];
-        #pragma unroll
-        for (int j = 0; j < 12; j++) {
-            t[j] = as_uchar4(tile[start0 + j]);
-        }
+        // 4列分のfloat4スライディング窓により、uchar->float変換を9x16=144回から12x4=48回へ削減する。
+        float4 c0 = convert_float4(as_uchar4(tile[start0 + 0]));
+        float4 c1 = convert_float4(as_uchar4(tile[start0 + 1]));
+        float4 c2 = convert_float4(as_uchar4(tile[start0 + 2]));
         float4 sum0 = (float4)0.0f, sum1 = (float4)0.0f, sum2 = (float4)0.0f, sum3 = (float4)0.0f;
         #pragma unroll
         for (int i = 0; i < 9; i++) {
+            const float4 c3 = convert_float4(as_uchar4(tile[start0 + i + 3]));
             const float4 cH = vload4(0, coeffH + i * stride + x);
-            sum0 = fma((float4)((float)t[i + 0].x, (float)t[i + 1].x, (float)t[i + 2].x, (float)t[i + 3].x), cH, sum0);
-            sum1 = fma((float4)((float)t[i + 0].y, (float)t[i + 1].y, (float)t[i + 2].y, (float)t[i + 3].y), cH, sum1);
-            sum2 = fma((float4)((float)t[i + 0].z, (float)t[i + 1].z, (float)t[i + 2].z, (float)t[i + 3].z), cH, sum2);
-            sum3 = fma((float4)((float)t[i + 0].w, (float)t[i + 1].w, (float)t[i + 2].w, (float)t[i + 3].w), cH, sum3);
+            sum0 = fma((float4)(c0.x, c1.x, c2.x, c3.x), cH, sum0);
+            sum1 = fma((float4)(c0.y, c1.y, c2.y, c3.y), cH, sum1);
+            sum2 = fma((float4)(c0.z, c1.z, c2.z, c3.z), cH, sum2);
+            sum3 = fma((float4)(c0.w, c1.w, c2.w, c3.w), cH, sum3);
+            c0 = c1; c1 = c2; c2 = c3;
         }
         const int4 n0 = convert_int4(clamp(sum0, 0.0f, 255.0f) + 0.5f);
         const int4 n1 = convert_int4(clamp(sum1, 0.0f, 255.0f) + 0.5f);
         const int4 n2 = convert_int4(clamp(sum2, 0.0f, 255.0f) + 0.5f);
         const int4 n3 = convert_int4(clamp(sum3, 0.0f, 255.0f) + 0.5f);
         uchar4 o0, o1, o2, o3;
-        if (canUseOrigTile) {
-            const uchar4 c0 = as_uchar4(origTile[origOff + lane * 4 + 0]);
-            const uchar4 c1 = as_uchar4(origTile[origOff + lane * 4 + 1]);
-            const uchar4 c2 = as_uchar4(origTile[origOff + lane * 4 + 2]);
-            const uchar4 c3 = as_uchar4(origTile[origOff + lane * 4 + 3]);
-            o0 = (uchar4)(c0.x, c1.x, c2.x, c3.x);
-            o1 = (uchar4)(c0.y, c1.y, c2.y, c3.y);
-            o2 = (uchar4)(c0.z, c1.z, c2.z, c3.z);
-            o3 = (uchar4)(c0.w, c1.w, c2.w, c3.w);
+        if (((srcPitch | srcXOffset) & 3) == 0) {
+            const int sx = x + srcXOffset;
+            o0 = as_uchar4(*(const __global uint *)(src + ((y + 0) * srcYStep + srcYOffset) * srcPitch + sx));
+            o1 = as_uchar4(*(const __global uint *)(src + ((y + 1) * srcYStep + srcYOffset) * srcPitch + sx));
+            o2 = as_uchar4(*(const __global uint *)(src + ((y + 2) * srcYStep + srcYOffset) * srcPitch + sx));
+            o3 = as_uchar4(*(const __global uint *)(src + ((y + 3) * srcYStep + srcYOffset) * srcPitch + sx));
         } else {
             o0 = vload4(0, src + ((y + 0) * srcYStep + srcYOffset) * srcPitch + x + srcXOffset);
             o1 = vload4(0, src + ((y + 1) * srcYStep + srcYOffset) * srcPitch + x + srcXOffset);
@@ -812,13 +797,10 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
             sum = fma(convert_float4(as_uchar4(tile[start + i])), (float4)coeffH[i * stride + px], sum);
         }
         const int4 noise = convert_int4(clamp(sum, 0.0f, 255.0f) + 0.5f);
-        const uchar4 orig4 = canUseOrigTile ? as_uchar4(origTile[origOff + lane * 4 + c]) : (uchar4)0;
         #pragma unroll
         for (int r = 0; r < 4; r++) {
             if (y + r < height) {
-                const int original = canUseOrigTile
-                    ? (int)orig4[r]
-                    : (int)src[((y + r) * srcYStep + srcYOffset) * srcPitch + px + srcXOffset];
+                const int original = (int)src[((y + r) * srcYStep + srcYOffset) * srcPitch + px + srcXOffset];
                 dst[(y + r) * dstPitch + px] = (uchar)kfm_ucf_limiter((original - noise[r] + 256) >> 1, 128, 255, nmin, range);
             }
         }
