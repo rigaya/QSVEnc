@@ -519,6 +519,12 @@ RGY_ERR RGYFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<RGYFilterPa
             if (reqdSubgroupSize > 0) {
                 sgblockOptions += strsprintf("%s%d", DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION, reqdSubgroupSize);
             }
+            // Gen9/Gen11等の128GRF環境ではshort4事前展開が大きなレジスタスピルを招くため、
+            // uint4シフトベースの軽量refine経路を選択する。
+            const auto devInfo = RGYOpenCLDevice(m_cl->queue().devid()).info();
+            if (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12) {
+                sgblockOptions += " -D DEGRAIN_MOTION_SEARCH_SGBLOCK_COMPACT_REFINE=1";
+            }
         }
         for (auto *options : { &motionSearchWorkspace.buildOptionsLevel0, &motionSearchWorkspace.buildOptionsLevel1 }) {
             *options += sgblockOptions;

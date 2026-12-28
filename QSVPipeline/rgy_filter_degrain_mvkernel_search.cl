@@ -2300,6 +2300,9 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
 // 32x32(1024B)の8bitブロックをSIMD16で処理する際、1レーンあたり4行x16B(uint4 x 4本=64B)を
 // レジスタへ直接保持し、SLM 4KBとbarrier、およびループ内SLMロードをすべて排除して占有率を引き上げる。
 #define DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC 1
+#ifndef DEGRAIN_MOTION_SEARCH_SGBLOCK_COMPACT_REFINE
+#define DEGRAIN_MOTION_SEARCH_SGBLOCK_COMPACT_REFINE 0
+#endif
 
 static inline void degrain_motion_search_sgblock_load_src_reg(
     __global const uchar *sourcePlane,
@@ -2521,6 +2524,65 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
     const __global uchar *refBaseAligned = referencePlane + rowAlignedX4;
 
     uint a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u, a4 = 0u, a5 = 0u, a6 = 0u, a7 = 0u;
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK_COMPACT_REFINE
+    // Gen9等(128GRF環境)ではshort4の事前展開(c0..e3)が大幅なレジスタスピル(約5KB)を誘発するため、
+    // uint4シフト＋sad_u4形式でライブレジスタを半減させてスピルを抑える。
+    if (offsetCount == 6) {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int k = 0; k < 8; k++) {
+            const int ry = refBaseY + y0 - 2 + k;
+            uint4 w;
+            uint tail;
+            degrain_motion_search_sgblock_load_ref20(refBaseAligned + ry * pitch, bitShift, rShift, laneHalf, &w, &tail);
+            const uint4 rM1 = degrain_motion_search_sgblock_shift_r1(w, tail);
+            const uint4 rP1 = degrain_motion_search_sgblock_shift_r3(w, tail);
+            const int km4 = k & 3;
+            const uint4 sA = (km4 == 0) ? s0 : ((km4 == 1) ? s1 : ((km4 == 2) ? s2 : s3));
+            const uint dM1 = degrain_motion_search_sgblock_sad_u4(sA, rM1);
+            const uint dP1 = degrain_motion_search_sgblock_sad_u4(sA, rP1);
+            if (k < 4) {
+                a0 += dM1;
+                a1 += dP1;
+            } else {
+                a4 += dM1;
+                a5 += dP1;
+            }
+            if (k >= 2 && k < 6) {
+                const uint4 sB = (k == 2) ? s0 : ((k == 3) ? s1 : ((k == 4) ? s2 : s3));
+                const uint4 rP2 = (uint4)(w.y, w.z, w.w, tail);
+                a2 += degrain_motion_search_sgblock_sad_u4(sB, w);
+                a3 += degrain_motion_search_sgblock_sad_u4(sB, rP2);
+            }
+        }
+    } else {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int k = 0; k < 6; k++) {
+            const int ry = refBaseY + y0 - 1 + k;
+            uint4 w;
+            uint tail;
+            degrain_motion_search_sgblock_load_ref20(refBaseAligned + ry * pitch, bitShift, rShift, laneHalf, &w, &tail);
+            const uint4 r0 = degrain_motion_search_sgblock_shift_r1(w, tail);
+            const uint4 rP1 = degrain_motion_search_sgblock_shift_r2(w, tail);
+            if (k < 4) {
+                const uint4 s = (k == 0) ? s0 : ((k == 1) ? s1 : ((k == 2) ? s2 : s3));
+                a0 += degrain_motion_search_sgblock_sad_u4(s, w);
+                a1 += degrain_motion_search_sgblock_sad_u4(s, r0);
+                a2 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+            }
+            if (k >= 1 && k < 5) {
+                const uint4 s = (k == 1) ? s0 : ((k == 2) ? s1 : ((k == 3) ? s2 : s3));
+                a3 += degrain_motion_search_sgblock_sad_u4(s, w);
+                a4 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+            }
+            if (k >= 2) {
+                const uint4 s = (k == 2) ? s0 : ((k == 3) ? s1 : ((k == 4) ? s2 : s3));
+                a5 += degrain_motion_search_sgblock_sad_u4(s, w);
+                a6 += degrain_motion_search_sgblock_sad_u4(s, r0);
+                a7 += degrain_motion_search_sgblock_sad_u4(s, rP1);
+            }
+        }
+    }
+#else
     if (offsetCount == 6) {
         __attribute__((opencl_unroll_hint(1)))
         for (int k = 0; k < 8; k++) {
@@ -2598,6 +2660,7 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
             }
         }
     }
+#endif
 
     const uint sadVals[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
     degrain_motion_search_candidate_cost_t lowest = degrain_motion_search_make_candidate_cost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
