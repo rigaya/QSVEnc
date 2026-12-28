@@ -25,6 +25,10 @@
 // THE SOFTWARE.
 //
 // ------------------------------------------------------------------------------------------
+#if defined(RTGMC_RETOUCH_INTEL_SG16) && RTGMC_RETOUCH_INTEL_SG16
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#endif
+
 static inline int read_pix_clamped(
     const __global uchar *src, int x, int y,
     const int pitch, const int width, const int height
@@ -1912,6 +1916,179 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4(
         }
     }
 }
+
+#if defined(RTGMC_RETOUCH_INTEL_SG16) && RTGMC_RETOUCH_INTEL_SG16
+// Intel SIMD16向け: SLM=0B・barrier=0回でUV 56x32タイルを完全レジスタパイプライン処理する。
+// 縦方向はrPrev/rCur/rNextのスライディング、横方向はintel_sub_group_shuffle_up/downでh121を即時計算する。
+__attribute__((reqd_work_group_size(16, 8, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4_sg16(
+    __global uchar *restrict dstU, const int dstPitchU,
+    __global uchar *restrict dstV, const int dstPitchV,
+    const __global uchar *restrict srcU, const int srcPitchU,
+    const __global uchar *restrict srcV, const int srcPitchV,
+    const __global uchar *restrict refU, const int refPitchU,
+    const __global uchar *restrict refV, const int refPitchV,
+    const __global uchar *restrict mbU, const int mbPitchU,
+    const __global uchar *restrict mbV, const int mbPitchV,
+    const __global uchar *restrict mfU, const int mfPitchU,
+    const __global uchar *restrict mfV, const int mfPitchV,
+    const int width, const int height,
+    const int tilesY,
+    const int precise,
+    const float detailGain,
+    const int sovs
+) {
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x0 = (int)get_group_id(0) * 56;
+    const int gyRaw = (int)get_group_id(1);
+    const bool isV = (gyRaw >= tilesY);
+    const int y0 = (isV ? (gyRaw - tilesY) : gyRaw) * 32;
+    const int yBase = y0 + ly * 4;
+
+    __global uchar *dst = isV ? dstV : dstU;
+    const int dstPitch = isV ? dstPitchV : dstPitchU;
+    const __global uchar *src = isV ? srcV : srcU;
+    const int srcPitch = isV ? srcPitchV : srcPitchU;
+    const __global uchar *ref = isV ? refV : refU;
+    const int refPitch = isV ? refPitchV : refPitchU;
+    const __global uchar *mb = isV ? mbV : mbU;
+    const int mbPitch = isV ? mbPitchV : mbPitchU;
+    const __global uchar *mf = isV ? mfV : mfU;
+    const int mfPitch = isV ? mfPitchV : mfPitchU;
+    const bool sameRefOnly = (mb == ref) && (mf == ref);
+    const uchar4 sovs4 = (uchar4)(uchar)sovs;
+
+    const int interior = (x0 >= 4) && (x0 + 60 <= width)
+        && (yBase >= 2) && (yBase + 5 < height)
+        && (((srcPitch | dstPitch | refPitch | mbPitch | mfPitch) & 3) == 0);
+
+    if (interior) {
+        const int wx = (x0 >> 2) - 1 + lx;
+        const int srcPitch4 = srcPitch >> 2;
+        const __global uint *colBase = (const __global uint *)src + wx;
+        const int dstPitch4 = dstPitch >> 2;
+        const int refPitch4 = refPitch >> 2;
+        const int mbPitch4 = mbPitch >> 2;
+        const int mfPitch4 = mfPitch >> 2;
+        __global uint *dstCol = (__global uint *)dst + wx;
+        const __global uint *refCol = (const __global uint *)ref + wx;
+        const __global uint *mbCol = (const __global uint *)mb + wx;
+        const __global uint *mfCol = (const __global uint *)mf + wx;
+
+        uchar4 rPrev = as_uchar4(colBase[(yBase - 2) * srcPitch4]);
+        uchar4 rCur  = as_uchar4(colBase[(yBase - 1) * srcPitch4]);
+        uchar4 rNext = as_uchar4(colBase[(yBase + 0) * srcPitch4]);
+        uint d = as_uint(rtgmc_retouch_detail_ref_u4(rPrev, rCur, rNext, precise));
+        ushort4 h0 = rtgmc_retouch_h121_u4(
+            intel_sub_group_shuffle_up(d, d, 1u), d, intel_sub_group_shuffle_down(d, d, 1u));
+        rPrev = rCur;
+        rCur = rNext;
+
+        rNext = as_uchar4(colBase[(yBase + 1) * srcPitch4]);
+        d = as_uint(rtgmc_retouch_detail_ref_u4(rPrev, rCur, rNext, precise));
+        ushort4 h1 = rtgmc_retouch_h121_u4(
+            intel_sub_group_shuffle_up(d, d, 1u), d, intel_sub_group_shuffle_down(d, d, 1u));
+        uchar4 srcCur = rCur;
+        rPrev = rCur;
+        rCur = rNext;
+
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int y = yBase + k;
+            rNext = as_uchar4(colBase[(y + 2) * srcPitch4]);
+            d = as_uint(rtgmc_retouch_detail_ref_u4(rPrev, rCur, rNext, precise));
+            const ushort4 h2 = rtgmc_retouch_h121_u4(
+                intel_sub_group_shuffle_up(d, d, 1u), d, intel_sub_group_shuffle_down(d, d, 1u));
+            if (lx >= 1 && lx <= 14) {
+                const int4 blurPix = convert_int4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
+                const int4 srcI = convert_int4(srcCur);
+                const float4 val = convert_float4(srcI) + convert_float4(srcI - blurPix) * detailGain;
+                const uchar4 boosted = convert_uchar4(convert_int4(clamp(val, (float4)0.0f, (float4)255.0f) + (float4)0.5f));
+                const uchar4 r = as_uchar4(refCol[y * refPitch4]);
+                uchar4 mn = r, mx = r;
+                if (!sameRefOnly) {
+                    const uchar4 b = as_uchar4(mbCol[y * mbPitch4]);
+                    const uchar4 f = as_uchar4(mfCol[y * mfPitch4]);
+                    mn = min(r, min(b, f));
+                    mx = max(r, max(b, f));
+                }
+                const uchar4 lo = sub_sat(mn, sovs4);
+                const uchar4 hi = add_sat(mx, sovs4);
+                dstCol[y * dstPitch4] = as_uint(clamp(boosted, lo, hi));
+            }
+            srcCur = rCur;
+            rPrev = rCur;
+            rCur = rNext;
+            h0 = h1;
+            h1 = h2;
+        }
+        return;
+    }
+
+    // 端タイル用フォールバック (SLM=0B・barrier=0回のまま全レーンでshuffleを安全に実行)
+    const int xBase = x0 - 4 + lx * 4;
+    uint dPrev;
+    ushort4 h0, h1;
+    {
+        const int sy0 = yBase - 1;
+        const uint d0 = as_uint((uchar4)(
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 0, sy0, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 1, sy0, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 2, sy0, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 3, sy0, srcPitch, width, height, precise)));
+        h0 = rtgmc_retouch_h121_u4(
+            intel_sub_group_shuffle_up(d0, d0, 1u), d0, intel_sub_group_shuffle_down(d0, d0, 1u));
+        const int sy1 = yBase;
+        const uint d1 = as_uint((uchar4)(
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 0, sy1, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 1, sy1, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 2, sy1, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 3, sy1, srcPitch, width, height, precise)));
+        h1 = rtgmc_retouch_h121_u4(
+            intel_sub_group_shuffle_up(d1, d1, 1u), d1, intel_sub_group_shuffle_down(d1, d1, 1u));
+        dPrev = d1;
+    }
+    __attribute__((opencl_unroll_hint(1)))
+    for (int k = 0; k < 4; k++) {
+        const int y = yBase + k;
+        const int sy2 = y + 1;
+        const uint d2 = as_uint((uchar4)(
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 0, sy2, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 1, sy2, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 2, sy2, srcPitch, width, height, precise),
+            (uchar)rtgmc_retouch_detail_ref_value(src, xBase + 3, sy2, srcPitch, width, height, precise)));
+        const ushort4 h2 = rtgmc_retouch_h121_u4(
+            intel_sub_group_shuffle_up(d2, d2, 1u), d2, intel_sub_group_shuffle_down(d2, d2, 1u));
+        if (lx >= 1 && lx <= 14 && y < height) {
+            const int x = xBase;
+            if (x < width) {
+                const uchar4 blurAll = convert_uchar4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
+                const uchar4 centerRef = as_uchar4(dPrev);
+                const uchar blurArr[4] = { blurAll.x, blurAll.y, blurAll.z, blurAll.w };
+                const uchar refArr[4] = { centerRef.x, centerRef.y, centerRef.z, centerRef.w };
+                for (int c = 0; c < 4 && x + c < width; c++) {
+                    const int px = x + c;
+                    const int srcPix = (int)src[y * srcPitch + px];
+                    const int blurPix = (px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? (int)refArr[c] : (int)blurArr[c];
+                    const float val = (float)srcPix + (float)(srcPix - blurPix) * detailGain;
+                    const int boosted = clamp((int)(clamp(val, 0.0f, 255.0f) + 0.5f), 0, 255);
+                    const int r = (int)ref[y * refPitch + px];
+                    const int b = sameRefOnly ? r : (int)mb[y * mbPitch + px];
+                    const int f = sameRefOnly ? r : (int)mf[y * mfPitch + px];
+                    const int lo = max(0, min(r, min(b, f)) - sovs);
+                    const int hi = min(255, max(r, max(b, f)) + sovs);
+                    dst[y * dstPitch + px] = (uchar)clamp(boosted, lo, hi);
+                }
+            }
+        }
+        dPrev = d2;
+        h0 = h1;
+        h1 = h2;
+    }
+}
+#endif
 #endif
 
 __kernel void kernel_rtgmc_retouch_detail_boost_edge_narrow_fused(

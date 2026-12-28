@@ -289,12 +289,17 @@ RGY_ERR RGYFilterRtgmcRetouch::buildKernels(const std::shared_ptr<RGYFilterParam
     const int bitdepth = RGY_CSP_BIT_DEPTH[prm->frameOut.csp];
     const int pixelMax = (bitdepth >= 16) ? std::numeric_limits<uint16_t>::max() : ((1 << bitdepth) - 1);
     const int rangeHalf = 1 << (bitdepth - 1);
+    const auto dev = RGYOpenCLDevice(m_cl->queue().devid());
+    const bool useIntelSg16 = (bitdepth <= 8)
+        && dev.checkExtension("cl_intel_subgroups")
+        && dev.checkExtension("cl_intel_required_subgroup_size");
     m_buildOptions = strsprintf(
-        "-D Type=%s -D bit_depth=%d -D max_val=%d -D range_half=%d",
+        "-D Type=%s -D bit_depth=%d -D max_val=%d -D range_half=%d%s",
         bitdepth > 8 ? "ushort" : "uchar",
         bitdepth,
         pixelMax,
-        rangeHalf);
+        rangeHalf,
+        useIntelSg16 ? " -D RTGMC_RETOUCH_INTEL_SG16=1" : "");
     m_retouch.set(m_cl->buildResourceAsync(_T("RGY_FILTER_RTGMC_RETOUCH_CL"), _T("EXE_DATA"), m_buildOptions.c_str()));
     return RGY_ERR_NONE;
 }
@@ -1290,16 +1295,20 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             if (dstU.width == dstV.width && dstU.height == dstV.height
                 && dstU.ptr[0] && dstV.ptr[0] && srcU.ptr[0] && srcV.ptr[0]
                 && refU.ptr[0] && refV.ptr[0] && mbU.ptr[0] && mbV.ptr[0] && mfU.ptr[0] && mfV.ptr[0]) {
-                static constexpr int TILE_U8X4_W = 120;
-                static constexpr int TILE_U8X4_H = 16;
-                static constexpr int TILE_U8X4_LOCAL_X = 32;
-                static constexpr int TILE_U8X4_LOCAL_Y = 4;
-                const int tilesY = divCeil(dstU.height, TILE_U8X4_H);
-                const RGYWorkSize tileLocal(TILE_U8X4_LOCAL_X, TILE_U8X4_LOCAL_Y);
+                const bool useSg16 = (m_buildOptions.find("RTGMC_RETOUCH_INTEL_SG16=1") != std::string::npos);
+                const int tileW = useSg16 ? 56 : 120;
+                const int tileH = useSg16 ? 32 : 16;
+                const int localX = useSg16 ? 16 : 32;
+                const int localY = useSg16 ? 8 : 4;
+                const char *uvKernelName = useSg16
+                    ? "kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4_sg16"
+                    : "kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4";
+                const int tilesY = divCeil(dstU.height, tileH);
+                const RGYWorkSize tileLocal(localX, localY);
                 const RGYWorkSize tileGlobal(
-                    (size_t)divCeil(dstU.width, TILE_U8X4_W) * TILE_U8X4_LOCAL_X,
-                    (size_t)tilesY * 2 * TILE_U8X4_LOCAL_Y);
-                auto err = m_retouch.get()->kernel("kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4")
+                    (size_t)divCeil(dstU.width, tileW) * localX,
+                    (size_t)tilesY * 2 * localY);
+                auto err = m_retouch.get()->kernel(uvKernelName)
                     .config(queue, tileLocal, tileGlobal, waitHere, event).launch(
                         (cl_mem)dstU.ptr[0], dstU.pitch[0],
                         (cl_mem)dstV.ptr[0], dstV.pitch[0],
