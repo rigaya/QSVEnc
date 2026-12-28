@@ -253,6 +253,7 @@ protected:
     std::array<RepairPlaneResources, 2> m_repairPlaneResources;
     RGYOpenCLProgramAsync m_prefilter;
     std::string m_buildOptions;
+    bool m_refine2IntelSg16;
     std::ofstream m_searchLumaDump;
     std::string m_searchLumaDumpPath;
     std::string m_searchLumaDumpStage;

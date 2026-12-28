@@ -138,6 +138,7 @@ RGYFilterRtgmcSearchPrefilter::RGYFilterRtgmcSearchPrefilter(shared_ptr<RGYOpenC
     m_searchLumaPool(std::make_shared<SharedFramePool>(context)),
     m_prefilter(),
     m_buildOptions(),
+    m_refine2IntelSg16(false),
     m_searchLumaDump(),
     m_searchLumaDumpPath(),
     m_searchLumaDumpStage("final"),
@@ -300,6 +301,14 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::buildKernel(const std::shared_ptr<RGYFilt
         subgroupOptions += " -D RTGMC_SEARCH_PREFILTER_SCENE_SUBGROUP=2";
     } else if (support == RGYOpenCLSubGroupSupport::STD20KHR || support == RGYOpenCLSubGroupSupport::STD22) {
         subgroupOptions += " -cl-std=CL2.0 -D RTGMC_SEARCH_PREFILTER_SCENE_SUBGROUP=1";
+    }
+    const auto dev = RGYOpenCLDevice(m_cl->queue().devid());
+    const bool hasIntelSubgroups = (support == RGYOpenCLSubGroupSupport::INTEL_EXT)
+        || dev.checkExtension("cl_intel_subgroups");
+    const bool hasIntelReqdSg = dev.checkExtension("cl_intel_required_subgroup_size");
+    m_refine2IntelSg16 = (bitdepth <= 8) && hasIntelSubgroups && hasIntelReqdSg;
+    if (m_refine2IntelSg16) {
+        subgroupOptions += " -D RTGMC_SEARCH_PREFILTER_INTEL_SG16=1";
     }
     m_prefilter.set(m_cl->threadPool()->enqueue([cl = m_cl, baseOptions = m_buildOptions, subgroupOptions]() {
         auto program = cl->buildResource(_T("RGY_FILTER_RTGMC_SEARCH_PREFILTER_CL"), _T("EXE_DATA"), subgroupOptions);
@@ -1481,6 +1490,24 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
                 return sts;
             }
             if (RGY_CSP_BIT_DEPTH[planeDstSrc.csp] <= 8) {
+                if (m_refine2IntelSg16) {
+                    sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_refine2_tile_u8x4_sg16").config(
+                        queue,
+                        RGYWorkSize(16, 8),
+                        RGYWorkSize((size_t)divCeil(planeDstSrc.width, 56) * 16, (size_t)divCeil(planeDstSrc.height, 24) * 8),
+                        { motionGuideEvent },
+                        planeEvent).launch(
+                            (cl_mem)planeMotionGuide.ptr[0], planeMotionGuide.pitch[0],
+                            (cl_mem)planeDstSrc.ptr[0],
+                            planeDstSrc.width, planeDstSrc.height,
+                            fullRangeMode);
+                    if (sts != RGY_ERR_NONE) {
+                        AddMessage(RGY_LOG_ERROR, _T("error at %s plane %d: %s.\n"),
+                            _T("kernel_rtgmc_search_prefilter_refine2_tile_u8x4_sg16"), planeIndex, get_err_mes(sts));
+                        return sts;
+                    }
+                    return RGY_ERR_NONE;
+                }
                 sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_refine2_tile_u8x4").config(
                     queue,
                     RGYWorkSize(32, 8),
