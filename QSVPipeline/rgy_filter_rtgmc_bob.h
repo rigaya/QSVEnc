@@ -66,5 +66,8 @@ protected:
 
     RGYOpenCLProgramAsync m_rtgmcBob;
     std::string m_buildOptions;
+    std::shared_ptr<RGYCLSharedFramePool> m_outputFramePool;
+    std::array<std::shared_ptr<RGYCLFrame>, 2> m_lastOutFrames;
+    std::array<RGYFrameInfo, 2> m_lastOutFrameInfos;
     bool m_defaultTff;
 };

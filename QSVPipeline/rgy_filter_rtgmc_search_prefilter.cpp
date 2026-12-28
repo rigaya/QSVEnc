@@ -878,6 +878,22 @@ std::shared_ptr<RGYCLFrame> RGYFilterRtgmcSearchPrefilter::resolveCacheFrameShar
 RGY_ERR RGYFilterRtgmcSearchPrefilter::pushCacheFrame(const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue,
     const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     auto &cacheFrame = m_cacheFrames[cacheIndex(m_inputCount)];
+    // 上流(rtgmc-bob等)が共有プール所有フレームをFrameRefで渡してきた場合、コピーせずそのまま保持する。
+    auto attachedFrame = rtgmcGetAttachedFrameRef(pInputFrame);
+    if (attachedFrame && attachedFrame->frame.ptr[0] == pInputFrame->ptr[0]
+        && !cmpFrameInfoCspResolution(&attachedFrame->frame, pInputFrame)) {
+        cacheFrame = attachedFrame;
+        auto pCacheFrame = &cacheFrame->frame;
+        copyFrameProp(pCacheFrame, pInputFrame);
+        // 自己循環参照を防ぐためFrameRef自身をdataListから外す。
+        pCacheFrame->dataList.erase(std::remove_if(pCacheFrame->dataList.begin(), pCacheFrame->dataList.end(), [](const std::shared_ptr<RGYFrameData> &data) {
+            return std::dynamic_pointer_cast<RGYFrameDataRtgmcFrameRef>(data) != nullptr;
+        }), pCacheFrame->dataList.end());
+        if (event) {
+            *event = wait_events.empty() ? RGYOpenCLEvent() : wait_events.back();
+        }
+        return RGY_ERR_NONE;
+    }
     if (!cacheFrame || cmpFrameInfoCspResolution(&cacheFrame->frame, pInputFrame) || cacheFrame.use_count() > 1) {
         cacheFrame = m_cacheFramePool ? m_cacheFramePool->get(*pInputFrame) : nullptr;
         if (!cacheFrame) {
@@ -2028,7 +2044,11 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::run_filter(const RGYFrameInfo *pInputFram
         }
 
         const int currentFrame = m_inputCount - outputDelay() - 1;
-        err = submitPendingSearchPrefilterFrame(currentFrame, queue, { cacheCopyEvent });
+        std::vector<RGYOpenCLEvent> submitWait;
+        if (cacheCopyEvent() != nullptr) {
+            submitWait.push_back(cacheCopyEvent);
+        }
+        err = submitPendingSearchPrefilterFrame(currentFrame, queue, submitWait);
         if (err != RGY_ERR_NONE) {
             return err;
         }

@@ -132,7 +132,7 @@ protected:
 
     struct RtgmcSourceCacheFrame {
         RtgmcFrameKey key;
-        std::unique_ptr<RGYCLFrame> frame;
+        std::shared_ptr<RGYCLFrame> frame;
         RGYOpenCLEvent event;
     };
 

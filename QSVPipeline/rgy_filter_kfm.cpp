@@ -656,7 +656,10 @@ RGY_ERR RGYFilterKfm::KfmRtgmcLane::ensureRange(int n60begin, int n60end, RGYOpe
                 return RGY_ERR_MORE_DATA;
             }
         }
-        auto sts = feed(&source->frame->frame, queue, waitEvents);
+        // source->frameの所有権参照を一時RGYFrameInfoへ添付し、rtgmc.source_cacheのフレームコピーを省略する。
+        RGYFrameInfo srcInfo = source->frame->frame;
+        srcInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(source->frame));
+        auto sts = feed(&srcInfo, queue, waitEvents);
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
@@ -1099,7 +1102,9 @@ void RGYFilterKfm::collectRetiredKfmSourceSlots() {
     for (auto it = m_kfmSourceSlotRetired.begin(); it != m_kfmSourceSlotRetired.end();) {
         auto& slot = *it;
         bool complete = false;
-        if (!slot || (slot->readyEvent.isComplete(complete) == RGY_ERR_NONE && complete)) {
+        // rtgmc.source_cache等がゼロコピー参照している間(use_count > 1)はスロットを再利用しない。
+        const bool frameUnused = !slot || !slot->sourceFrame || slot->sourceFrame.use_count() == 1;
+        if (!slot || (frameUnused && slot->readyEvent.isComplete(complete) == RGY_ERR_NONE && complete)) {
             if (slot) {
                 slot->readyEvent.reset();
                 m_kfmSourceSlotFree.emplace_back(std::move(slot));

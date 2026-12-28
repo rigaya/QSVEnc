@@ -145,7 +145,8 @@ static void eraseRtgmcInternalFrameData(RGYFrameInfo *frame) {
             || std::dynamic_pointer_cast<RGYFrameDataRtgmcSourceTwin>(data) != nullptr
             || std::dynamic_pointer_cast<RGYFrameDataRtgmcEdi>(data) != nullptr
             || std::dynamic_pointer_cast<RGYFrameDataRtgmcComp>(data) != nullptr
-            || std::dynamic_pointer_cast<RGYFrameDataRtgmcNoise>(data) != nullptr;
+            || std::dynamic_pointer_cast<RGYFrameDataRtgmcNoise>(data) != nullptr
+            || std::dynamic_pointer_cast<RGYFrameDataRtgmcFrameRef>(data) != nullptr;
     }), frame->dataList.end());
 }
 
@@ -784,8 +785,18 @@ RGY_ERR RGYFilterRtgmc::cacheSourceFrame(const RGYFrameInfo *frame, RGYOpenCLQue
     }
     m_sourceCacheNext %= (int)capacity;
     auto &entry = m_sourceCache[m_sourceCacheNext];
-    if (!entry.frame || cmpFrameInfoCspResolution(&entry.frame->frame, frame)) {
-        entry.frame = m_cl->createFrameBuffer(*frame);
+    // KFM等の上流キャッシュがFrameRef付きで不変ソースフレームを渡してきた場合はコピーを省略する。
+    auto attachedFrame = rtgmcGetAttachedFrameRef(frame);
+    if (attachedFrame && attachedFrame->frame.ptr[0] == frame->ptr[0]
+        && !cmpFrameInfoCspResolution(&attachedFrame->frame, frame)) {
+        entry.frame = attachedFrame;
+        entry.key = RtgmcFrameKey(frame);
+        entry.event = wait_events.empty() ? RGYOpenCLEvent() : wait_events.back();
+        m_sourceCacheNext = (m_sourceCacheNext + 1) % (int)capacity;
+        return RGY_ERR_NONE;
+    }
+    if (!entry.frame || entry.frame.use_count() > 1 || cmpFrameInfoCspResolution(&entry.frame->frame, frame)) {
+        entry.frame = std::shared_ptr<RGYCLFrame>(m_cl->createFrameBuffer(*frame).release());
         if (!entry.frame) {
             AddMessage(RGY_LOG_ERROR, _T("failed to allocate source cache frame.\n"));
             return RGY_ERR_MEMORY_ALLOC;

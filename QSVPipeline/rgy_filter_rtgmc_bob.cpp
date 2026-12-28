@@ -26,8 +26,10 @@
 //
 // ------------------------------------------------------------------------------------------
 
+#include <algorithm>
 #include "convert_csp.h"
 #include "rgy_filter_rtgmc_bob.h"
+#include "rgy_filter_rtgmc_common.h"
 
 static const int RTGMC_BOB_BLOCK_X = 32;
 static const int RTGMC_BOB_BLOCK_Y = 8;
@@ -46,6 +48,9 @@ RGYFilterRtgmcBob::RGYFilterRtgmcBob(shared_ptr<RGYOpenCLContext> context) :
     RGYFilter(context),
     m_rtgmcBob(),
     m_buildOptions(),
+    m_outputFramePool(),
+    m_lastOutFrames(),
+    m_lastOutFrameInfos(),
     m_defaultTff(true) {
     m_name = _T("rtgmc-bob");
 }
@@ -96,14 +101,18 @@ RGY_ERR RGYFilterRtgmcBob::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RG
         m_rtgmcBob.set(m_cl->buildResourceAsync(_T("RGY_FILTER_RTGMC_BOB_CL"), _T("EXE_DATA"), m_buildOptions.c_str()));
     }
 
-    sts = AllocFrameBuf(prm->frameOut, 2);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to allocate memory: %s.\n"), get_err_mes(sts));
+    if (!m_outputFramePool) {
+        m_outputFramePool = std::make_shared<RGYCLSharedFramePool>(m_cl);
+    }
+    auto probeFrame = m_cl->createFrameBuffer(prm->frameOut);
+    if (!probeFrame) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to allocate memory for rtgmc-bob.\n"));
         return RGY_ERR_MEMORY_ALLOC;
     }
-    for (int i = 0; i < RGY_CSP_PLANES[m_frameBuf[0]->frame.csp]; i++) {
-        prm->frameOut.pitch[i] = m_frameBuf[0]->frame.pitch[i];
+    for (int i = 0; i < RGY_CSP_PLANES[probeFrame->frame.csp]; i++) {
+        prm->frameOut.pitch[i] = probeFrame->frame.pitch[i];
     }
+    m_outputFramePool->recycle(probeFrame.release());
 
     m_defaultTff = (prm->frameIn.picstruct & RGY_PICSTRUCT_BFF) == 0;
     setFilterInfo(prm->print() + _T("\n                         auto-order-fallback=") + (m_defaultTff ? _T("tff") : _T("bff")));
@@ -226,21 +235,45 @@ RGY_ERR RGYFilterRtgmcBob::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
     const int firstFieldPhaseQuarter = (firstFieldParity == 0) ? +1 : -1;
     const int secondFieldPhaseQuarter = (secondFieldParity == 0) ? +1 : -1;
 
-    auto err = processFrame(&m_frameBuf[0]->frame, pInputFrame, firstFieldParity, firstFieldPhaseQuarter, queue, wait_events, nullptr);
+    auto prm = std::dynamic_pointer_cast<RGYFilterParamRtgmcBob>(m_param);
+    if (!prm || !m_outputFramePool) {
+        return RGY_ERR_NULL_PTR;
+    }
+    // 共有フレームプールから独立バッファを取得し、RGYFrameDataRtgmcFrameRefを添付することで
+    // 後段のrtgmc_search_prefilter.cacheのフレーム丸ごとコピーをゼロコピー化する。
+    RGYFrameInfo outReq = prm->frameOut;
+    outReq.ptr[0] = pInputFrame->ptr[0];
+    std::array<std::shared_ptr<RGYCLFrame>, 2> outFrames;
+    for (int i = 0; i < 2; i++) {
+        outFrames[i] = m_outputFramePool->acquire(outReq);
+        if (!outFrames[i]) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to acquire output frame from pool in rtgmc-bob.\n"));
+            return RGY_ERR_MEMORY_ALLOC;
+        }
+    }
+
+    auto err = processFrame(&outFrames[0]->frame, pInputFrame, firstFieldParity, firstFieldPhaseQuarter, queue, wait_events, nullptr);
     if (err != RGY_ERR_NONE) {
         return err;
     }
-    err = processFrame(&m_frameBuf[1]->frame, pInputFrame, secondFieldParity, secondFieldPhaseQuarter, queue, {}, event);
+    err = processFrame(&outFrames[1]->frame, pInputFrame, secondFieldParity, secondFieldPhaseQuarter, queue, {}, event);
     if (err != RGY_ERR_NONE) {
         return err;
     }
 
     for (int i = 0; i < 2; i++) {
-        auto pOut = &m_frameBuf[i]->frame;
-        pOut->picstruct = RGY_PICSTRUCT_FRAME;
-        pOut->flags = RGY_FRAME_FLAG_NONE;
-        pOut->dataList = pInputFrame->dataList;
-        ppOutputFrames[i] = pOut;
+        m_lastOutFrames[i] = outFrames[i];
+        auto &outInfo = m_lastOutFrameInfos[i];
+        outInfo = outFrames[i]->frame;
+        outInfo.picstruct = RGY_PICSTRUCT_FRAME;
+        outInfo.flags = RGY_FRAME_FLAG_NONE;
+        outInfo.dataList = pInputFrame->dataList;
+        // 上流ソース用の古いFrameRefを引き継がないように除外してから自身の所有権参照を添付する。
+        outInfo.dataList.erase(std::remove_if(outInfo.dataList.begin(), outInfo.dataList.end(), [](const std::shared_ptr<RGYFrameData> &data) {
+            return std::dynamic_pointer_cast<RGYFrameDataRtgmcFrameRef>(data) != nullptr;
+        }), outInfo.dataList.end());
+        outInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(outFrames[i]));
+        ppOutputFrames[i] = &outInfo;
     }
     *pOutputFrameNum = 2;
     setBobTimestamp(pInputFrame, ppOutputFrames);
@@ -250,6 +283,9 @@ RGY_ERR RGYFilterRtgmcBob::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameI
 void RGYFilterRtgmcBob::close() {
     m_rtgmcBob.clear();
     m_buildOptions.clear();
+    m_lastOutFrames[0].reset();
+    m_lastOutFrames[1].reset();
+    m_outputFramePool.reset();
     m_frameBuf.clear();
     m_cl.reset();
 }
