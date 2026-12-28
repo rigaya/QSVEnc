@@ -412,6 +412,12 @@ public:
         m_clevents.push_back(clevent);
     }
 
+    std::vector<RGYOpenCLEvent> takeClEvents() {
+        std::vector<RGYOpenCLEvent> events;
+        events.swap(m_clevents);
+        return events;
+    }
+
     virtual void depend_clear() override {
         RGYOpenCLEvent::wait(m_clevents);
         m_clevents.clear();
@@ -852,15 +858,18 @@ class PipelineTaskInput : public PipelineTask {
     int64_t m_endPts; // 並列処理時用の終了時刻 (この時刻は含まないようにする) -1の場合は制限なし(最後まで)
     bool m_allocatorD3D11;
     std::shared_ptr<RGYOpenCLContext> m_cl;
+    RGYOpenCLQueue m_clInputQueue; // メインキューのGPU実行待ちを避けて入力Map/Unmapを行う専用キュー
     // 前回リーダーから受け取ったフレームの解像度(crop適用後)。解像度変更のログを変化時のみ出すために保持する
     int m_lastInputWidth;
     int m_lastInputHeight;
     bool m_allowResolutionChange;
 public:
-    PipelineTaskInput(MFXVideoSession *mfxSession, QSVAllocator *allocator, int64_t endPts, int outMaxQueueSize, RGYInput *input, mfxVersion mfxVer, std::shared_ptr<RGYOpenCLContext> cl, std::shared_ptr<RGYLog> log)
-        : PipelineTask(PipelineTaskType::INPUT, outMaxQueueSize, mfxSession, mfxVer, log), m_input(input), m_allocator(allocator), m_endPts(endPts), m_allocatorD3D11(IS_ALLOCATOR_D3D11(allocator)), m_cl(cl),
+    PipelineTaskInput(MFXVideoSession *mfxSession, QSVAllocator *allocator, int64_t endPts, int outMaxQueueSize, RGYInput *input, mfxVersion mfxVer, std::shared_ptr<RGYOpenCLContext> cl, std::shared_ptr<RGYLog> log, bool useSeparateCLQueue = false)
+        : PipelineTask(PipelineTaskType::INPUT, outMaxQueueSize, mfxSession, mfxVer, log), m_input(input), m_allocator(allocator), m_endPts(endPts), m_allocatorD3D11(IS_ALLOCATOR_D3D11(allocator)), m_cl(cl), m_clInputQueue(),
         m_lastInputWidth(0), m_lastInputHeight(0), m_allowResolutionChange(false) {
-
+        if (m_cl && useSeparateCLQueue) {
+            m_clInputQueue = m_cl->createQueue(m_cl->queue().devid(), m_cl->queue().getProperties());
+        }
     };
     // リーダーが出力するフレームの解像度を得る
     // GetInputFrameInfo()のsrcWidth/srcHeightはcrop適用前の値だが、
@@ -884,7 +893,9 @@ public:
         }
     }
     void setAllowResolutionChange() { m_allowResolutionChange = true; }
-    virtual ~PipelineTaskInput() {};
+    virtual ~PipelineTaskInput() {
+        m_clInputQueue.clear();
+    };
     virtual void setStopWatch() override {
         m_stopwatch = std::make_unique<PipelineTaskStopWatch>(
             std::vector<tstring>{ _T("getWorkSurf"), _T("allocatorLock"), _T("CLqueueMapBuffer"), _T("LoadNextFrame"), _T("allocatorUnLock"), _T("CLunmapBuffer") },
@@ -893,6 +904,10 @@ public:
     }
     virtual std::optional<mfxFrameAllocRequest> requiredSurfIn() override { return std::nullopt; };
     virtual std::optional<mfxFrameAllocRequest> requiredSurfOut() override { return std::nullopt; };
+    virtual int additionalOutputSurfaces() const override {
+        // 専用キューで入力を先読みする際、OpenCL側が先頭フィルタ完了まで入力面を保持しても枯渇しない余裕を確保する。
+        return (m_clInputQueue.get() != nullptr) ? 4 : 0;
+    }
     // 後続がMFXサーフェスを要求する構成(input -> MFX VPP/encode)向けの読み込み経路
     RGY_ERR loadNextFrameMFX(PipelineTaskSurface& surfWork) {
         if (m_stopwatch) m_stopwatch->set(0);
@@ -949,14 +964,15 @@ public:
             clframe->frame.width = m_workSurfAllocWidth;
             clframe->frame.height = m_workSurfAllocHeight;
         }
-        auto err = clframe->queueMapBuffer(m_cl->queue(), CL_MAP_WRITE); // CPUが書き込むためにMapする
+        auto& mapQueue = (m_clInputQueue.get() != nullptr) ? m_clInputQueue : m_cl->queue();
+        auto err = clframe->queueMapBuffer(mapQueue, CL_MAP_WRITE); // CPUが書き込むためにMapする
         if (err != RGY_ERR_NONE) {
             clframe->frame.width = surfaceWidth;
             clframe->frame.height = surfaceHeight;
             PrintMes(RGY_LOG_ERROR, _T("Failed to map buffer: %s.\n"), get_err_mes(err));
             return err;
         }
-        clframe->mapWait(); //すぐ終わるはず
+        clframe->mapWait(); //専用キュー使用時はメインキューの完了待ちを挟まずに即完了する
         if (m_stopwatch) m_stopwatch->add(0, 2);
         auto mappedframe = clframe->mappedHost();
         err = m_input->LoadNextFrame(mappedframe);
@@ -976,6 +992,9 @@ public:
             if (err == RGY_ERR_NONE) {
                 err = clerr;
             }
+        } else if (m_clInputQueue.get() != nullptr) {
+            // 別キューのunmap完了イベントをメインキュー側で待つため、発行元キューをflushしておく。
+            m_clInputQueue.flush();
         }
         // 解像度の反映はunmap後に行う。map/unmapの両方を同じ物理確保寸法で揃えるため。
         // エラー時は下流に中途半端な解像度を残さないよう、入ってきたときの解像度に戻す。
@@ -1029,7 +1048,15 @@ public:
                 return RGY_ERR_MORE_BITSTREAM; //入力ビットストリームは終了
             }
             surfWork.frame()->setInputFrameId(m_inFrames++);
-            m_outQeueue.push_back(std::make_unique<PipelineTaskOutputSurf>(m_mfxSession, surfWork, nullptr));
+            auto outSurf = std::make_unique<PipelineTaskOutputSurf>(m_mfxSession, surfWork, nullptr);
+            if (m_clInputQueue.get() != nullptr && surfWork.cl() != nullptr && surfWork.cl()->isMapped()) {
+                for (auto& ev : surfWork.cl()->mapEvents()) {
+                    if (ev()) {
+                        outSurf->addClEvent(ev);
+                    }
+                }
+            }
+            m_outQeueue.push_back(std::move(outSurf));
         }
         return err;
     }
@@ -3790,12 +3817,21 @@ protected:
         return checkReleaseWorkerError();
     }
     void clearPrevInputFrame() {
-        if (m_prevInputFrame.size() > 0) {
+        bool flushed = false;
+        while (m_prevInputFrame.size() > 0) {
             // 前回投入したフレームの処理が完了していることを確認したうえで参照を破棄することでロックを解放する
-            if (m_mfxSession == nullptr) {
+            {
                 bool ready = false;
                 const auto err = m_prevInputFrame.front()->isDependReady(ready);
-                if (err != RGY_ERR_NONE || !ready) return;
+                if (err != RGY_ERR_NONE) return;
+                if (!ready) {
+                    if (!flushed && m_cl) {
+                        m_cl->queue().flush();
+                        flushed = true;
+                    }
+                    // 入力プール枯渇によるデッドロックを防ぐため、未完了フレームが溜まりすぎたら最古だけ同期解放する。
+                    if (m_prevInputFrame.size() < 4) break;
+                }
             }
             auto prevframe = std::move(m_prevInputFrame.front());
             m_prevInputFrame.pop_front();
@@ -4991,7 +5027,13 @@ public:
                 clFrameInInterop->frame.dataList = taskSurf->surf().frame()->dataList();
                 filterframes.push_back(std::make_pair(clFrameInInterop->frameInfo(), 0u));
             } else if (auto clframe = taskSurf->surf().cl(); clframe != nullptr) {
-                //OpenCLフレームが出てきた時の場合
+                //OpenCLフレームが出てきた時の場合。入力専用キューのunmap完了イベントがあれば先頭フィルタの待ちリストへ引き継ぐ。
+                auto inEvents = taskSurf->takeClEvents();
+                for (auto& ev : inEvents) {
+                    if (ev()) {
+                        firstFilterWaitEvents.push_back(std::move(ev));
+                    }
+                }
                 filterframes.push_back(std::make_pair(clframe->frameInfo(), 0u));
             } else if (auto sysframe = taskSurf->surf().sys(); sysframe != nullptr) {
                 // バイパス解除後も入力面は SYS のままなので、先頭 CspCrop で HtoD を行う。
@@ -5035,12 +5077,17 @@ public:
                 RGYFrameInfo *outInfo[16] = { 0 };
                 RGYOpenCLEvent firstFilterDoneEvent;
                 auto sts_filter = RGY_ERR_NONE;
-                if (!firstFilterWaitEvents.empty()) {
+                if (!firstFilterWaitEvents.empty() || (ifilter == 0 && !drainFrame && !useAcquireWorker() && m_mfxSession == nullptr && !m_prevInputFrame.empty())) {
                     sts_filter = m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames, m_cl->queue(), firstFilterWaitEvents, &firstFilterDoneEvent);
                     firstFilterWaitEvents.clear();
                     if (!m_prevAcquireFrame.empty() && !m_prevAcquireFrame.back().waitEvent && firstFilterDoneEvent()) {
                         m_prevAcquireFrame.back().event = firstFilterDoneEvent;
                         m_prevAcquireFrame.back().waitEvent = true;
+                    }
+                    if (!useAcquireWorker() && !m_prevInputFrame.empty() && m_prevInputFrame.back() && firstFilterDoneEvent()) {
+                        if (auto prevSurf = dynamic_cast<PipelineTaskOutputSurf *>(m_prevInputFrame.back().get())) {
+                            prevSurf->addClEvent(firstFilterDoneEvent);
+                        }
                     }
                 } else {
                     sts_filter = m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames);
@@ -5248,9 +5295,10 @@ public:
                     outputSurfs.push_back(std::make_unique<PipelineTaskOutputSurf>(m_mfxSession, surfVppOut, nullptr));
                 } else if (surfVppOut.sys()) {
                     surfVppOut.frame()->setDuration(encSurfaceInfo.duration);
-                    // 入力プールが転送完了前に再利用されないよう、出力ごとに入力の参照を保持する。
+                    // 1段フィルタで最終段が直接入力面を読む場合のみ、出力完了まで入力参照を保持する。
+                    // 多段フィルタでは先頭フィルタ(ifilter==0)の完了イベントで入力面の再利用安全性を保証する。
                     std::unique_ptr<PipelineTaskOutput> dependency;
-                    if (!m_prevInputFrame.empty()) {
+                    if (m_vpFilters.size() <= 1 && !m_prevInputFrame.empty()) {
                         auto input = dynamic_cast<PipelineTaskOutputSurf *>(m_prevInputFrame.back().get());
                         if (input) {
                             dependency = std::make_unique<PipelineTaskOutputSurf>(nullptr, input->surf(), nullptr);

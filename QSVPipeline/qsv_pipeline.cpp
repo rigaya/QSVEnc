@@ -6419,8 +6419,13 @@ RGY_ERR CQSVPipeline::CreatePipeline(const sInputParams* prm) {
 
 #if ENABLE_VAAPI
     if (m_backend == QSVBackend::VAAPI) {
+        auto clInput = m_vpFilters.empty() || m_clFilterBypassForResChange ? nullptr : m_cl;
+        // Broadwell以前では別キューのMapBufferでフリーズするため、Gen9(Skylake)以降のみ入力専用キューを使う。
+        const bool useSeparateInputQueue = clInput && clInput->platform()
+            && !clInput->platform()->devs().empty()
+            && (clInput->platform()->dev(0).info().ip_version_intel >> 22) >= 9;
         auto taskInput = std::make_unique<PipelineTaskInput>(nullptr, nullptr, -1ll, 0, m_pFileReader.get(), m_mfxVer,
-            m_vpFilters.empty() || m_clFilterBypassForResChange ? nullptr : m_cl, m_pQSVLog);
+            clInput, m_pQSVLog, useSeparateInputQueue);
         if (m_clFilterBypassForResChange) taskInput->setAllowResolutionChange();
         m_pipelineTasks.push_back(std::move(taskInput));
         if (!m_pFileWriterListAudio.empty()) {
@@ -6463,7 +6468,8 @@ RGY_ERR CQSVPipeline::CreatePipeline(const sInputParams* prm) {
     // 並列処理時用の終了時刻 (この時刻は含まないようにする) -1の場合は制限なし(最後まで)
     const auto parallelEncEndPts = (m_parallelEnc) ? m_parallelEnc->getVideoEndKeyPts() : -1ll;
     if (m_pFileReader->getInputCodec() == RGY_CODEC_UNKNOWN) {
-        m_pipelineTasks.push_back(std::make_unique<PipelineTaskInput>(&m_device->mfxSession(), m_device->allocator(), parallelEncEndPts, 0, m_pFileReader.get(), m_mfxVer, m_cl, m_pQSVLog));
+        const bool useSeparateInputQueue = m_cl && m_device->CPUGen() >= CPU_GEN_SKYLAKE;
+        m_pipelineTasks.push_back(std::make_unique<PipelineTaskInput>(&m_device->mfxSession(), m_device->allocator(), parallelEncEndPts, 0, m_pFileReader.get(), m_mfxVer, m_cl, m_pQSVLog, useSeparateInputQueue));
     } else {
         auto err = err_to_rgy(m_device->mfxSession().JoinSession(m_mfxDEC->GetSession()));
         if (err != RGY_ERR_NONE) {
