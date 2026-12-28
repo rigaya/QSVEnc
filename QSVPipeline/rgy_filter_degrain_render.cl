@@ -1133,6 +1133,18 @@ static inline uchar4 degrain_load_u8x4_mirror(
     const int ry = degrain_mirror_coord(y, height);
     __global const uchar *row = ref + ry * pitch;
     if (x >= 0 && x <= width - 4) {
+        // xは4の倍数+dxのため、(x&3)は同一MVのworkgroup内で一様になり分岐発散しない。
+        // uchar*へのvload4が1Bロード4回へ展開されるのを防ぎ、4B整列uintロードへ置換する。
+        const int ax = x & ~3;
+        const int sh = (x & 3) << 3;
+        const __global uint *p = (const __global uint *)(row + ax);
+        if (sh == 0) {
+            return as_uchar4(p[0]);
+        }
+        if (ax + 8 <= pitch) {
+            const uint2 w = vload2(0, p);
+            return as_uchar4((w.x >> sh) | (w.y << (32 - sh)));
+        }
         return vload4(0, row + x);
     }
     return (uchar4)(
@@ -1278,32 +1290,71 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4(
 
         float4 sampleSum = (float4)0.0f;
         float4 weightSum = (float4)0.0f;
-        for (int by = 0; by < blockCountY; by++) {
-            const float wyVal = wy[by];
-            for (int bx = 0; bx < blockCountX; bx++) {
-                const int k = by * 2 + bx;
-                float4 mixed = curF * lSrcW[k];
-                const float rw0 = lRefW[k][0];
-                if (rw0 > 0.0f) {
-                    const float4 r0 = sameMV0 ? sharedR0
-                        : convert_float4(degrain_load_u8x4_mirror(refBackward1, cur_pitch, width, height, x + (int)lDx[k][0], y + (int)lDy[k][0]));
-                    mixed = fma(r0, (float4)rw0, mixed);
+        if (sameMV0 && sameMV1) {
+            if (!anyRef0 && !anyRef1 && lSrcW[0] == 1.0f && (!usePrevX || lSrcW[1] == 1.0f)
+                && (!usePrevY || lSrcW[2] == 1.0f) && (!(usePrevX && usePrevY) || lSrcW[3] == 1.0f)) {
+                *((__global uint *)(dst + y * dst_pitch + x)) = as_uint(curU);
+                return;
+            }
+            // 全ブロックで参照MVが一致する最頻経路はループ内からメモリアクセスとrw>0分岐を排除する。
+            // sharedR0/R1は有限値(0..255)のためrw==0でもfma(..., 0.0f, mixed) == mixedでビット一致する。
+            if (usePrevX && usePrevY) {
+                const float wy0 = wy[0];
+                const float wy1 = wy[1];
+                const float4 w00 = wx0 * wy0;
+                const float4 w01 = wxPrev * wy0;
+                const float4 w10 = wx0 * wy1;
+                const float4 w11 = wxPrev * wy1;
+                const float4 m0 = fma(sharedR1, (float4)lRefW[0][1], fma(sharedR0, (float4)lRefW[0][0], curF * lSrcW[0]));
+                const float4 m1 = fma(sharedR1, (float4)lRefW[1][1], fma(sharedR0, (float4)lRefW[1][0], curF * lSrcW[1]));
+                const float4 m2 = fma(sharedR1, (float4)lRefW[2][1], fma(sharedR0, (float4)lRefW[2][0], curF * lSrcW[2]));
+                const float4 m3 = fma(sharedR1, (float4)lRefW[3][1], fma(sharedR0, (float4)lRefW[3][0], curF * lSrcW[3]));
+                const float4 s0 = convert_float4(clamp(convert_int4_rte(m0), (int4)0, (int4)255));
+                const float4 s1 = convert_float4(clamp(convert_int4_rte(m1), (int4)0, (int4)255));
+                const float4 s2 = convert_float4(clamp(convert_int4_rte(m2), (int4)0, (int4)255));
+                const float4 s3 = convert_float4(clamp(convert_int4_rte(m3), (int4)0, (int4)255));
+                sampleSum = fma(s3, w11, fma(s2, w10, fma(s1, w01, s0 * w00)));
+                weightSum = ((w00 + w01) + w10) + w11;
+            } else {
+                for (int by = 0; by < blockCountY; by++) {
+                    const float wyVal = wy[by];
+                    for (int bx = 0; bx < blockCountX; bx++) {
+                        const int k = by * 2 + bx;
+                        const float4 mixed = fma(sharedR1, (float4)lRefW[k][1], fma(sharedR0, (float4)lRefW[k][0], curF * lSrcW[k]));
+                        const int4 sampleI = clamp(convert_int4_rte(mixed), (int4)0, (int4)255);
+                        const float4 w = ((bx == 0) ? wx0 : wxPrev) * wyVal;
+                        sampleSum = fma(convert_float4(sampleI), w, sampleSum);
+                        weightSum += w;
+                    }
                 }
-                const float rw1 = lRefW[k][1];
-                if (rw1 > 0.0f) {
-                    const float4 r1 = sameMV1 ? sharedR1
-                        : convert_float4(degrain_load_u8x4_mirror(refForward1, cur_pitch, width, height, x + (int)lDx[k][1], y + (int)lDy[k][1]));
-                    mixed = fma(r1, (float4)rw1, mixed);
+            }
+        } else {
+            for (int by = 0; by < blockCountY; by++) {
+                const float wyVal = wy[by];
+                for (int bx = 0; bx < blockCountX; bx++) {
+                    const int k = by * 2 + bx;
+                    float4 mixed = curF * lSrcW[k];
+                    const float rw0 = lRefW[k][0];
+                    if (rw0 > 0.0f) {
+                        const float4 r0 = sameMV0 ? sharedR0
+                            : convert_float4(degrain_load_u8x4_mirror(refBackward1, cur_pitch, width, height, x + (int)lDx[k][0], y + (int)lDy[k][0]));
+                        mixed = fma(r0, (float4)rw0, mixed);
+                    }
+                    const float rw1 = lRefW[k][1];
+                    if (rw1 > 0.0f) {
+                        const float4 r1 = sameMV1 ? sharedR1
+                            : convert_float4(degrain_load_u8x4_mirror(refForward1, cur_pitch, width, height, x + (int)lDx[k][1], y + (int)lDy[k][1]));
+                        mixed = fma(r1, (float4)rw1, mixed);
+                    }
+                    const int4 sampleI = clamp(convert_int4_rte(mixed), (int4)0, (int4)255);
+                    const float4 w = ((bx == 0) ? wx0 : wxPrev) * wyVal;
+                    sampleSum = fma(convert_float4(sampleI), w, sampleSum);
+                    weightSum += w;
                 }
-                const int4 sampleI = clamp(convert_int4_rte(mixed), (int4)0, (int4)255);
-                const float4 w = ((bx == 0) ? wx0 : wxPrev) * wyVal;
-                const int4 wPos = isgreater(w, (float4)0.0f);
-                sampleSum = select(sampleSum, fma(convert_float4(sampleI), w, sampleSum), wPos);
-                weightSum = select(weightSum, weightSum + w, wPos);
             }
         }
 
-        const int4 finalI = select(convert_int4(curU), convert_int4_rte(sampleSum / weightSum), isgreater(weightSum, (float4)0.0f));
+        const int4 finalI = convert_int4_rte(sampleSum / weightSum);
         const uchar4 outU = convert_uchar4(clamp(finalI, (int4)0, (int4)255));
         *((__global uint *)(dst + y * dst_pitch + x)) = as_uint(outU);
         return;
