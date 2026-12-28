@@ -814,14 +814,84 @@ __kernel void kernel_rtgmc_search_prefilter_repair_temporal(
     rtgmc_search_prefilter_pixel_store(delta, planePitch, x, y, rtgmc_search_prefilter_makediff_value(ref, value));
 }
 
+#if RTGMC_SEARCH_PREFILTER_PIXEL_MAX <= 255
+static inline uint rtgmc_search_prefilter_temporal_tr2_u4(
+    const uint a0, const uint a1, const uint a2, const uint a3, const uint a4) {
+    // 8bit画素(0..255)では最大値16*255+4=4084でushortに収まり、>>4の結果も0..255のためclamp不要。
+    const ushort4 p0 = convert_ushort4(as_uchar4(a0));
+    const ushort4 p1 = convert_ushort4(as_uchar4(a1));
+    const ushort4 p2 = convert_ushort4(as_uchar4(a2));
+    const ushort4 p3 = convert_ushort4(as_uchar4(a3));
+    const ushort4 p4 = convert_ushort4(as_uchar4(a4));
+    const ushort4 val = (p0 + (ushort4)4 * (p1 + p3) + (ushort4)6 * p2 + p4 + (ushort4)4) >> (ushort4)4;
+    return as_uint(convert_uchar4(val));
+}
+
+static inline uint rtgmc_search_prefilter_temporal_tr1_u4(
+    const uint a1, const uint a2, const uint a3) {
+    const ushort4 p1 = convert_ushort4(as_uchar4(a1));
+    const ushort4 p2 = convert_ushort4(as_uchar4(a2));
+    const ushort4 p3 = convert_ushort4(as_uchar4(a3));
+    const ushort4 val = (p1 + (ushort4)2 * p2 + p3 + (ushort4)2) >> (ushort4)2;
+    return as_uint(convert_uchar4(val));
+}
+#endif
+
 // 無修復かつ中間ダンプ不要時(既定faster等)に、TC計算結果をdelta/FC中間コピーを経由せず直接dstへ書き出す。
-// 1 work-itemあたり横4画素を処理し、8bit整列時はuintロード/ストアでメモリ帯域を引き出す。
-__attribute__((reqd_work_group_size(32, 8, 1)))
+// 8bit時は1 work-itemあたり横16画素(uint4)をushort4演算で処理し、コアレス幅とSIMD効率を高める。
+__attribute__((reqd_work_group_size(16, 8, 1)))
 __kernel void kernel_rtgmc_search_prefilter_temporal_direct(
     __global const uchar *prev2, __global const uchar *prev, __global const uchar *cur,
     __global const uchar *next, __global const uchar *next2, const int srcPitch,
     __global uchar *dst, const int dstPitch,
     const int width, const int height, const int tr0, __global const uint *sceneFlags) {
+#if RTGMC_SEARCH_PREFILTER_PIXEL_MAX <= 255
+    const int x = (int)get_global_id(0) * 16;
+    const int y = (int)get_global_id(1);
+    if (x >= width || y >= height) {
+        return;
+    }
+    if (sceneFlags != 0 && tr0 >= 1) {
+        prev = sceneFlags[0] ? cur : prev;
+        next = sceneFlags[1] ? cur : next;
+        if (tr0 >= 2) {
+            prev2 = sceneFlags[2] ? cur : prev2;
+            next2 = sceneFlags[3] ? cur : next2;
+        }
+    }
+    if (sizeof(TypePixel) == 1 && x + 15 < width && ((srcPitch | dstPitch) & 15) == 0) {
+        const size_t sOff = (size_t)y * (size_t)srcPitch + (size_t)x;
+        const size_t dOff = (size_t)y * (size_t)dstPitch + (size_t)x;
+        const uint4 cRaw = *(const __global uint4 *)(cur + sOff);
+        uint4 outRaw = cRaw;
+        if (tr0 >= 2) {
+            const uint4 p0 = *(const __global uint4 *)(prev2 + sOff);
+            const uint4 p1 = *(const __global uint4 *)(prev + sOff);
+            const uint4 p3 = *(const __global uint4 *)(next + sOff);
+            const uint4 p4 = *(const __global uint4 *)(next2 + sOff);
+            outRaw = (uint4)(
+                rtgmc_search_prefilter_temporal_tr2_u4(p0.x, p1.x, cRaw.x, p3.x, p4.x),
+                rtgmc_search_prefilter_temporal_tr2_u4(p0.y, p1.y, cRaw.y, p3.y, p4.y),
+                rtgmc_search_prefilter_temporal_tr2_u4(p0.z, p1.z, cRaw.z, p3.z, p4.z),
+                rtgmc_search_prefilter_temporal_tr2_u4(p0.w, p1.w, cRaw.w, p3.w, p4.w));
+        } else if (tr0 >= 1) {
+            const uint4 p1 = *(const __global uint4 *)(prev + sOff);
+            const uint4 p3 = *(const __global uint4 *)(next + sOff);
+            outRaw = (uint4)(
+                rtgmc_search_prefilter_temporal_tr1_u4(p1.x, cRaw.x, p3.x),
+                rtgmc_search_prefilter_temporal_tr1_u4(p1.y, cRaw.y, p3.y),
+                rtgmc_search_prefilter_temporal_tr1_u4(p1.z, cRaw.z, p3.z),
+                rtgmc_search_prefilter_temporal_tr1_u4(p1.w, cRaw.w, p3.w));
+        }
+        *(__global uint4 *)(dst + dOff) = outRaw;
+        return;
+    }
+    for (int dx = 0; dx < 16 && x + dx < width; dx++) {
+        const int value = rtgmc_search_prefilter_temporal_candidate_value(
+            prev2, prev, cur, next, next2, srcPitch, width, height, x + dx, y, tr0);
+        rtgmc_search_prefilter_pixel_store(dst, dstPitch, x + dx, y, value);
+    }
+#else
     const int x = (int)get_global_id(0) * 4;
     const int y = (int)get_global_id(1);
     if (x >= width || y >= height) {
@@ -835,34 +905,12 @@ __kernel void kernel_rtgmc_search_prefilter_temporal_direct(
             next2 = sceneFlags[3] ? cur : next2;
         }
     }
-    if (sizeof(TypePixel) == 1 && x + 3 < width && ((srcPitch | dstPitch) & 3) == 0) {
-        const size_t sOff = (size_t)y * (size_t)srcPitch + (size_t)x;
-        const size_t dOff = (size_t)y * (size_t)dstPitch + (size_t)x;
-        const uint cRaw = *(const __global uint *)(cur + sOff);
-        uint outRaw = cRaw;
-        if (tr0 >= 2) {
-            const int4 p0 = convert_int4(as_uchar4(*(const __global uint *)(prev2 + sOff)));
-            const int4 p1 = convert_int4(as_uchar4(*(const __global uint *)(prev + sOff)));
-            const int4 p2 = convert_int4(as_uchar4(cRaw));
-            const int4 p3 = convert_int4(as_uchar4(*(const __global uint *)(next + sOff)));
-            const int4 p4 = convert_int4(as_uchar4(*(const __global uint *)(next2 + sOff)));
-            const int4 val = (p0 + 4 * p1 + 6 * p2 + 4 * p3 + p4 + 4) >> 4;
-            outRaw = as_uint(convert_uchar4(clamp(val, (int4)0, (int4)RTGMC_SEARCH_PREFILTER_PIXEL_MAX)));
-        } else if (tr0 >= 1) {
-            const int4 p1 = convert_int4(as_uchar4(*(const __global uint *)(prev + sOff)));
-            const int4 p2 = convert_int4(as_uchar4(cRaw));
-            const int4 p3 = convert_int4(as_uchar4(*(const __global uint *)(next + sOff)));
-            const int4 val = (p1 + 2 * p2 + p3 + 2) >> 2;
-            outRaw = as_uint(convert_uchar4(clamp(val, (int4)0, (int4)RTGMC_SEARCH_PREFILTER_PIXEL_MAX)));
-        }
-        *(__global uint *)(dst + dOff) = outRaw;
-        return;
-    }
     for (int dx = 0; dx < 4 && x + dx < width; dx++) {
         const int value = rtgmc_search_prefilter_temporal_candidate_value(
             prev2, prev, cur, next, next2, srcPitch, width, height, x + dx, y, tr0);
         rtgmc_search_prefilter_pixel_store(dst, dstPitch, x + dx, y, value);
     }
+#endif
 }
 
 static inline int rtgmc_search_prefilter_repair_stage_value(

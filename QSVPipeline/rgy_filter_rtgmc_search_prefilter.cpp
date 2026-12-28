@@ -388,8 +388,9 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitFieldStableSearch(const int planeInde
         && ((prm.repairProfile.restoreFlags & RGY_RTGMC_REPAIR_RESTORE_ENABLED) == 0);
     if (!needRepairIntermediates && repairDisabled && !m_searchLumaDumpEnabled) {
         // 無修復時はdelta/FCの中間バッファと2回のコピー(repair_apply/copy_from_plane)を省略し直接dstへ出力する。
+        const int pixPerItem = (RGY_CSP_BIT_DEPTH[cur.csp] <= 8) ? 16 : 4;
         return m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_temporal_direct").config(
-            queue, RGYWorkSize(32, 8), RGYWorkSize(divCeil(cur.width, 4), cur.height), waitEvents, event).launch(
+            queue, RGYWorkSize(16, 8), RGYWorkSize(divCeil(cur.width, pixPerItem), cur.height), waitEvents, event).launch(
                 (cl_mem)prev2.ptr[0], (cl_mem)prev.ptr[0], (cl_mem)cur.ptr[0],
                 (cl_mem)next.ptr[0], (cl_mem)next2.ptr[0], cur.pitch[0],
                 (cl_mem)dst.ptr[0], dst.pitch[0], cur.width, cur.height, prm.tr0, sceneFlags);
