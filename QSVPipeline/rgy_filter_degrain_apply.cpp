@@ -1370,7 +1370,7 @@ RGY_ERR RGYFilterDegrain::emitDegrainFrame(const RGYFilterDegrainFrameSet &frame
                 && ((planePitch & 3) == 0);
             if (useFastU8x4) {
                 return program->kernel("kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4").config(
-                    queue, RGYWorkSize(4, 16), RGYWorkSize(divCeil(planeDst.width, 4), planeDst.height), { planEvent }, planeEvent).launch(
+                    queue, RGYWorkSize(4, 16), RGYWorkSize(divCeil(planeDst.width, 4), divCeil(planeDst.height, 64) * 16), { planEvent }, planeEvent).launch(
                     (cl_mem)planeDst.ptr[0], planeDst.pitch[0],
                     (cl_mem)planeCur.ptr[0], planePitch,
                     (cl_mem)refPlanes[0].ptr[0],
