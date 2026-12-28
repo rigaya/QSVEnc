@@ -1173,19 +1173,39 @@ RGY_ERR RGYFilterDegrain::emitDegrainFrame(const RGYFilterDegrainFrameSet &frame
     }
     if (copyChromaOnly) {
         // Yは全画素を描画し、解析範囲外も現在画像で埋めるため、保持するUVだけをコピーする。
-        std::vector<RGYOpenCLEvent> chromaCopyEvents;
-        for (size_t i = 0; i < chromaPlanes.size(); i++) {
-            RGYOpenCLEvent chromaCopyEvent;
-            err = m_cl->copyPlane(&chromaDst[i], &chromaCur[i], nullptr, queue, initialWaitEvents, &chromaCopyEvent,
+        // 3プレーンGPUバッファではYポインタをdstと一致させた一時FrameInfoでcopyFrameを呼び、
+        // copyFrameKernelの同一プレーン自動スキップ機能を使ってU/Vを1起動へ統合する。
+        if (RGY_CSP_PLANES[frames.cur->csp] == 3
+            && ppOutputFrames[0]->csp == frames.cur->csp
+            && ppOutputFrames[0]->mem_type == RGY_MEM_TYPE_GPU
+            && frames.cur->mem_type == RGY_MEM_TYPE_GPU
+            && !ppOutputFrames[0]->singleAlloc && !frames.cur->singleAlloc
+            && ppOutputFrames[0]->ptr[0] != nullptr && ppOutputFrames[0]->pitch[0] > 0) {
+            RGYFrameInfo srcChromaOnly = *frames.cur;
+            srcChromaOnly.ptr[0] = ppOutputFrames[0]->ptr[0];
+            srcChromaOnly.pitch[0] = ppOutputFrames[0]->pitch[0];
+            err = m_cl->copyFrame(ppOutputFrames[0], &srcChromaOnly, nullptr, queue, initialWaitEvents, &copyEvent,
                 RGYFrameCopyMode::FRAME, "degrain.degrain_prepare_copy");
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("failed to prepare degrain degrain output: %s.\n"), get_err_mes(err));
                 return err;
             }
-            chromaCopyEvents.push_back(chromaCopyEvent);
+            initialWaitEvents = { copyEvent };
+        } else {
+            std::vector<RGYOpenCLEvent> chromaCopyEvents;
+            for (size_t i = 0; i < chromaPlanes.size(); i++) {
+                RGYOpenCLEvent chromaCopyEvent;
+                err = m_cl->copyPlane(&chromaDst[i], &chromaCur[i], nullptr, queue, initialWaitEvents, &chromaCopyEvent,
+                    RGYFrameCopyMode::FRAME, "degrain.degrain_prepare_copy");
+                if (err != RGY_ERR_NONE) {
+                    AddMessage(RGY_LOG_ERROR, _T("failed to prepare degrain degrain output: %s.\n"), get_err_mes(err));
+                    return err;
+                }
+                chromaCopyEvents.push_back(chromaCopyEvent);
+            }
+            // 両平面の完了をY描画へ接続し、in-order queueの暗黙の順序には依存しない。
+            initialWaitEvents = std::move(chromaCopyEvents);
         }
-        // 両平面の完了をY描画へ接続し、in-order queueの暗黙の順序には依存しない。
-        initialWaitEvents = std::move(chromaCopyEvents);
     } else if (copyDegrainOutput) {
         err = m_cl->copyFrame(ppOutputFrames[0], frames.cur, nullptr, queue, initialWaitEvents, &copyEvent, RGYFrameCopyMode::FRAME, "degrain.degrain_prepare_copy");
         if (err != RGY_ERR_NONE) {

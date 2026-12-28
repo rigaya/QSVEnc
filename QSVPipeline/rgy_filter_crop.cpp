@@ -95,6 +95,37 @@ RGY_ERR RGYFilterCspCrop::convertCspFromNV12(RGYFrameInfo *pOutputFrame, const R
     //Y
     auto planeDstY = getPlane(pOutputFrame, RGY_PLANE_Y);
     auto planeSrcY = getPlane(pInputFrame, RGY_PLANE_Y);
+    if (pInputFrame->csp == RGY_CSP_NV12 && pOutputFrame->csp == RGY_CSP_YV12
+        && pInputFrame->mem_type == RGY_MEM_TYPE_GPU && pOutputFrame->mem_type == RGY_MEM_TYPE_GPU) {
+        auto planeDstU = getPlane(pOutputFrame, RGY_PLANE_U);
+        auto planeDstV = getPlane(pOutputFrame, RGY_PLANE_V);
+        auto planeSrcC = getPlane(pInputFrame, RGY_PLANE_C);
+        const bool canFused8 = !isImageMemory(planeSrcY.mem_type) && !isImageMemory(planeSrcC.mem_type)
+            && !isImageMemory(planeDstY.mem_type) && !isImageMemory(planeDstU.mem_type) && !isImageMemory(planeDstV.mem_type)
+            && planeDstY.width == planeDstU.width * 2 && planeDstY.height == planeDstU.height * 2
+            && planeDstU.width == planeDstV.width && planeDstU.height == planeDstV.height
+            && (planeDstY.width & 15) == 0 && (planeDstY.height & 1) == 0
+            && (pCropParam->crop.e.left & 15) == 0 && (pCropParam->crop.e.up & 1) == 0
+            && planeDstU.pitch[0] == planeDstV.pitch[0]
+            && ((planeDstY.pitch[0] | planeDstU.pitch[0] | planeSrcY.pitch[0] | planeSrcC.pitch[0]) & 15) == 0;
+        if (canFused8) {
+            const int widthY16 = planeDstY.width >> 4;
+            RGYWorkSize local(16, 8);
+            RGYWorkSize global(widthY16, planeDstY.height + planeDstU.height);
+            auto err = copyProgram->kernel("kernel_crop_nv12_yv12_all").config(queue, local, global, wait_events, event).launch(
+                (cl_mem)planeDstY.ptr[0], planeDstY.pitch[0],
+                (cl_mem)planeDstU.ptr[0], (cl_mem)planeDstV.ptr[0], planeDstU.pitch[0],
+                (cl_mem)planeSrcY.ptr[0], planeSrcY.pitch[0],
+                (cl_mem)planeSrcC.ptr[0], planeSrcC.pitch[0],
+                widthY16, planeDstY.height,
+                pCropParam->crop.e.left, pCropParam->crop.e.up);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_nv12_yv12_all (convertCspFromNV12(%s -> %s)): %s.\n"),
+                    RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
+            }
+            return err;
+        }
+    }
     RGY_ERR errY = RGY_ERR_NONE;
     if (pOutputFrame->csp == RGY_CSP_YUV444_F32) {
         RGYWorkSize local(32, 8);
@@ -251,6 +282,42 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
         return RGY_ERR_NONE;
     }
     //Y
+    if (pInputFrame->csp == RGY_CSP_YV12 && pOutputFrame->csp == RGY_CSP_NV12
+        && pInputFrame->mem_type == RGY_MEM_TYPE_GPU && pOutputFrame->mem_type == RGY_MEM_TYPE_GPU) {
+        auto planeDstY = getPlane(pOutputFrame, RGY_PLANE_Y);
+        auto planeDstC = getPlane(pOutputFrame, RGY_PLANE_C);
+        auto planeSrcY = getPlane(pInputFrame, RGY_PLANE_Y);
+        auto planeSrcU = getPlane(pInputFrame, RGY_PLANE_U);
+        auto planeSrcV = getPlane(pInputFrame, RGY_PLANE_V);
+        const auto isImgMem = [](const RGY_MEM_TYPE memType) {
+            return memType == RGY_MEM_TYPE_GPU_IMAGE || memType == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
+        };
+        const bool canFused8 = !isImgMem(planeDstY.mem_type) && !isImgMem(planeDstC.mem_type)
+            && !isImgMem(planeSrcY.mem_type) && !isImgMem(planeSrcU.mem_type) && !isImgMem(planeSrcV.mem_type)
+            && planeDstY.width == planeSrcU.width * 2 && planeDstY.height == planeSrcU.height * 2
+            && planeSrcU.width == planeSrcV.width && planeSrcU.height == planeSrcV.height
+            && (planeDstY.width & 15) == 0 && (planeDstY.height & 1) == 0
+            && (pCropParam->crop.e.left & 15) == 0 && (pCropParam->crop.e.up & 1) == 0
+            && planeSrcU.pitch[0] == planeSrcV.pitch[0]
+            && ((planeDstY.pitch[0] | planeDstC.pitch[0] | planeSrcY.pitch[0] | planeSrcU.pitch[0]) & 15) == 0;
+        if (canFused8) {
+            const int widthY16 = planeDstY.width >> 4;
+            RGYWorkSize local(16, 8);
+            RGYWorkSize global(widthY16, planeDstY.height + planeSrcU.height);
+            auto err = copyProgram->kernel("kernel_crop_yv12_nv12_all").config(queue, local, global, wait_events, event).launch(
+                (cl_mem)planeDstY.ptr[0], planeDstY.pitch[0],
+                (cl_mem)planeDstC.ptr[0], planeDstC.pitch[0],
+                (cl_mem)planeSrcY.ptr[0], planeSrcY.pitch[0],
+                (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0], planeSrcU.pitch[0],
+                widthY16, planeDstY.height,
+                pCropParam->crop.e.left, pCropParam->crop.e.up);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_yv12_nv12_all (convertCspFromYV12(%s -> %s)): %s.\n"),
+                    RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
+            }
+            return err;
+        }
+    }
     if (pOutputFrame->csp == pInputFrame->csp
         || (pOutputFrame->csp != RGY_CSP_YUV444_F32
             && pInputFrame->mem_type == RGY_MEM_TYPE_GPU

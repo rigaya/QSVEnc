@@ -478,6 +478,36 @@ __kernel void kernel_crop_nv12_yv12(
 #endif
 }
 
+#if !IMAGE_SRC && !IMAGE_DST && in_bit_depth == 8 && out_bit_depth == 8
+// 8bit GPUバッファ向け: NV12 -> YV12 のYコピーとUVデインターリーブを1起動へ融合し、
+// 1スレッド横16バイト(Y: uint4、UV: uint4 -> uint2 x 2)のコアレス転送で処理する。
+__attribute__((reqd_work_group_size(16, 8, 1)))
+__kernel void kernel_crop_nv12_yv12_all(
+    __global uchar *restrict dstY, int dstPitchY,
+    __global uchar *restrict dstU, __global uchar *restrict dstV, int dstPitchUV,
+    const __global uchar *restrict srcY, int srcPitchY,
+    const __global uchar *restrict srcC, int srcPitchC,
+    int widthY16, int heightY,
+    int cropX, int cropY
+) {
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    const int heightUV = heightY >> 1;
+    if (x >= widthY16 || y >= heightY + heightUV) {
+        return;
+    }
+    if (y < heightY) {
+        const uint4 val = ((const __global uint4 *)(srcY + (y + cropY) * srcPitchY + cropX))[x];
+        ((__global uint4 *)(dstY + y * dstPitchY))[x] = val;
+    } else {
+        const int uv_y = y - heightY;
+        const uchar16 uv = as_uchar16(((const __global uint4 *)(srcC + (uv_y + (cropY >> 1)) * srcPitchC + cropX))[x]);
+        ((__global uint2 *)(dstU + uv_y * dstPitchUV))[x] = as_uint2(uv.even);
+        ((__global uint2 *)(dstV + uv_y * dstPitchUV))[x] = as_uint2(uv.odd);
+    }
+}
+#endif
+
 __kernel void kernel_crop_nv12_yuv444(
 #if IMAGE_DST
     __write_only image2d_t dstU,
@@ -704,6 +734,40 @@ __kernel void kernel_crop_yv12_nv12(
     }
 #endif
 }
+
+#if !IMAGE_SRC && !IMAGE_DST && in_bit_depth == 8 && out_bit_depth == 8
+// 8bit GPUバッファ向け: YV12 -> NV12 のYコピーとUVインターリーブを1起動へ融合し、
+// 1スレッド横16バイト(Y: uint4、UV: uint2 x 2 -> uint4)のコアレス転送で処理する。
+__attribute__((reqd_work_group_size(16, 8, 1)))
+__kernel void kernel_crop_yv12_nv12_all(
+    __global uchar *restrict dstY, int dstPitchY,
+    __global uchar *restrict dstC, int dstPitchC,
+    const __global uchar *restrict srcY, int srcPitchY,
+    const __global uchar *restrict srcU, const __global uchar *restrict srcV, int srcPitchUV,
+    int widthY16, int heightY,
+    int cropX, int cropY
+) {
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    const int heightUV = heightY >> 1;
+    if (x >= widthY16 || y >= heightY + heightUV) {
+        return;
+    }
+    if (y < heightY) {
+        const uint4 val = ((const __global uint4 *)(srcY + (y + cropY) * srcPitchY + cropX))[x];
+        ((__global uint4 *)(dstY + y * dstPitchY))[x] = val;
+    } else {
+        const int uv_y = y - heightY;
+        const int srcRowOff = (uv_y + (cropY >> 1)) * srcPitchUV + (cropX >> 1);
+        const uchar8 u8 = as_uchar8(((const __global uint2 *)(srcU + srcRowOff))[x]);
+        const uchar8 v8 = as_uchar8(((const __global uint2 *)(srcV + srcRowOff))[x]);
+        const uchar16 uv = (uchar16)(
+            u8.s0, v8.s0, u8.s1, v8.s1, u8.s2, v8.s2, u8.s3, v8.s3,
+            u8.s4, v8.s4, u8.s5, v8.s5, u8.s6, v8.s6, u8.s7, v8.s7);
+        ((__global uint4 *)(dstC + uv_y * dstPitchC))[x] = as_uint4(uv);
+    }
+}
+#endif
 
 __kernel void kernel_crop_c_yv12_yuv444(
 #if IMAGE_DST
