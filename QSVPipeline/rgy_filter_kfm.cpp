@@ -957,15 +957,21 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
                 auto program = cl->buildResource(_T("RGY_FILTER_KFM_UCF_CL"), _T("EXE_DATA"), subgroupOptions);
                 if (program) {
                     const RGYWorkSize local(32, 8);
-                    const int subgroupSize = (int)program->kernel("kernel_kfm_ucf_analyze_partial")
-                        .config(cl->queue(), local, local).subGroupSize();
+                    // analyze_partialの部分和配列は1ワークグループあたり32サブグループ分。
+                    const auto launch = program->kernel("kernel_kfm_ucf_analyze_partial").config(cl->queue(), local, local);
+                    const auto subgroupCount = launch.subGroupCount();
+                    if (subgroupCount > 0 && subgroupCount <= 32) {
+                        if (log) {
+                            log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP,
+                                _T("kfm: UCFノイズ集計はsubgroup経路を選択 (SG %d、%d群)。\n"), (int)launch.subGroupSize(), (int)subgroupCount);
+                        }
+                        return program;
+                    }
                     if (log) {
                         log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP,
-                            _T("kfm: UCFノイズ集計はsubgroup経路を選択 (SG %d)。\n"), subgroupSize);
+                            _T("kfm: UCFのsubgroup数(%d)が不明または上限外のためlocal集計版を再ビルドする。\n"), (int)subgroupCount);
                     }
-                    return program;
-                }
-                if (log) {
+                } else if (log) {
                     log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP,
                         _T("kfm: UCFのsubgroupビルドに失敗したためlocal集計版を再ビルドする。\n"));
                 }
