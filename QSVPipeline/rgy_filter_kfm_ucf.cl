@@ -38,6 +38,14 @@
 #define bit_depth 8
 #endif
 
+#ifndef __has_builtin
+#define __has_builtin(x) 0
+#endif
+
+#if defined(cl_amd_media_ops)
+#pragma OPENCL EXTENSION cl_amd_media_ops : enable
+#endif
+
 #define KFM_CAT_(a, b) a##b
 #define KFM_CAT(a, b) KFM_CAT_(a, b)
 #define Type4 KFM_CAT(Type, 4)
@@ -900,6 +908,16 @@ static inline uint kfm_ucf_hsum_us4(const ushort4 v) {
     return (uint)((ushort)(v.x + v.y) + (ushort)(v.z + v.w));
 }
 
+static inline uint kfm_ucf_sad_u4_8bit(const uint a, const uint b, const uint acc) {
+#if __has_builtin(__builtin_amdgcn_sad_u8)
+    return __builtin_amdgcn_sad_u8(a, b, acc);
+#elif defined(cl_amd_media_ops)
+    return amd_sad(a, b, acc);
+#else
+    return acc + kfm_ucf_hsum_us4(abs(convert_short4(as_uchar4(a)) - convert_short4(as_uchar4(b))));
+#endif
+}
+
 static inline uint kfm_ucf_combe_u4_8bit(const uint a, const uint b, const uint c, const uint d, const uint e) {
     const short4 sa = convert_short4(as_uchar4(a));
     const short4 sb = convert_short4(as_uchar4(b));
@@ -923,13 +941,18 @@ __kernel void kernel_kfm_ucf_analyze_partial(
     const int localLinear = get_local_id(0) + 32 * get_local_id(1);
     const int groupLinear = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     // 8bitは縦2行ペア×横16画素(32画素/スレッド)を処理しても部分和は256*32*1530=12.5Mでuintに収まる。
+    // サブグループ有効時は最大32サブグループ(最小sg=8)分のみ確保し、LDSを6144B->768Bへ削減する。
+#if KFM_UCF_SUBGROUP && !defined(KFM_UCF_DISABLE_SUBGROUPS)
+    __local uint partial[6][32];
+#else
     __local uint partial[6][256];
+#endif
     uint sums[6] = { 0, 0, 0, 0, 0, 0 };
 #if bit_depth <= 8
     // 8bitでは偶数行y0と奇数行y0+1をペア処理し、src0(10->6行)・src1(5->3行)の重複読込40%削減、
     // y&1の分岐発散解消、およびworkgroup数・リダクション回数の半減を同時に実現する。
     const int y0 = (int)get_global_id(1) * 2;
-    #pragma unroll
+    __attribute__((opencl_unroll_hint(1)))
     for (int r = 0; r < 2; r++) {
         const int y = y0 + r;
         if (y < noiseHeight) {
@@ -938,19 +961,14 @@ __kernel void kernel_kfm_ucf_analyze_partial(
                 const uint4 w0 = *(const __global uint4 *)(noise0 + byteOff);
                 const uint4 w1 = *(const __global uint4 *)(noise1 + byteOff);
                 const uint4 w2 = *(const __global uint4 *)(noise2 + byteOff);
-                const uint a0[4] = { w0.x, w0.y, w0.z, w0.w };
-                const uint a1[4] = { w1.x, w1.y, w1.z, w1.w };
-                const uint a2[4] = { w2.x, w2.y, w2.z, w2.w };
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    const short4 s0 = convert_short4(as_uchar4(a0[j]));
-                    const short4 s1 = convert_short4(as_uchar4(a1[j]));
-                    const short4 s2 = convert_short4(as_uchar4(a2[j]));
-                    sums[0] += kfm_ucf_hsum_us4(abs(s0 - (short4)128));
-                    sums[1] += kfm_ucf_hsum_us4(abs(s1 - (short4)128));
-                    sums[2] += kfm_ucf_hsum_us4(abs(s1 - s0));
-                    sums[3] += kfm_ucf_hsum_us4(abs(s2 - s1));
-                }
+                sums[0] = kfm_ucf_sad_u4_8bit(w0.x, 0x80808080u, kfm_ucf_sad_u4_8bit(w0.y, 0x80808080u,
+                          kfm_ucf_sad_u4_8bit(w0.z, 0x80808080u, kfm_ucf_sad_u4_8bit(w0.w, 0x80808080u, sums[0]))));
+                sums[1] = kfm_ucf_sad_u4_8bit(w1.x, 0x80808080u, kfm_ucf_sad_u4_8bit(w1.y, 0x80808080u,
+                          kfm_ucf_sad_u4_8bit(w1.z, 0x80808080u, kfm_ucf_sad_u4_8bit(w1.w, 0x80808080u, sums[1]))));
+                sums[2] = kfm_ucf_sad_u4_8bit(w1.x, w0.x, kfm_ucf_sad_u4_8bit(w1.y, w0.y,
+                          kfm_ucf_sad_u4_8bit(w1.z, w0.z, kfm_ucf_sad_u4_8bit(w1.w, w0.w, sums[2]))));
+                sums[3] = kfm_ucf_sad_u4_8bit(w2.x, w1.x, kfm_ucf_sad_u4_8bit(w2.y, w1.y,
+                          kfm_ucf_sad_u4_8bit(w2.z, w1.z, kfm_ucf_sad_u4_8bit(w2.w, w1.w, sums[3]))));
             } else {
                 const int pitch4 = noisePitch >> 2;
                 const int rowOff = y * pitch4;
@@ -958,13 +976,13 @@ __kernel void kernel_kfm_ucf_analyze_partial(
                     const int x = baseX + j;
                     if (x < noiseWidth4) {
                         const int off = x + rowOff;
-                        const short4 s0 = convert_short4(((const __global uchar4 *)noise0)[off]);
-                        const short4 s1 = convert_short4(((const __global uchar4 *)noise1)[off]);
-                        const short4 s2 = convert_short4(((const __global uchar4 *)noise2)[off]);
-                        sums[0] += kfm_ucf_hsum_us4(abs(s0 - (short4)128));
-                        sums[1] += kfm_ucf_hsum_us4(abs(s1 - (short4)128));
-                        sums[2] += kfm_ucf_hsum_us4(abs(s1 - s0));
-                        sums[3] += kfm_ucf_hsum_us4(abs(s2 - s1));
+                        const uint s0 = ((const __global uint *)noise0)[off];
+                        const uint s1 = ((const __global uint *)noise1)[off];
+                        const uint s2 = ((const __global uint *)noise2)[off];
+                        sums[0] = kfm_ucf_sad_u4_8bit(s0, 0x80808080u, sums[0]);
+                        sums[1] = kfm_ucf_sad_u4_8bit(s1, 0x80808080u, sums[1]);
+                        sums[2] = kfm_ucf_sad_u4_8bit(s1, s0, sums[2]);
+                        sums[3] = kfm_ucf_sad_u4_8bit(s2, s1, sums[3]);
                     }
                 }
             }
