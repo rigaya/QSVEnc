@@ -65,6 +65,15 @@
 #ifndef NNEDI_PRED_SUBGROUP_SIZE
 #define NNEDI_PRED_SUBGROUP_SIZE 0
 #endif
+#ifndef __has_builtin
+#define __has_builtin(x) 0
+#endif
+#ifndef NNEDI_AMD
+#define NNEDI_AMD 0
+#endif
+#ifndef NNEDI_KHR_SUBGROUP
+#define NNEDI_KHR_SUBGROUP 0
+#endif
 #if NNEDI_PRED_K != (NNEDI_PRED_XDIA * NNEDI_PRED_YDIA)
 #error "NNEDI_PRED_K must match NNEDI_PRED_XDIA * NNEDI_PRED_YDIA"
 #endif
@@ -129,6 +138,8 @@
 #if !(NNEDI_PRED_SUBGROUP_SIZE == 16 || NNEDI_PRED_SUBGROUP_SIZE == 32)
 #error "NNEDI_PRED_SUBGROUP_SIZE must be 16 or 32 when NNEDI_PRED_SUBGROUP_OPT is enabled"
 #endif
+#endif
+#if NNEDI_PRED_SUBGROUP_OPT || NNEDI_KHR_SUBGROUP
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 #endif
 
@@ -525,11 +536,19 @@ static inline void nnedi_prescreen_cache_weights(
     }
 }
 
+#if NNEDI_AMD
+// AMD GPUではprescreen重みを__global constのまま参照することでSMEM(スカラーキャッシュ/SGPR)に乗り、
+// LDS経由でのVGPR大量消費とレジスタスピルを回避できる。
+#define NNEDI_PRE_WEIGHT_AS __global
+#else
+#define NNEDI_PRE_WEIGHT_AS __local
+#endif
+
 #if NNEDI_BIT_DEPTH <= 8
 static inline void nnedi_prescreen_accumulate_pair_row_u8(
     const uint a0, const uint a1, const uint a2, const uint a3, const uint a4,
     const uint b0, const uint b1, const uint b2, const uint b3, const uint b4,
-    const __local float4 *restrict weights,
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict weights,
     float4 *restrict hiddenDot0,
     float4 *restrict hiddenDot1
 ) {
@@ -585,7 +604,7 @@ static inline float4 nnedi_prescreen_accumulate_aligned_window4(
     const int4 v2,
     const int4 v3,
     const int4 v4,
-    const __local float4 *restrict weights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict weights
 ) {
     float4 sum = (float4)(0.0f);
     sum = fma((float4)((float)v0.z), weights[ 0], sum);
@@ -612,7 +631,7 @@ static inline float4 nnedi_prescreen_hidden_response4(
     const int refPitch4,
     const int xbase,
     const int ybase,
-    const __local float4 *restrict prescreenWeights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict prescreenWeights
 ) {
     float4 sum = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
     for (int y = 0; y < NNEDI_PRE_SAMPLE_ROWS; y++) {
@@ -622,7 +641,7 @@ static inline float4 nnedi_prescreen_hidden_response4(
         const int4 v2 = nnedi_to_int4(ref4[xbase + 2 + refRow]);
         const int4 v3 = nnedi_to_int4(ref4[xbase + 3 + refRow]);
         const int4 v4 = nnedi_to_int4(ref4[xbase + 4 + refRow]);
-        const __local float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
+        const NNEDI_PRE_WEIGHT_AS float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
         sum += nnedi_prescreen_accumulate_aligned_window4(v0, v1, v2, v3, v4, rowWeights);
     }
     return sum;
@@ -630,7 +649,7 @@ static inline float4 nnedi_prescreen_hidden_response4(
 
 static inline float4 nnedi_prescreen_hidden_activation4(
     const float4 hiddenDot,
-    const __local float4 *restrict prescreenWeights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict prescreenWeights
 ) {
     const float4 hiddenInput = fma(
         hiddenDot,
@@ -641,9 +660,9 @@ static inline float4 nnedi_prescreen_hidden_activation4(
 
 static inline float4 nnedi_prescreen_output_logits4(
     const float4 hiddenActivation,
-    const __local float4 *restrict prescreenWeights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict prescreenWeights
 ) {
-    const __local float4 *outputMix = prescreenWeights + NNEDI_PRE_OUTPUT_MIX4_OFFSET;
+    const NNEDI_PRE_WEIGHT_AS float4 *outputMix = prescreenWeights + NNEDI_PRE_OUTPUT_MIX4_OFFSET;
     return (float4)(
         dot(hiddenActivation, outputMix[0]),
         dot(hiddenActivation, outputMix[1]),
@@ -657,7 +676,7 @@ static inline float4 nnedi_prescreen_classify4(
     const int refOffset,
     const int xbase,
     const int ybase,
-    const __local float4 *restrict prescreenWeights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict prescreenWeights
 ) {
     const __global Type4 *ref4 = (const __global Type4 *)(pRef + refOffset);
     const int refPitch4 = refPitch / (4 * (int)sizeof(Type));
@@ -740,6 +759,27 @@ static inline void nnedi_predictor_expand_tile_masks(
             candidatePrefix[idx1] = carry + s1 - v1;
         }
 #endif
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int index = candidatePrefix[sgId] + sgInc - count;
+#elif NNEDI_KHR_SUBGROUP
+    // AMD GPU等のcl_khr_subgroups向け: 2回のbarrierのみでprefix scanを完了する (Wave32/Wave64両対応)。
+    const uint sgSize = get_sub_group_size();
+    const uint sgId = get_sub_group_id();
+    const uint sgLane = get_sub_group_local_id();
+    const int sgInc = sub_group_scan_inclusive_add(count);
+    if (sgLane == sgSize - 1u) {
+        candidatePrefix[sgId] = sgInc;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid == 0) {
+        const uint numSg = get_num_sub_groups();
+        int acc = 0;
+        for (uint i = 0u; i < numSg; i++) {
+            const int v = candidatePrefix[i];
+            candidatePrefix[i] = acc;
+            acc += v;
+        }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     int index = candidatePrefix[sgId] + sgInc - count;
@@ -829,19 +869,25 @@ __kernel void kernel_nnedi_prescreen_cubic(
     const int ybase0 = ty0 + get_group_id(1) * NNEDI_TILE_ROWS;
     const int ybase1 = ybase0 + 1;
 
+#if NNEDI_AMD
+    const __global float4 *restrict prescreenWeights = (const __global float4 *restrict)weights;
+#else
     __local float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
+#endif
 #if NNEDI_BIT_DEPTH <= 8
     // 5x4窓の横5倍・縦4倍の重複グローバル読込とfallback cubicの4回再読込を排除するため、
     // タイル+haloを1回のbarrierでSLMへキャッシュする (stride +5でバンク競合回避)。
     __local uint refTile[NNEDI_TILE_ROWS + 3][NNEDI_TILE_GROUPS_X + 5];
 #endif
-#if NNEDI_INTEL_SUBGROUP
+#if NNEDI_INTEL_SUBGROUP || NNEDI_KHR_SUBGROUP
     __local int candidateCount[64];
 #else
     __local int candidateCount[NNEDI_PRE_THREADS];
 #endif
 
+#if !NNEDI_AMD
     nnedi_prescreen_cache_weights(prescreenWeights, weights, tid, NNEDI_PRE_THREADS);
+#endif
 #if NNEDI_BIT_DEPTH <= 8
     {
         const int tileW4 = NNEDI_TILE_GROUPS_X + 4;
@@ -882,7 +928,12 @@ __kernel void kernel_nnedi_prescreen_cubic(
         uint a4 = refTile[ty0 + 0][tx + 4];
         c0 = a2;
 
+#if NNEDI_AMD
+        // AMD LLVMの過度な展開・重み先読みによるVGPR爆発(256/spill)を抑止するためループを展開しない。
+        __attribute__((opencl_unroll_hint(1)))
+#else
         #pragma unroll
+#endif
         for (int y = 0; y < NNEDI_PRE_SAMPLE_ROWS; y++) {
             const uint b0 = refTile[ty0 + y + 1][tx + 0];
             const uint b1 = refTile[ty0 + y + 1][tx + 1];
@@ -893,7 +944,7 @@ __kernel void kernel_nnedi_prescreen_cubic(
             else if (y == 1) c2 = b2;
             else if (y == 2) c3 = b2;
             else c4 = b2;
-            const __local float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
+            const NNEDI_PRE_WEIGHT_AS float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
             nnedi_prescreen_accumulate_pair_row_u8(
                 a0, a1, a2, a3, a4,
                 b0, b1, b2, b3, b4,
@@ -944,6 +995,20 @@ __kernel void kernel_nnedi_prescreen_cubic(
         if (lane == 0u) {
             numblocks[bid] = total;
         }
+    }
+#elif NNEDI_KHR_SUBGROUP
+    const int sgSum = sub_group_reduce_add(num);
+    if (get_sub_group_local_id() == 0u) {
+        candidateCount[get_sub_group_id()] = sgSum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid == 0) {
+        const uint numSg = get_num_sub_groups();
+        int total = 0;
+        for (uint i = 0u; i < numSg; i++) {
+            total += candidateCount[i];
+        }
+        numblocks[bid] = total;
     }
 #else
     candidateCount[tid] = num;
@@ -1037,19 +1102,31 @@ __kernel void kernel_nnedi_predictor_network(
 
 // XMX用の重みは16ビットに圧縮されており、FP32用の要素数で読むと範囲を超える。
 #define NNEDI_PRED_FAST8X4_SLM (!NNEDI_XMX && NNEDI_INTEL_SUBGROUP && NNEDI_PRED_SUBGROUP_SIZE == 16 && NNEDI_PRED_XDIA == 8 && NNEDI_PRED_YDIA == 4 && NNEDI_BIT_DEPTH <= 8 && NNEDI_PRED_BODY_FLOAT2_COUNT <= 2048)
+// AMD GPU向け8x4・8bit高速経路: Wave32/Wave64共通で16レーン独立演算を行い、
+// ループ内のwork-group barrierを全廃してSLM重みキャッシュ+4候補バッチで処理する。
+// ds_bpermute非対応環境(HSAIL等)ではSLMスクラッチ+sub_group_barrierで同等の4候補バッチを実行する。
+#define NNEDI_PRED_FAST8X4_AMD (!NNEDI_XMX && !NNEDI_WMMA && NNEDI_AMD && NNEDI_KHR_SUBGROUP \
+    && NNEDI_PRED_XDIA == 8 && NNEDI_PRED_YDIA == 4 && NNEDI_BIT_DEPTH <= 8 && NNEDI_PRED_BODY_FLOAT2_COUNT <= 2048)
 
-#if NNEDI_PRED_FAST8X4_SLM
+#if NNEDI_PRED_FAST8X4_SLM || NNEDI_PRED_FAST8X4_AMD
     __local float2 weightsCache[NNEDI_PRED_BODY_FLOAT2_COUNT];
+#if NNEDI_PRED_FAST8X4_AMD && !__has_builtin(__builtin_amdgcn_ds_bpermute)
+    __local float4 patchBcast0[NNEDI_PRED_LOCAL_Y][16];
+    __local float4 patchBcast1[NNEDI_PRED_LOCAL_Y][16];
+    __local float4 patchReduce[NNEDI_PRED_LOCAL_Y][8];
+#endif
 #else
     __local Type patchPixels[NNEDI_PRED_LOCAL_Y * NNEDI_PRED_K];
 #endif
     __local ushort candidateQueue[NNEDI_TILE_MAX_CANDIDATES];
 #if NNEDI_INTEL_SUBGROUP
     __local int candidatePrefix[NNEDI_TILE_MASK_COUNT / NNEDI_PRED_SUBGROUP_SIZE];
+#elif NNEDI_KHR_SUBGROUP
+    __local int candidatePrefix[64];
 #else
     __local int candidatePrefix[NNEDI_TILE_MASK_COUNT];
 #endif
-#if !NNEDI_PRED_SUBGROUP_OPT
+#if !NNEDI_PRED_SUBGROUP_OPT && !NNEDI_PRED_FAST8X4_AMD
     __local int sumPart[NNEDI_PRED_LOCAL_Y * NNEDI_PRED_LOCAL_X];
 #if NNEDI_BIT_DEPTH <= 8
     __local int sumsqPart[NNEDI_PRED_LOCAL_Y * NNEDI_PRED_LOCAL_X];
@@ -1070,7 +1147,7 @@ __kernel void kernel_nnedi_predictor_network(
     const __global float2 *weightsBody = (const __global float2 *)weights;
     const __global float2 *weightsBias = weightsBody + NNEDI_PRED_BODY_FLOAT2_COUNT;
 
-#if NNEDI_PRED_FAST8X4_SLM
+#if NNEDI_PRED_FAST8X4_SLM || NNEDI_PRED_FAST8X4_AMD
     // 重みをworkgroup全体でSLMへ1度だけキャッシュする (後続のexpand_tile_masks末尾のbarrierで同期)。
     for (int i = tid; i < NNEDI_PRED_BODY_FLOAT2_COUNT; i += NNEDI_PRED_LOCAL_X * NNEDI_PRED_LOCAL_Y) {
         weightsCache[i] = weightsBody[i];
@@ -1461,6 +1538,444 @@ __kernel void kernel_nnedi_predictor_network(
 #undef NNEDI_LOAD_PATCH_STATS
 #undef NNEDI_DOT4_STEP
 #undef NNEDI_DOT1_STEP
+#elif NNEDI_PRED_FAST8X4_AMD
+    // AMD Wave32/Wave64共通の8x4・8bit高速経路:
+    // 16レーン(tx=0..15)は常に同一tyに属し、Wave内の16レーン区画に整列している。
+    const int laneRow0 = tx >> 3;
+    const int laneCol = tx & 7;
+    const int laneRow1 = laneRow0 + 2;
+    const int laneOff0 = laneRow0 * refPitch + laneCol;
+    const int laneOff1 = laneRow1 * refPitch + laneCol;
+    const __global uchar *refBase = pRef + refOffset;
+
+#if __has_builtin(__builtin_amdgcn_ds_bpermute)
+    const uint sgLane = get_sub_group_local_id();
+    const uint halfBase = sgLane & ~15u;
+
+#define NNEDI_AMD_BCAST16_F(VAL, BLANE) \
+    as_float(__builtin_amdgcn_ds_bpermute((int)((halfBase + (uint)(BLANE)) << 2), as_int((float)(VAL))))
+
+#define NNEDI_AMD_REDUCE16_I(VAL, OUT_SUM) \
+    do { \
+        int _r = (VAL); \
+        _r += __builtin_amdgcn_ds_bpermute((int)((sgLane ^ 1u) << 2), _r); \
+        _r += __builtin_amdgcn_ds_bpermute((int)((sgLane ^ 2u) << 2), _r); \
+        _r += __builtin_amdgcn_ds_bpermute((int)((sgLane ^ 4u) << 2), _r); \
+        _r += __builtin_amdgcn_ds_bpermute((int)((sgLane ^ 8u) << 2), _r); \
+        (OUT_SUM) = _r; \
+    } while (0)
+
+#define NNEDI_AMD_REDUCE16_F(VAL, OUT_SUM) \
+    do { \
+        float _r = (VAL); \
+        _r += as_float(__builtin_amdgcn_ds_bpermute((int)((sgLane ^ 1u) << 2), as_int(_r))); \
+        _r += as_float(__builtin_amdgcn_ds_bpermute((int)((sgLane ^ 2u) << 2), as_int(_r))); \
+        _r += as_float(__builtin_amdgcn_ds_bpermute((int)((sgLane ^ 4u) << 2), as_int(_r))); \
+        _r += as_float(__builtin_amdgcn_ds_bpermute((int)((sgLane ^ 8u) << 2), as_int(_r))); \
+        (OUT_SUM) = _r; \
+    } while (0)
+
+#define NNEDI_AMD_LOAD_PATCH(CAND_IDX, OUT_X, OUT_Y, OUT_F0, OUT_F1, OUT_AVG, OUT_SD, OUT_INV) \
+    do { \
+        int _lx = 0, _ly = 0; \
+        nnedi_unpack_tile_xy(candidateQueue[(CAND_IDX)], &_lx, &_ly); \
+        (OUT_X) = xbase + _lx; \
+        (OUT_Y) = ybase + _ly; \
+        const int _baseOff = (OUT_Y) * refPitch + (OUT_X); \
+        const int _v0 = (int)refBase[_baseOff + laneOff0]; \
+        const int _v1 = (int)refBase[_baseOff + laneOff1]; \
+        (OUT_F0) = (float)_v0; \
+        (OUT_F1) = (float)_v1; \
+        int _sumAll = 0, _sumsqAll = 0; \
+        NNEDI_AMD_REDUCE16_I(_v0 + _v1, _sumAll); \
+        NNEDI_AMD_REDUCE16_I(_v0 * _v0 + _v1 * _v1, _sumsqAll); \
+        const float _scale = 1.0f / 32.0f; \
+        const float _avg = (float)_sumAll * _scale; \
+        float _sd = (float)_sumsqAll * _scale - _avg * _avg; \
+        float _inv = 0.0f; \
+        if (_sd <= RGY_FLT_EPS) { \
+            _sd = 0.0f; \
+        } else { \
+            _sd = sqrt(_sd); \
+            _inv = 1.0f / _sd; \
+        } \
+        (OUT_AVG) = _avg; \
+        (OUT_SD) = _sd; \
+        (OUT_INV) = _inv; \
+    } while (0)
+
+#define NNEDI_AMD_DOT4_STEP(WBASE, K_OFF, B_LANE, F0, F1, F2, F3, A0, A1, A2, A3) \
+    do { \
+        const float2 _w = (WBASE)[(K_OFF) * 16 + tx]; \
+        (A0) = fma(NNEDI_AMD_BCAST16_F((F0), (B_LANE)), _w, (A0)); \
+        (A1) = fma(NNEDI_AMD_BCAST16_F((F1), (B_LANE)), _w, (A1)); \
+        (A2) = fma(NNEDI_AMD_BCAST16_F((F2), (B_LANE)), _w, (A2)); \
+        (A3) = fma(NNEDI_AMD_BCAST16_F((F3), (B_LANE)), _w, (A3)); \
+    } while (0)
+
+#define NNEDI_AMD_DOT1_STEP(WBASE, K_OFF, B_LANE, F0, A0) \
+    do { \
+        const float2 _w = (WBASE)[(K_OFF) * 16 + tx]; \
+        (A0) = fma(NNEDI_AMD_BCAST16_F((F0), (B_LANE)), _w, (A0)); \
+    } while (0)
+
+    int b = ty;
+    for (; b + 3 * NNEDI_PRED_LOCAL_Y < nb; b += 4 * NNEDI_PRED_LOCAL_Y) {
+        int x0, y0, x1, y1, x2, y2, x3, y3;
+        float p0_0, p1_0, p0_1, p1_1, p0_2, p1_2, p0_3, p1_3;
+        float avg0, sd0, inv0, avg1, sd1, inv1, avg2, sd2, inv2, avg3, sd3, inv3;
+        NNEDI_AMD_LOAD_PATCH(b + 0 * NNEDI_PRED_LOCAL_Y, x0, y0, p0_0, p1_0, avg0, sd0, inv0);
+        NNEDI_AMD_LOAD_PATCH(b + 1 * NNEDI_PRED_LOCAL_Y, x1, y1, p0_1, p1_1, avg1, sd1, inv1);
+        NNEDI_AMD_LOAD_PATCH(b + 2 * NNEDI_PRED_LOCAL_Y, x2, y2, p0_2, p1_2, avg2, sd2, inv2);
+        NNEDI_AMD_LOAD_PATCH(b + 3 * NNEDI_PRED_LOCAL_Y, x3, y3, p0_3, p1_3, avg3, sd3, inv3);
+
+        float res0 = 0.0f, res1 = 0.0f, res2 = 0.0f, res3 = 0.0f;
+        for (int q = 0; q < NNEDI_PRED_QUAL; q++) {
+            float we0 = 0.0f, sw0 = 0.0f;
+            float we1 = 0.0f, sw1 = 0.0f;
+            float we2 = 0.0f, sw2 = 0.0f;
+            float we3 = 0.0f, sw3 = 0.0f;
+            const __local float2 *wBase = weightsCache + q * NNEDI_PRED_QUAL_BODY_FLOAT2_COUNT;
+            const __global float2 *biasPtr = weightsBias + q * NNEDI_PRED_NNS + tx;
+            for (int g = 0; g < NNEDI_PRED_GROUPS; g++) {
+                float2 acc0 = (float2)(0.0f, 0.0f);
+                float2 acc1 = (float2)(0.0f, 0.0f);
+                float2 acc2 = (float2)(0.0f, 0.0f);
+                float2 acc3 = (float2)(0.0f, 0.0f);
+                __attribute__((opencl_unroll_hint(1)))
+                for (int k = 0; k < 16; k += 4) {
+                    NNEDI_AMD_DOT4_STEP(wBase, k + 0, k + 0, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                    NNEDI_AMD_DOT4_STEP(wBase, k + 1, k + 1, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                    NNEDI_AMD_DOT4_STEP(wBase, k + 2, k + 2, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                    NNEDI_AMD_DOT4_STEP(wBase, k + 3, k + 3, p0_0, p0_1, p0_2, p0_3, acc0, acc1, acc2, acc3);
+                }
+                __attribute__((opencl_unroll_hint(1)))
+                for (int k = 0; k < 16; k += 4) {
+                    NNEDI_AMD_DOT4_STEP(wBase, 16 + k + 0, k + 0, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                    NNEDI_AMD_DOT4_STEP(wBase, 16 + k + 1, k + 1, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                    NNEDI_AMD_DOT4_STEP(wBase, 16 + k + 2, k + 2, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                    NNEDI_AMD_DOT4_STEP(wBase, 16 + k + 3, k + 3, p1_0, p1_1, p1_2, p1_3, acc0, acc1, acc2, acc3);
+                }
+                const float2 nbBias = *biasPtr;
+                {
+                    const float sm = nnedi_expf(fma(acc0.x, inv0, nbBias.x));
+                    const float el = fma(acc0.y, inv0, nbBias.y);
+                    we0 += sm * (el / (1.0f + fabs(el)));
+                    sw0 += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc1.x, inv1, nbBias.x));
+                    const float el = fma(acc1.y, inv1, nbBias.y);
+                    we1 += sm * (el / (1.0f + fabs(el)));
+                    sw1 += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc2.x, inv2, nbBias.x));
+                    const float el = fma(acc2.y, inv2, nbBias.y);
+                    we2 += sm * (el / (1.0f + fabs(el)));
+                    sw2 += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc3.x, inv3, nbBias.x));
+                    const float el = fma(acc3.y, inv3, nbBias.y);
+                    we3 += sm * (el / (1.0f + fabs(el)));
+                    sw3 += sm;
+                }
+                wBase += NNEDI_PRED_BLOCK_FLOAT2_COUNT;
+                biasPtr += NNEDI_PRED_LOCAL_X;
+            }
+            float weSum, swSum;
+            NNEDI_AMD_REDUCE16_F(we0, weSum); NNEDI_AMD_REDUCE16_F(sw0, swSum);
+            res0 = (swSum > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res0 + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum) / swSum) * sd0 + avg0) : (res0 + avg0);
+            NNEDI_AMD_REDUCE16_F(we1, weSum); NNEDI_AMD_REDUCE16_F(sw1, swSum);
+            res1 = (swSum > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res1 + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum) / swSum) * sd1 + avg1) : (res1 + avg1);
+            NNEDI_AMD_REDUCE16_F(we2, weSum); NNEDI_AMD_REDUCE16_F(sw2, swSum);
+            res2 = (swSum > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res2 + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum) / swSum) * sd2 + avg2) : (res2 + avg2);
+            NNEDI_AMD_REDUCE16_F(we3, weSum); NNEDI_AMD_REDUCE16_F(sw3, swSum);
+            res3 = (swSum > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res3 + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum) / swSum) * sd3 + avg3) : (res3 + avg3);
+        }
+        if (tx == 0) {
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x0, y0, res0, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x1, y1, res1, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x2, y2, res2, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x3, y3, res3, valMin, valMax);
+        }
+    }
+    for (; b < nb; b += NNEDI_PRED_LOCAL_Y) {
+        int x0, y0;
+        float p0_0, p1_0, avg0, sd0, inv0;
+        NNEDI_AMD_LOAD_PATCH(b, x0, y0, p0_0, p1_0, avg0, sd0, inv0);
+        float res0 = 0.0f;
+        for (int q = 0; q < NNEDI_PRED_QUAL; q++) {
+            float we0 = 0.0f, sw0 = 0.0f;
+            const __local float2 *wBase = weightsCache + q * NNEDI_PRED_QUAL_BODY_FLOAT2_COUNT;
+            const __global float2 *biasPtr = weightsBias + q * NNEDI_PRED_NNS + tx;
+            for (int g = 0; g < NNEDI_PRED_GROUPS; g++) {
+                float2 acc0 = (float2)(0.0f, 0.0f);
+                __attribute__((opencl_unroll_hint(1)))
+                for (int k = 0; k < 16; k += 4) {
+                    NNEDI_AMD_DOT1_STEP(wBase, k + 0, k + 0, p0_0, acc0);
+                    NNEDI_AMD_DOT1_STEP(wBase, k + 1, k + 1, p0_0, acc0);
+                    NNEDI_AMD_DOT1_STEP(wBase, k + 2, k + 2, p0_0, acc0);
+                    NNEDI_AMD_DOT1_STEP(wBase, k + 3, k + 3, p0_0, acc0);
+                }
+                __attribute__((opencl_unroll_hint(1)))
+                for (int k = 0; k < 16; k += 4) {
+                    NNEDI_AMD_DOT1_STEP(wBase, 16 + k + 0, k + 0, p1_0, acc0);
+                    NNEDI_AMD_DOT1_STEP(wBase, 16 + k + 1, k + 1, p1_0, acc0);
+                    NNEDI_AMD_DOT1_STEP(wBase, 16 + k + 2, k + 2, p1_0, acc0);
+                    NNEDI_AMD_DOT1_STEP(wBase, 16 + k + 3, k + 3, p1_0, acc0);
+                }
+                const float2 nbBias = *biasPtr;
+                const float sm = nnedi_expf(fma(acc0.x, inv0, nbBias.x));
+                const float el = fma(acc0.y, inv0, nbBias.y);
+                we0 += sm * (el / (1.0f + fabs(el)));
+                sw0 += sm;
+                wBase += NNEDI_PRED_BLOCK_FLOAT2_COUNT;
+                biasPtr += NNEDI_PRED_LOCAL_X;
+            }
+            float weSum, swSum;
+            NNEDI_AMD_REDUCE16_F(we0, weSum); NNEDI_AMD_REDUCE16_F(sw0, swSum);
+            res0 = (swSum > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res0 + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum) / swSum) * sd0 + avg0) : (res0 + avg0);
+        }
+        if (tx == 0) {
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x0, y0, res0, valMin, valMax);
+        }
+    }
+#undef NNEDI_AMD_BCAST16_F
+#undef NNEDI_AMD_REDUCE16_I
+#undef NNEDI_AMD_REDUCE16_F
+#undef NNEDI_AMD_LOAD_PATCH
+#undef NNEDI_AMD_DOT4_STEP
+#undef NNEDI_AMD_DOT1_STEP
+#else
+    // ds_bpermute非対応環境(HSAIL等)向けSLMブロードキャスト版:
+    // Wave内の全レーンが同一回数ループを回るようbBase単位で反復し、sub_group_barrierのみで安全に同期する。
+    int bBase = 0;
+    for (; bBase + 4 * NNEDI_PRED_LOCAL_Y <= nb; bBase += 4 * NNEDI_PRED_LOCAL_Y) {
+        int x0, y0, x1, y1, x2, y2, x3, y3;
+        int lx, ly;
+        nnedi_unpack_tile_xy(candidateQueue[bBase + ty + 0 * NNEDI_PRED_LOCAL_Y], &lx, &ly); x0 = xbase + lx; y0 = ybase + ly;
+        nnedi_unpack_tile_xy(candidateQueue[bBase + ty + 1 * NNEDI_PRED_LOCAL_Y], &lx, &ly); x1 = xbase + lx; y1 = ybase + ly;
+        nnedi_unpack_tile_xy(candidateQueue[bBase + ty + 2 * NNEDI_PRED_LOCAL_Y], &lx, &ly); x2 = xbase + lx; y2 = ybase + ly;
+        nnedi_unpack_tile_xy(candidateQueue[bBase + ty + 3 * NNEDI_PRED_LOCAL_Y], &lx, &ly); x3 = xbase + lx; y3 = ybase + ly;
+
+        const int off0 = y0 * refPitch + x0;
+        const int off1 = y1 * refPitch + x1;
+        const int off2 = y2 * refPitch + x2;
+        const int off3 = y3 * refPitch + x3;
+        const int v00 = (int)refBase[off0 + laneOff0], v10 = (int)refBase[off0 + laneOff1];
+        const int v01 = (int)refBase[off1 + laneOff0], v11 = (int)refBase[off1 + laneOff1];
+        const int v02 = (int)refBase[off2 + laneOff0], v12 = (int)refBase[off2 + laneOff1];
+        const int v03 = (int)refBase[off3 + laneOff0], v13 = (int)refBase[off3 + laneOff1];
+
+        // 4候補分のパッチ画素をSLMへ1度だけ展開し、内積ブロードキャストとsum/sumsq並列リダクションで共有する。
+        patchBcast0[ty][tx] = (float4)((float)v00, (float)v01, (float)v02, (float)v03);
+        patchBcast1[ty][tx] = (float4)((float)v10, (float)v11, (float)v12, (float)v13);
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        if (tx < 4) {
+            const int base = tx << 2;
+            const float4 a0 = patchBcast0[ty][base + 0], b0 = patchBcast1[ty][base + 0];
+            const float4 a1 = patchBcast0[ty][base + 1], b1 = patchBcast1[ty][base + 1];
+            const float4 a2 = patchBcast0[ty][base + 2], b2 = patchBcast1[ty][base + 2];
+            const float4 a3 = patchBcast0[ty][base + 3], b3 = patchBcast1[ty][base + 3];
+            patchReduce[ty][tx]     = ((a0 + b0) + (a1 + b1)) + ((a2 + b2) + (a3 + b3));
+            patchReduce[ty][tx + 4] = (fma(a0, a0, b0 * b0) + fma(a1, a1, b1 * b1))
+                                    + (fma(a2, a2, b2 * b2) + fma(a3, a3, b3 * b3));
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        const float4 sum4   = (patchReduce[ty][0] + patchReduce[ty][1]) + (patchReduce[ty][2] + patchReduce[ty][3]);
+        const float4 sumsq4 = (patchReduce[ty][4] + patchReduce[ty][5]) + (patchReduce[ty][6] + patchReduce[ty][7]);
+        const float4 avg4 = sum4 * (1.0f / 32.0f);
+        const float4 var4 = sumsq4 * (1.0f / 32.0f) - avg4 * avg4;
+        const float4 sd4 = (float4)(
+            var4.x > RGY_FLT_EPS ? sqrt(var4.x) : 0.0f,
+            var4.y > RGY_FLT_EPS ? sqrt(var4.y) : 0.0f,
+            var4.z > RGY_FLT_EPS ? sqrt(var4.z) : 0.0f,
+            var4.w > RGY_FLT_EPS ? sqrt(var4.w) : 0.0f);
+        const float4 inv4 = (float4)(
+            sd4.x > 0.0f ? (1.0f / sd4.x) : 0.0f,
+            sd4.y > 0.0f ? (1.0f / sd4.y) : 0.0f,
+            sd4.z > 0.0f ? (1.0f / sd4.z) : 0.0f,
+            sd4.w > 0.0f ? (1.0f / sd4.w) : 0.0f);
+
+        float4 res4 = (float4)0.0f;
+        for (int q = 0; q < NNEDI_PRED_QUAL; q++) {
+            float4 we4 = (float4)0.0f;
+            float4 sw4 = (float4)0.0f;
+            const __local float2 *wBase = weightsCache + q * NNEDI_PRED_QUAL_BODY_FLOAT2_COUNT;
+            const __global float2 *biasPtr = weightsBias + q * NNEDI_PRED_NNS + tx;
+            for (int g = 0; g < NNEDI_PRED_GROUPS; g++) {
+                float2 acc0 = (float2)(0.0f, 0.0f);
+                float2 acc1 = (float2)(0.0f, 0.0f);
+                float2 acc2 = (float2)(0.0f, 0.0f);
+                float2 acc3 = (float2)(0.0f, 0.0f);
+                __attribute__((opencl_unroll_hint(1)))
+                for (int k = 0; k < 16; k += 4) {
+                    const float2 w0 = wBase[(k + 0) * 16 + tx];
+                    const float2 w1 = wBase[(k + 1) * 16 + tx];
+                    const float2 w2 = wBase[(k + 2) * 16 + tx];
+                    const float2 w3 = wBase[(k + 3) * 16 + tx];
+                    const float4 p0 = patchBcast0[ty][k + 0];
+                    const float4 p1 = patchBcast0[ty][k + 1];
+                    const float4 p2 = patchBcast0[ty][k + 2];
+                    const float4 p3 = patchBcast0[ty][k + 3];
+                    acc0 = fma(p0.x, w0, acc0); acc1 = fma(p0.y, w0, acc1); acc2 = fma(p0.z, w0, acc2); acc3 = fma(p0.w, w0, acc3);
+                    acc0 = fma(p1.x, w1, acc0); acc1 = fma(p1.y, w1, acc1); acc2 = fma(p1.z, w1, acc2); acc3 = fma(p1.w, w1, acc3);
+                    acc0 = fma(p2.x, w2, acc0); acc1 = fma(p2.y, w2, acc1); acc2 = fma(p2.z, w2, acc2); acc3 = fma(p2.w, w2, acc3);
+                    acc0 = fma(p3.x, w3, acc0); acc1 = fma(p3.y, w3, acc1); acc2 = fma(p3.z, w3, acc2); acc3 = fma(p3.w, w3, acc3);
+                }
+                __attribute__((opencl_unroll_hint(1)))
+                for (int k = 0; k < 16; k += 4) {
+                    const float2 w0 = wBase[(16 + k + 0) * 16 + tx];
+                    const float2 w1 = wBase[(16 + k + 1) * 16 + tx];
+                    const float2 w2 = wBase[(16 + k + 2) * 16 + tx];
+                    const float2 w3 = wBase[(16 + k + 3) * 16 + tx];
+                    const float4 p0 = patchBcast1[ty][k + 0];
+                    const float4 p1 = patchBcast1[ty][k + 1];
+                    const float4 p2 = patchBcast1[ty][k + 2];
+                    const float4 p3 = patchBcast1[ty][k + 3];
+                    acc0 = fma(p0.x, w0, acc0); acc1 = fma(p0.y, w0, acc1); acc2 = fma(p0.z, w0, acc2); acc3 = fma(p0.w, w0, acc3);
+                    acc0 = fma(p1.x, w1, acc0); acc1 = fma(p1.y, w1, acc1); acc2 = fma(p1.z, w1, acc2); acc3 = fma(p1.w, w1, acc3);
+                    acc0 = fma(p2.x, w2, acc0); acc1 = fma(p2.y, w2, acc1); acc2 = fma(p2.z, w2, acc2); acc3 = fma(p2.w, w2, acc3);
+                    acc0 = fma(p3.x, w3, acc0); acc1 = fma(p3.y, w3, acc1); acc2 = fma(p3.z, w3, acc2); acc3 = fma(p3.w, w3, acc3);
+                }
+                const float2 nbBias = *biasPtr;
+                {
+                    const float sm = nnedi_expf(fma(acc0.x, inv4.x, nbBias.x));
+                    const float el = fma(acc0.y, inv4.x, nbBias.y);
+                    we4.x += sm * (el / (1.0f + fabs(el)));
+                    sw4.x += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc1.x, inv4.y, nbBias.x));
+                    const float el = fma(acc1.y, inv4.y, nbBias.y);
+                    we4.y += sm * (el / (1.0f + fabs(el)));
+                    sw4.y += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc2.x, inv4.z, nbBias.x));
+                    const float el = fma(acc2.y, inv4.z, nbBias.y);
+                    we4.z += sm * (el / (1.0f + fabs(el)));
+                    sw4.z += sm;
+                }
+                {
+                    const float sm = nnedi_expf(fma(acc3.x, inv4.w, nbBias.x));
+                    const float el = fma(acc3.y, inv4.w, nbBias.y);
+                    we4.w += sm * (el / (1.0f + fabs(el)));
+                    sw4.w += sm;
+                }
+                wBase += NNEDI_PRED_BLOCK_FLOAT2_COUNT;
+                biasPtr += NNEDI_PRED_LOCAL_X;
+            }
+            // 2段階並列リダクション(4レーンx4要素 -> tx==0で4要素集計)で直列16反復を短縮する。
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            patchBcast0[ty][tx] = we4;
+            patchBcast1[ty][tx] = sw4;
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            if (tx < 4) {
+                const int base = tx << 2;
+                patchReduce[ty][tx]     = (patchBcast0[ty][base + 0] + patchBcast0[ty][base + 1])
+                                        + (patchBcast0[ty][base + 2] + patchBcast0[ty][base + 3]);
+                patchReduce[ty][tx + 4] = (patchBcast1[ty][base + 0] + patchBcast1[ty][base + 1])
+                                        + (patchBcast1[ty][base + 2] + patchBcast1[ty][base + 3]);
+            }
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            if (tx == 0) {
+                const float4 weSum = (patchReduce[ty][0] + patchReduce[ty][1]) + (patchReduce[ty][2] + patchReduce[ty][3]);
+                const float4 swSum = (patchReduce[ty][4] + patchReduce[ty][5]) + (patchReduce[ty][6] + patchReduce[ty][7]);
+                res4.x = (swSum.x > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res4.x + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum.x) / swSum.x) * sd4.x + avg4.x) : (res4.x + avg4.x);
+                res4.y = (swSum.y > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res4.y + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum.y) / swSum.y) * sd4.y + avg4.y) : (res4.y + avg4.y);
+                res4.z = (swSum.z > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res4.z + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum.z) / swSum.z) * sd4.z + avg4.z) : (res4.z + avg4.z);
+                res4.w = (swSum.w > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res4.w + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum.w) / swSum.w) * sd4.w + avg4.w) : (res4.w + avg4.w);
+            }
+#if NNEDI_PRED_QUAL > 1
+            if (q + 1 < NNEDI_PRED_QUAL) {
+                patchBcast0[ty][tx] = (float4)((float)v00, (float)v01, (float)v02, (float)v03);
+                patchBcast1[ty][tx] = (float4)((float)v10, (float)v11, (float)v12, (float)v13);
+                sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            }
+#endif
+        }
+        if (tx == 0) {
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x0, y0, res4.x, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x1, y1, res4.y, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x2, y2, res4.z, valMin, valMax);
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x3, y3, res4.w, valMin, valMax);
+        }
+    }
+    for (; bBase < nb; bBase += NNEDI_PRED_LOCAL_Y) {
+        const int idx = bBase + ty;
+        const bool active = (idx < nb);
+        int x0 = 0, y0 = 0;
+        int v00 = 0, v10 = 0;
+        if (active) {
+            int lx, ly;
+            nnedi_unpack_tile_xy(candidateQueue[idx], &lx, &ly);
+            x0 = xbase + lx;
+            y0 = ybase + ly;
+            const int off0 = y0 * refPitch + x0;
+            v00 = (int)refBase[off0 + laneOff0];
+            v10 = (int)refBase[off0 + laneOff1];
+        }
+        patchBcast0[ty][tx] = (float4)((float)v00, (float)v10, (float)(v00 + v10), (float)(v00 * v00 + v10 * v10));
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        float sum = 0.0f, sumsq = 0.0f;
+        for (int k = 0; k < 16; k++) {
+            const float4 pv = patchBcast0[ty][k];
+            sum += pv.z;
+            sumsq += pv.w;
+        }
+        const float avg0 = sum * (1.0f / 32.0f);
+        float sd0 = sumsq * (1.0f / 32.0f) - avg0 * avg0;
+        float inv0 = 0.0f;
+        if (sd0 <= RGY_FLT_EPS) {
+            sd0 = 0.0f;
+        } else {
+            sd0 = sqrt(sd0);
+            inv0 = 1.0f / sd0;
+        }
+        float res0 = 0.0f;
+        for (int q = 0; q < NNEDI_PRED_QUAL; q++) {
+            float we0 = 0.0f, sw0 = 0.0f;
+            if (active) {
+                const __local float2 *wBase = weightsCache + q * NNEDI_PRED_QUAL_BODY_FLOAT2_COUNT;
+                const __global float2 *biasPtr = weightsBias + q * NNEDI_PRED_NNS + tx;
+                for (int g = 0; g < NNEDI_PRED_GROUPS; g++) {
+                    float2 acc0 = (float2)(0.0f, 0.0f);
+                    __attribute__((opencl_unroll_hint(1)))
+                    for (int k = 0; k < 16; k++) {
+                        const float4 pv = patchBcast0[ty][k];
+                        acc0 = fma(pv.x, wBase[k * 16 + tx], acc0);
+                        acc0 = fma(pv.y, wBase[(16 + k) * 16 + tx], acc0);
+                    }
+                    const float2 nbBias = *biasPtr;
+                    const float sm = nnedi_expf(fma(acc0.x, inv0, nbBias.x));
+                    const float el = fma(acc0.y, inv0, nbBias.y);
+                    we0 += sm * (el / (1.0f + fabs(el)));
+                    sw0 += sm;
+                    wBase += NNEDI_PRED_BLOCK_FLOAT2_COUNT;
+                    biasPtr += NNEDI_PRED_LOCAL_X;
+                }
+            }
+            patchBcast1[ty][tx] = (float4)(we0, sw0, 0.0f, 0.0f);
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            if (active && tx == 0) {
+                float weSum = 0.0f, swSum = 0.0f;
+                for (int k = 0; k < 16; k++) {
+                    const float4 ws = patchBcast1[ty][k];
+                    weSum += ws.x;
+                    swSum += ws.y;
+                }
+                res0 = (swSum > NNEDI_PRED_SOFTMAX_DENOM_EPS) ? (res0 + ((NNEDI_PRED_ELLIOTT_OUTPUT_SCALE * weSum) / swSum) * sd0 + avg0) : (res0 + avg0);
+            }
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (active && tx == 0) {
+            nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x0, y0, res0, valMin, valMax);
+        }
+    }
+#endif
 #else
 #if NNEDI_INTEL_SUBGROUP && NNEDI_PRED_SUBGROUP_SIZE == 16
     // 各subgroup(16 lane)は専有のpatch領域のみを扱うため、workgroup全体のbarrierは不要で、

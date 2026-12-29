@@ -556,6 +556,15 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
         m_nnediBuildOptions += " -D NNEDI_INTEL=1";
     }
 #endif
+#if ENCODER_VCEENC
+    if (device.vendor_id == 0x1002) {
+        m_nnediBuildOptions += " -D NNEDI_AMD=1";
+        const auto sgSupport = m_cl->platform()->checkSubGroupSupport(m_cl->queue().devid());
+        if (sgSupport == RGYOpenCLSubGroupSupport::STD20KHR || sgSupport == RGYOpenCLSubGroupSupport::STD22) {
+            m_nnediBuildOptions += " -cl-std=CL2.0 -D NNEDI_KHR_SUBGROUP=1";
+        }
+    }
+#endif
     const auto buildFp32 = [
         cl = m_cl, log = m_pLog, buildOptions = m_nnediBuildOptions,
         predLocalX = m_predLocalX, predLocalY = m_predLocalY]() {
@@ -573,8 +582,12 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
         // 最適化を有効にするとIGCがSIMD幅を再選択することがある。
         // 候補リストの走査とリダクションの幅が実際の幅と一致するように固定し、ビルド後にも確認する。
         const int width = subgroupSize == 32 ? 32 : 16;
-        auto subgroupBuildOptions = buildOptions + strsprintf(
-            " -cl-std=CL2.0 -D NNEDI_PRED_SUBGROUP_OPT=1 -D NNEDI_PRED_SUBGROUP_SIZE=%d", width);
+        auto subgroupBuildOptions = buildOptions;
+        if (subgroupBuildOptions.find("-cl-std=CL2.0") == std::string::npos) {
+            subgroupBuildOptions += " -cl-std=CL2.0";
+        }
+        subgroupBuildOptions += strsprintf(
+            " -D NNEDI_PRED_SUBGROUP_OPT=1 -D NNEDI_PRED_SUBGROUP_SIZE=%d", width);
         if (canRequire) {
             subgroupBuildOptions += strsprintf(" -D NNEDI_PRED_REQD_SUBGROUP_SIZE=%d", width);
         }
@@ -629,7 +642,11 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
             || device.name == "gfx1102" || device.name == "gfx1103";
         const bool rdna4 = device.name == "gfx1200" || device.name == "gfx1201";
         if (device.vendor_id == 0x1002 && (rdna3 || rdna4) && device.checkExtension("cl_khr_fp16") && device.checkExtension("cl_khr_subgroups")) {
-            useMatrix = buildMatrix(m_nnediBuildOptions + " -cl-std=CL2.0 -D NNEDI_WMMA=1"
+            auto wmmaOpts = m_nnediBuildOptions;
+            if (wmmaOpts.find("-cl-std=CL2.0") == std::string::npos) {
+                wmmaOpts += " -cl-std=CL2.0";
+            }
+            useMatrix = buildMatrix(wmmaOpts + " -D NNEDI_WMMA=1"
                 " -D NNEDI_PRED_SUBGROUP_OPT=1 -D NNEDI_PRED_SUBGROUP_SIZE=32" + (rdna4 ? " -D NNEDI_WMMA_GFX12=1" : ""), 32);
             if (!useMatrix) {
                 AddMessage(RGY_LOG_WARN, _T("NNEDI WMMA kernel unavailable on %s.\n"), char_to_tstring(device.name).c_str());
