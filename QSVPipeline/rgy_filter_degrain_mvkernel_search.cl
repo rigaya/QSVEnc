@@ -296,9 +296,10 @@ static inline degrain_motion_search_search_context_t degrain_motion_search_make_
     context.maxY = DEGRAIN_PEL * (height + DEGRAIN_PAD - sourceBaseY - DEGRAIN_BLK_SIZE);
     context.minX = -DEGRAIN_PEL * (sourceBaseX + DEGRAIN_PAD);
     context.minY = -DEGRAIN_PEL * (sourceBaseY + DEGRAIN_PAD);
-    const int sadHalf = (int)(seed.sad_metric >> 1);
     context.motionCostWeight = 0;
-    if (blockGridY > 0 && DEGRAIN_LOW_SAD_WEIGHT_SCALE > 0) {
+#if DEGRAIN_LOW_SAD_WEIGHT_SCALE > 0
+    if (blockGridY > 0) {
+        const int sadHalf = (int)(seed.sad_metric >> 1);
         const long denomLL = (long)DEGRAIN_LOW_SAD_WEIGHT_SCALE + (long)sadHalf;
         const long denom2 = denomLL * denomLL;
         const int motionCostWeight = (denom2 > 0)
@@ -306,6 +307,7 @@ static inline degrain_motion_search_search_context_t degrain_motion_search_make_
             : DEGRAIN_MOTION_COST_SCALE;
         context.motionCostWeight = motionCostWeight * DEGRAIN_MOTION_SEARCH_COST_INPUT_SCALE;
     }
+#endif
     return context;
 }
 
@@ -522,9 +524,8 @@ static inline uint degrain_motion_search_sum_candidate_sad_lanes(
 #if DEGRAIN_MOTION_SEARCH_SUBGROUP
 #if DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE > 0
     const uint subgroupSize = (uint)DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE;
-    const int useSubgroup = subgroupSize <= (uint)DEGRAIN_BLK_SIZE
-        && (((uint)DEGRAIN_BLK_SIZE % subgroupSize) == 0u)
-        && (((uint)DEGRAIN_MOTION_SEARCH_SEARCH_LOCAL_SIZE % subgroupSize) == 0u);
+    // ローカルサイズはブロック幅の8倍なので、幅を割り切れば両方の条件を満たす。
+    const int useSubgroup = ((uint)DEGRAIN_BLK_SIZE % subgroupSize) == 0u;
 #else
     const uint subgroupSize = get_sub_group_size();
     const uint subgroupCountInWorkgroup = get_num_sub_groups();
