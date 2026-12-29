@@ -1091,35 +1091,30 @@ void RGYFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slot, RG
     if (!slot) {
         return;
     }
-    slot->sourceFrame->frame.dataList.clear();
-    slot->paddedFrame->frame.dataList.clear();
     slot->readyEvent.reset();
-    // in-order queue上では、retire前に投入された全readerは次回このスロットへ書き込む前に完了が保証される。
-    if (queue.get() == m_cl->queue().get() && queue.isInOrder()) {
-        m_kfmSourceSlotFree.emplace_back(std::move(slot));
-        return;
-    }
-    if (queue.getmarker(slot->readyEvent) != RGY_ERR_NONE) {
-        slot->readyEvent.reset();
-        if (queue.finish() == RGY_ERR_NONE) {
-            m_kfmSourceSlotFree.emplace_back(std::move(slot));
+    // 同一のインオーダーキューでは投入済みの読み込みを待つマーカーを省略できる。
+    // RTGMCが後から読み込む可能性は残るため、どの経路でも参照の解放を確認してから再利用する。
+    if (queue.get() != m_cl->queue().get() || !queue.isInOrder()) {
+        if (queue.getmarker(slot->readyEvent) != RGY_ERR_NONE) {
+            slot->readyEvent.reset();
+            if (queue.finish() != RGY_ERR_NONE) {
+                return;
+            }
         }
-    } else {
-        m_kfmSourceSlotRetired.emplace_back(std::move(slot));
     }
+    m_kfmSourceSlotRetired.emplace_back(std::move(slot));
 }
 
 void RGYFilterKfm::collectRetiredKfmSourceSlots() {
     for (auto it = m_kfmSourceSlotRetired.begin(); it != m_kfmSourceSlotRetired.end();) {
         auto& slot = *it;
         bool complete = false;
-        // rtgmc.source_cache等がゼロコピー参照している間(use_count > 1)はスロットを再利用しない。
-        const bool frameUnused = !slot || !slot->sourceFrame || slot->sourceFrame.use_count() == 1;
-        if (!slot || (frameUnused && slot->readyEvent.isComplete(complete) == RGY_ERR_NONE && complete)) {
-            if (slot) {
-                slot->readyEvent.reset();
-                m_kfmSourceSlotFree.emplace_back(std::move(slot));
-            }
+        // KfmCachedSourceを破棄し、ゼロコピー参照もなくなった時点でメタデータを解放する。
+        if (slot->sourceFrame.use_count() == 1 && slot->readyEvent.isComplete(complete) == RGY_ERR_NONE && complete) {
+            slot->sourceFrame->frame.dataList.clear();
+            slot->paddedFrame->frame.dataList.clear();
+            slot->readyEvent.reset();
+            m_kfmSourceSlotFree.emplace_back(std::move(slot));
             it = m_kfmSourceSlotRetired.erase(it);
         } else {
             ++it;
