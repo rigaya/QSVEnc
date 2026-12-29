@@ -2595,7 +2595,8 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
     const int yInterior = (refBaseY >= radius) && (refBaseY + 32 + radius <= height);
     const uint bitShift = (uint)((rowStartX & 3) * 8);
     const uint rShift = 32u - bitShift;
-    const __global uchar *refBaseAligned = referencePlane + rowAlignedX4;
+    // 左端のミラー参照では負のオフセットでバッファ先頭より前のポインタを作らない。
+    const __global uchar *refBaseAligned = referencePlane + (xInterior ? rowAlignedX4 : 0);
 
     // 1レーン8行x8Bのため各レーンの累積最大値は16*255=4080(<65535)でushort4に収まる。
     ushort4 a0 = (ushort4)0, a1 = (ushort4)0, a2 = (ushort4)0, a3 = (ushort4)0;
