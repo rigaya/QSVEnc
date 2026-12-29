@@ -1490,20 +1490,6 @@ RGY_ERR RGYFilterAnime4k::runPlaneY(RGYFrameInfo *pOutputPlaneY, const RGYFrameI
     const RGYWorkSize local_fused(ANIME4K_FUSED_BLOCK_X, ANIME4K_FUSED_BLOCK_Y);
     const RGYWorkSize global(outW, outH);
 
-    // Wrap the input luma plane as a normalised CL_R image so the
-    // kernel can use the hardware bilinear sampler. createImageFromFrameBuffer
-    // returns a self-managing wrapper; the pool reuses the underlying
-    // image2d_from_buffer object across frames when the OpenCL driver
-    // supports cl_khr_image2d_from_buffer (zero-copy).
-    // 平面を取り出しても元のCSPは残るため、色差のnullバッファをコピーしないよう単平面化する。
-    auto srcPlane = *pInputPlaneY;
-    srcPlane.csp = RGY_CSP_BIT_DEPTH[pInputPlaneY->csp] > 8 ? RGY_CSP_Y16 : RGY_CSP_Y8;
-    auto srcImage = m_cl->createImageFromFrameBuffer(srcPlane, true, CL_MEM_READ_ONLY, &m_srcImagePool);
-    if (!srcImage) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to wrap input luma plane as image.\n"));
-        return RGY_ERR_MEM_OBJECT_ALLOCATION_FAILURE;
-    }
-    const cl_mem srcImageMem = (cl_mem)srcImage->frame.ptr[0];
     const int srcW = pInputPlaneY->width;
     const int srcH = pInputPlaneY->height;
 
@@ -1515,6 +1501,19 @@ RGY_ERR RGYFilterAnime4k::runPlaneY(RGYFrameInfo *pOutputPlaneY, const RGYFrameI
     // dormant and the dtd chain's stage-C apply takes the final event.
     auto prm = std::dynamic_pointer_cast<RGYFilterParamAnime4k>(m_param);
     const VppAnime4kMode    mode        = prm ? prm->anime4k.mode    : VppAnime4kMode::Original;
+    // 等倍のDoGシャープ化は輝度バッファを直接読むため、未使用の画像を作成しない。
+    std::unique_ptr<RGYCLFrame, RGYCLImageFromBufferDeleter> srcImage;
+    if (mode != VppAnime4kMode::DogSharpen) {
+        // 平面を取り出しても元のCSPは残るため、色差のnullバッファをコピーしないよう単平面化する。
+        auto srcPlane = *pInputPlaneY;
+        srcPlane.csp = RGY_CSP_BIT_DEPTH[pInputPlaneY->csp] > 8 ? RGY_CSP_Y16 : RGY_CSP_Y8;
+        srcImage = m_cl->createImageFromFrameBuffer(srcPlane, true, CL_MEM_READ_ONLY, &m_srcImagePool, CL_R, &queue, wait_events);
+        if (!srcImage) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to wrap input luma plane as image.\n"));
+            return RGY_ERR_MEM_OBJECT_ALLOCATION_FAILURE;
+        }
+    }
+    const cl_mem srcImageMem = srcImage ? (cl_mem)srcImage->frame.ptr[0] : nullptr;
     const VppAnime4kDarken  darkenTier  = prm ? prm->anime4k.darken  : VppAnime4kDarken::Off;
     const VppAnime4kThin    thinTier    = prm ? prm->anime4k.thin    : VppAnime4kThin::Off;
     const VppAnime4kDenoise denoiseTier = prm ? prm->anime4k.denoise : VppAnime4kDenoise::Off;
