@@ -310,9 +310,11 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::buildKernel(const std::shared_ptr<RGYFilt
     if (m_refine2IntelSg16) {
         subgroupOptions += " -D RTGMC_SEARCH_PREFILTER_INTEL_SG16=1";
     }
-    m_prefilter.set(m_cl->threadPool()->enqueue([cl = m_cl, baseOptions = m_buildOptions, subgroupOptions]() {
+    m_prefilter.set(m_cl->threadPool()->enqueue([cl = m_cl, baseOptions = m_buildOptions, subgroupOptions, &useSg16 = m_refine2IntelSg16]() {
         auto program = cl->buildResource(_T("RGY_FILTER_RTGMC_SEARCH_PREFILTER_CL"), _T("EXE_DATA"), subgroupOptions);
         if (!program && subgroupOptions != baseOptions) {
+            // 通常版にはSG16カーネルがない。結果はm_prefilter.get()後に参照し、再初期化・破棄時はclose()で完了を待つ。
+            useSg16 = false;
             program = cl->buildResource(_T("RGY_FILTER_RTGMC_SEARCH_PREFILTER_CL"), _T("EXE_DATA"), baseOptions);
         }
         return program;
