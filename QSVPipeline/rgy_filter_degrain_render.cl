@@ -1308,7 +1308,9 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4(
         const float4 wx0 = (float4)1.0f - wxPrev;
 
         // degrain_load_u8x4_mirrorのインライン展開を4箇所に抑え、SIMD16を維持する。
+#if __OPENCL_C_VERSION__ >= 200
         __attribute__((opencl_unroll_hint(1)))
+#endif
         for (int row = 0; row < 4; row++) {
             const int y = yBase + row;
             const int localY = rowGroup * 4 + row;

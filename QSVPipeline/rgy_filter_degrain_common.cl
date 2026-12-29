@@ -600,12 +600,12 @@ static inline int degrain_pixel_load_pel(
         return degrain_pixel_load(src, pitch, width, height, baseX, baseY);
     }
 
-    if (DEGRAIN_PEL == 2 && DEGRAIN_SUBPEL_INTERP >= 1) {
-        return degrain_interp_halfpel_weighted(src, pitch, width, height, baseX, baseY, fracX, fracY, DEGRAIN_SUBPEL_INTERP);
-    }
-    if (DEGRAIN_PEL == 4 && DEGRAIN_SUBPEL_INTERP >= 1) {
-        return degrain_interp_pel4(src, pitch, width, height, baseX, baseY, fracX, fracY, DEGRAIN_SUBPEL_INTERP);
-    }
+#if DEGRAIN_PEL == 2 && DEGRAIN_SUBPEL_INTERP >= 1
+    return degrain_interp_halfpel_weighted(src, pitch, width, height, baseX, baseY, fracX, fracY, DEGRAIN_SUBPEL_INTERP);
+#endif
+#if DEGRAIN_PEL == 4 && DEGRAIN_SUBPEL_INTERP >= 1
+    return degrain_interp_pel4(src, pitch, width, height, baseX, baseY, fracX, fracY, DEGRAIN_SUBPEL_INTERP);
+#endif
 
     const int p00 = degrain_pixel_load(src, pitch, width, height, baseX,     baseY);
     const int p10 = degrain_pixel_load(src, pitch, width, height, baseX + 1, baseY);
@@ -639,9 +639,9 @@ static inline int degrain_pixel_load_pel_mirror(
         return degrain_pixel_load_mirror(src, pitch, width, height, baseX, baseY);
     }
 
-    if (DEGRAIN_PEL == 2 && DEGRAIN_SUBPEL_INTERP >= 1) {
-        return degrain_interp_halfpel_weighted_mirror(src, pitch, width, height, baseX, baseY, fracX, fracY, DEGRAIN_SUBPEL_INTERP);
-    }
+#if DEGRAIN_PEL == 2 && DEGRAIN_SUBPEL_INTERP >= 1
+    return degrain_interp_halfpel_weighted_mirror(src, pitch, width, height, baseX, baseY, fracX, fracY, DEGRAIN_SUBPEL_INTERP);
+#endif
 
     const int p00 = degrain_pixel_load_mirror(src, pitch, width, height, baseX,     baseY);
     const int p10 = degrain_pixel_load_mirror(src, pitch, width, height, baseX + 1, baseY);
