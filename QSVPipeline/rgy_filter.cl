@@ -769,6 +769,47 @@ __kernel void kernel_crop_yv12_nv12_all(
 }
 #endif
 
+#if !IMAGE_SRC && IMAGE_DST && in_bit_depth == 8 && out_bit_depth == 8 && out_shift == 0
+// 8bit GPUバッファ -> GPUイメージ向け: YV12 -> NV12のYコピーとUVインターリーブを1起動へ融合し、
+// 1スレッドが4x2のY画素(uint x 2)と2x1のUV画素(ushort x 2)をコアレス読込でまとめて書き出す。
+__attribute__((reqd_work_group_size(16, 16, 1)))
+__kernel void kernel_crop_yv12_nv12_all_img(
+    __write_only image2d_t dstY,
+    __write_only image2d_t dstC,
+    const __global uchar *restrict srcY, int srcPitchY,
+    const __global uchar *restrict srcU, const __global uchar *restrict srcV, int srcPitchUV,
+    int widthY4, int heightUV,
+    int cropX, int cropY
+) {
+    const int gx = (int)get_global_id(0);
+    const int gy = (int)get_global_id(1);
+    if (gx >= widthY4 || gy >= heightUV) {
+        return;
+    }
+    const int x0 = gx << 2;
+    const int y0 = gy << 1;
+    const int sy0 = y0 + cropY;
+    const int sx0 = x0 + cropX;
+    const uchar4 p0 = as_uchar4(*(const __global uint *)(srcY + sy0 * srcPitchY + sx0));
+    const uchar4 p1 = as_uchar4(*(const __global uint *)(srcY + (sy0 + 1) * srcPitchY + sx0));
+    STORE(dstY, x0 + 0, y0 + 0, p0.s0);
+    STORE(dstY, x0 + 1, y0 + 0, p0.s1);
+    STORE(dstY, x0 + 2, y0 + 0, p0.s2);
+    STORE(dstY, x0 + 3, y0 + 0, p0.s3);
+    STORE(dstY, x0 + 0, y0 + 1, p1.s0);
+    STORE(dstY, x0 + 1, y0 + 1, p1.s1);
+    STORE(dstY, x0 + 2, y0 + 1, p1.s2);
+    STORE(dstY, x0 + 3, y0 + 1, p1.s3);
+
+    const int uv_x = gx << 1;
+    const int srcUVOff = (gy + (cropY >> 1)) * srcPitchUV + uv_x + (cropX >> 1);
+    const uchar2 u2 = as_uchar2(*(const __global ushort *)(srcU + srcUVOff));
+    const uchar2 v2 = as_uchar2(*(const __global ushort *)(srcV + srcUVOff));
+    STORE_NV12_UV(dstC, uv_x + 0, gy, u2.s0, v2.s0);
+    STORE_NV12_UV(dstC, uv_x + 1, gy, u2.s1, v2.s1);
+}
+#endif
+
 __kernel void kernel_crop_c_yv12_yuv444(
 #if IMAGE_DST
     __write_only image2d_t dst,
