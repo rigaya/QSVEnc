@@ -29,6 +29,12 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #endif
 
+#if __OPENCL_C_VERSION__ >= 200
+#define RTGMC_NO_UNROLL __attribute__((opencl_unroll_hint(1)))
+#else
+#define RTGMC_NO_UNROLL
+#endif
+
 static inline int read_pix_clamped(
     const __global uchar *src, int x, int y,
     const int pitch, const int width, const int height
@@ -1755,12 +1761,12 @@ __kernel void kernel_rtgmc_retouch_detail_boost_ref_blur_tile_u8x4(
             const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[iy + 2][lx - 1], detailRef[iy + 2][lx], detailRef[iy + 2][lx + 1]);
             const uchar4 blurAll = convert_uchar4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
             const uchar4 centerRef = as_uchar4(detailRef[iy + 1][lx]);
-            const uchar blurArr[4] = { blurAll.x, blurAll.y, blurAll.z, blurAll.w };
-            const uchar refArr[4] = { centerRef.x, centerRef.y, centerRef.z, centerRef.w };
+            const uint blurPacked = as_uint(blurAll);
+            const uint refPacked = as_uint(centerRef);
             for (int c = 0; c < 4 && x + c < width; c++) {
                 const int px = x + c;
                 const int srcPix = (int)src[y * srcPitch + px];
-                const int blurPix = (px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? (int)refArr[c] : (int)blurArr[c];
+                const int blurPix = (int)((((px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? refPacked : blurPacked) >> (c * 8)) & 0xFFu);
                 const float val = (float)srcPix + (float)(srcPix - blurPix) * detailGain;
                 dst[y * dstPitch + px] = (uchar)clamp((int)(clamp(val, 0.0f, 255.0f) + 0.5f), 0, 255);
             }
@@ -1816,7 +1822,8 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4(
     if (interior) {
         const int iyBegin = (ly == 0) ? 0 : (ly * 4 + 1);
         const int iyEnd = (ly == 3) ? (RTGMC_RETOUCH_TILE_U8X4_H + 2) : (ly * 4 + 5);
-        uchar4 srcSaved[4];
+        // 動的添字によるprivateメモリスピルを避けるため4行分をスカラで保持する。
+        uint srcS0 = 0u, srcS1 = 0u, srcS2 = 0u, srcS3 = 0u;
         const int wx = (x0 >> 2) - 1 + lx;
         const int srcPitch4 = srcPitch >> 2;
         const __global uint *colBase = (const __global uint *)src + wx;
@@ -1826,9 +1833,10 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4(
             const uchar4 rNext = as_uchar4(colBase[(y0 + iy) * srcPitch4]);
             detailRef[iy][lx] = as_uint(rtgmc_retouch_detail_ref_u4(rPrev, rCur, rNext, precise));
             const int outRow = iy - 1 - ly * 4;
-            if ((uint)outRow < 4u) {
-                srcSaved[outRow] = rCur;
-            }
+            if (outRow == 0) srcS0 = as_uint(rCur);
+            else if (outRow == 1) srcS1 = as_uint(rCur);
+            else if (outRow == 2) srcS2 = as_uint(rCur);
+            else if (outRow == 3) srcS3 = as_uint(rCur);
             rPrev = rCur;
             rCur = rNext;
         }
@@ -1853,7 +1861,8 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4(
                 const int y = y0 + iy;
                 const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[iy + 2][lx - 1], detailRef[iy + 2][lx], detailRef[iy + 2][lx + 1]);
                 const int4 blurPix = convert_int4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
-                const int4 srcI = convert_int4(srcSaved[k]);
+                const uint srcPacked = (k == 0) ? srcS0 : ((k == 1) ? srcS1 : ((k == 2) ? srcS2 : srcS3));
+                const int4 srcI = convert_int4(as_uchar4(srcPacked));
                 const float4 val = convert_float4(srcI) + convert_float4(srcI - blurPix) * detailGain;
                 const uchar4 boosted = convert_uchar4(convert_int4(clamp(val, (float4)0.0f, (float4)255.0f) + (float4)0.5f));
                 const uchar4 r = as_uchar4(refCol[y * refPitch4]);
@@ -1898,12 +1907,12 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4(
             const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[iy + 2][lx - 1], detailRef[iy + 2][lx], detailRef[iy + 2][lx + 1]);
             const uchar4 blurAll = convert_uchar4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
             const uchar4 centerRef = as_uchar4(detailRef[iy + 1][lx]);
-            const uchar blurArr[4] = { blurAll.x, blurAll.y, blurAll.z, blurAll.w };
-            const uchar refArr[4] = { centerRef.x, centerRef.y, centerRef.z, centerRef.w };
+            const uint blurPacked = as_uint(blurAll);
+            const uint refPacked = as_uint(centerRef);
             for (int c = 0; c < 4 && x + c < width; c++) {
                 const int px = x + c;
                 const int srcPix = (int)src[y * srcPitch + px];
-                const int blurPix = (px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? (int)refArr[c] : (int)blurArr[c];
+                const int blurPix = (int)((((px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? refPacked : blurPacked) >> (c * 8)) & 0xFFu);
                 const float val = (float)srcPix + (float)(srcPix - blurPix) * detailGain;
                 const int boosted = clamp((int)(clamp(val, 0.0f, 255.0f) + 0.5f), 0, 255);
                 const int r = (int)ref[y * refPitch + px];
@@ -2050,7 +2059,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4_sg16(
             intel_sub_group_shuffle_up(d1, d1, 1u), d1, intel_sub_group_shuffle_down(d1, d1, 1u));
         dPrev = d1;
     }
-    __attribute__((opencl_unroll_hint(1)))
+    RTGMC_NO_UNROLL
     for (int k = 0; k < 4; k++) {
         const int y = yBase + k;
         const int sy2 = y + 1;
@@ -2496,7 +2505,7 @@ __kernel void kernel_rtgmc_retouch_limit_inline_comp_u8x4(
                     : fallback;
             } else {
                 float4 sumB = (float4)0.0f, wsumB = (float4)0.0f;
-                __attribute__((opencl_unroll_hint(1)))
+                RTGMC_NO_UNROLL
                 for (int by = 0; by < blockCountY; by++) {
                     for (int bx = 0; bx < blockCountX; bx++) {
                         const int k = by * 2 + bx;
@@ -2518,7 +2527,7 @@ __kernel void kernel_rtgmc_retouch_limit_inline_comp_u8x4(
                     : fallback;
             } else {
                 float4 sumF = (float4)0.0f, wsumF = (float4)0.0f;
-                __attribute__((opencl_unroll_hint(1)))
+                RTGMC_NO_UNROLL
                 for (int by = 0; by < blockCountY; by++) {
                     for (int bx = 0; bx < blockCountX; bx++) {
                         const int k = by * 2 + bx;
@@ -2545,7 +2554,7 @@ __kernel void kernel_rtgmc_retouch_limit_inline_comp_u8x4(
 
     if (iy >= height) return;
     // コールドな端タイル用フォールバックの展開を抑止し、カーネル命令数を削減する。
-    __attribute__((opencl_unroll_hint(1)))
+    RTGMC_NO_UNROLL
     for (int px = 0; px < 4; px++) {
         const int x = ix + px;
         if (x >= width) break;
@@ -2679,7 +2688,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
             const __global uint *colBase = (const __global uint *)src + (x0 >> 2) + lx;
             uchar4 rPrev = as_uchar4(colBase[(y0 - 2 + iyBegin) * srcPitch4]);
             uchar4 rCur  = as_uchar4(colBase[(y0 - 1 + iyBegin) * srcPitch4]);
-            __attribute__((opencl_unroll_hint(1)))
+            RTGMC_NO_UNROLL
             for (int row = iyBegin; row < iyEnd; row++) {
                 const uchar4 rNext = as_uchar4(colBase[(y0 + row) * srcPitch4]);
                 detailRef[row][lx + 1] = as_uint(rtgmc_retouch_detail_ref_u4(rPrev, rCur, rNext, precise));
@@ -2692,7 +2701,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
             const __global uint *colBase = (const __global uint *)src + (x0 >> 2) - 1 + col;
             uchar4 rPrev = as_uchar4(colBase[(y0 - 2 + iyBegin) * srcPitch4]);
             uchar4 rCur  = as_uchar4(colBase[(y0 - 1 + iyBegin) * srcPitch4]);
-            __attribute__((opencl_unroll_hint(1)))
+            RTGMC_NO_UNROLL
             for (int row = iyBegin; row < iyEnd; row++) {
                 const uchar4 rNext = as_uchar4(colBase[(y0 + row) * srcPitch4]);
                 detailRef[row][col] = as_uint(rtgmc_retouch_detail_ref_u4(rPrev, rCur, rNext, precise));
@@ -2701,7 +2710,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
             }
         }
     } else {
-        __attribute__((opencl_unroll_hint(1)))
+        RTGMC_NO_UNROLL
         for (int i = lid; i < 396; i += 64) {
             const int row = (i * 10923) >> 16; // exact i / 6 for 0..395
             const int col = i - row * 6;
@@ -2783,7 +2792,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
 
         // sameBack && sameForw の高速パスをループ外で分離し、重み付き混合のレジスタとライブ区間を重ねない。
         if (sameBack && sameForw) {
-            __attribute__((opencl_unroll_hint(1)))
+            RTGMC_NO_UNROLL
             for (int k = 0; k < 4; k++) {
                 const int row = iyOutBase + k;
                 const int iy = y0 + row;
@@ -2825,10 +2834,69 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
             ? (float4)(rampX[lx * 4 + 0], rampX[lx * 4 + 1], rampX[lx * 4 + 2], rampX[lx * 4 + 3])
             : (float4)0.0f;
         const float4 wx0 = (float4)1.0f - wxPrev;
-        __attribute__((opencl_unroll_hint(1)))
+        RTGMC_NO_UNROLL
         for (int k = 0; k < 4; k++) {
             const int row = iyOutBase + k;
             const int iy = y0 + row;
+
+            const uint fallbackU = needFallback
+                ? (*(const __global uint *)(compCur + iy * compCurPitch + ix))
+                : 0u;
+            const int4 fallback = convert_int4(as_uchar4(fallbackU));
+            const float wyPrev = usePrevY ? rampY[rowGroup * 4 + k] : 0.0f;
+            const float wy0 = 1.0f - wyPrev;
+
+            uint motionBackU;
+            if (sameBack) {
+                const int4 mb = vB0
+                    ? rtgmc_degrain_sample_ref4_pel1(compRefBack, compCurPitch, compWidth, compHeight, ix, iy, dxB0, dyB0)
+                    : fallback;
+                motionBackU = as_uint(convert_uchar4_sat(mb));
+            } else {
+                float4 sumB = (float4)0.0f, wsumB = (float4)0.0f;
+                RTGMC_NO_UNROLL
+                for (int by = 0; by < blockCountY; by++) {
+                    const int rIdx = rCur - by;
+                    const float wyVal = (by == 0) ? wy0 : wyPrev;
+                    for (int bx = 0; bx < blockCountX; bx++) {
+                        const int4 s = blkValid[0][rIdx][bx]
+                            ? rtgmc_degrain_sample_ref4_pel1(compRefBack, compCurPitch, compWidth, compHeight, ix, iy, blkDx[0][rIdx][bx], blkDy[0][rIdx][bx])
+                            : fallback;
+                        const float4 w = ((bx == 0) ? wx0 : wxPrev) * wyVal;
+                        const int4 wPos = isgreater(w, (float4)0.0f);
+                        sumB = select(sumB, fma(convert_float4(s), w, sumB), wPos);
+                        wsumB = select(wsumB, wsumB + w, wPos);
+                    }
+                }
+                const int4 mb = select(fallback, convert_int4_rte(sumB / wsumB), isgreater(wsumB, (float4)0.0f));
+                motionBackU = as_uint(convert_uchar4_sat(mb));
+            }
+
+            int4 motionForwPix;
+            if (sameForw) {
+                motionForwPix = vF0
+                    ? rtgmc_degrain_sample_ref4_pel1(compRefForw, compCurPitch, compWidth, compHeight, ix, iy, dxF0, dyF0)
+                    : fallback;
+            } else {
+                float4 sumF = (float4)0.0f, wsumF = (float4)0.0f;
+                RTGMC_NO_UNROLL
+                for (int by = 0; by < blockCountY; by++) {
+                    const int rIdx = rCur - by;
+                    const float wyVal = (by == 0) ? wy0 : wyPrev;
+                    for (int bx = 0; bx < blockCountX; bx++) {
+                        const int4 s = blkValid[1][rIdx][bx]
+                            ? rtgmc_degrain_sample_ref4_pel1(compRefForw, compCurPitch, compWidth, compHeight, ix, iy, blkDx[1][rIdx][bx], blkDy[1][rIdx][bx])
+                            : fallback;
+                        const float4 w = ((bx == 0) ? wx0 : wxPrev) * wyVal;
+                        const int4 wPos = isgreater(w, (float4)0.0f);
+                        sumF = select(sumF, fma(convert_float4(s), w, sumF), wPos);
+                        wsumF = select(wsumF, wsumF + w, wPos);
+                    }
+                }
+                motionForwPix = select(fallback, convert_int4_rte(sumF / wsumF), isgreater(wsumF, (float4)0.0f));
+            }
+
+            // boostedの算出を動き補償後へ移し、sumB/sumFとライブ区間を重ねないことでVGPR圧を下げる。
             const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[row + 2][col - 1], detailRef[row + 2][col], detailRef[row + 2][col + 1]);
             int4 blurPix = convert_int4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
             if (!interiorBoost && (iy == 0 || iy == height - 1 || ix == 0 || ix + 3 >= width - 1)) {
@@ -2844,58 +2912,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
             const float4 boostF = convert_float4(srcI) + convert_float4(srcI - blurPix) * detailGain;
             const int4 boosted = convert_int4(clamp(boostF, (float4)0.0f, (float4)255.0f) + (float4)0.5f);
 
-            const int4 fallback = needFallback
-                ? convert_int4(as_uchar4(*(const __global uint *)(compCur + iy * compCurPitch + ix)))
-                : (int4)0;
-            const float wyPrev = usePrevY ? rampY[rowGroup * 4 + k] : 0.0f;
-            const float wy[2] = { 1.0f - wyPrev, wyPrev };
-
-            int4 motionBackPix;
-            if (sameBack) {
-                motionBackPix = vB0
-                    ? rtgmc_degrain_sample_ref4_pel1(compRefBack, compCurPitch, compWidth, compHeight, ix, iy, dxB0, dyB0)
-                    : fallback;
-            } else {
-                float4 sumB = (float4)0.0f, wsumB = (float4)0.0f;
-                __attribute__((opencl_unroll_hint(1)))
-                for (int by = 0; by < blockCountY; by++) {
-                    const int rIdx = rCur - by;
-                    for (int bx = 0; bx < blockCountX; bx++) {
-                        const int4 s = blkValid[0][rIdx][bx]
-                            ? rtgmc_degrain_sample_ref4_pel1(compRefBack, compCurPitch, compWidth, compHeight, ix, iy, blkDx[0][rIdx][bx], blkDy[0][rIdx][bx])
-                            : fallback;
-                        const float4 w = ((bx == 0) ? wx0 : wxPrev) * wy[by];
-                        const int4 wPos = isgreater(w, (float4)0.0f);
-                        sumB = select(sumB, fma(convert_float4(s), w, sumB), wPos);
-                        wsumB = select(wsumB, wsumB + w, wPos);
-                    }
-                }
-                motionBackPix = select(fallback, convert_int4_rte(sumB / wsumB), isgreater(wsumB, (float4)0.0f));
-            }
-
-            int4 motionForwPix;
-            if (sameForw) {
-                motionForwPix = vF0
-                    ? rtgmc_degrain_sample_ref4_pel1(compRefForw, compCurPitch, compWidth, compHeight, ix, iy, dxF0, dyF0)
-                    : fallback;
-            } else {
-                float4 sumF = (float4)0.0f, wsumF = (float4)0.0f;
-                __attribute__((opencl_unroll_hint(1)))
-                for (int by = 0; by < blockCountY; by++) {
-                    const int rIdx = rCur - by;
-                    for (int bx = 0; bx < blockCountX; bx++) {
-                        const int4 s = blkValid[1][rIdx][bx]
-                            ? rtgmc_degrain_sample_ref4_pel1(compRefForw, compCurPitch, compWidth, compHeight, ix, iy, blkDx[1][rIdx][bx], blkDy[1][rIdx][bx])
-                            : fallback;
-                        const float4 w = ((bx == 0) ? wx0 : wxPrev) * wy[by];
-                        const int4 wPos = isgreater(w, (float4)0.0f);
-                        sumF = select(sumF, fma(convert_float4(s), w, sumF), wPos);
-                        wsumF = select(wsumF, wsumF + w, wPos);
-                    }
-                }
-                motionForwPix = select(fallback, convert_int4_rte(sumF / wsumF), isgreater(wsumF, (float4)0.0f));
-            }
-
+            const int4 motionBackPix = convert_int4(as_uchar4(motionBackU));
             const int4 refPix = convert_int4(as_uchar4(*(const __global uint *)(ref + iy * refPitch + ix)));
             const int4 lower = max((int4)0, min(refPix, min(motionBackPix, motionForwPix)) - (int4)sovs);
             const int4 upper = min((int4)255, max(refPix, max(motionBackPix, motionForwPix)) + (int4)sovs);
@@ -2907,7 +2924,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
     }
 
     // 端タイル用フォールバック
-    __attribute__((opencl_unroll_hint(1)))
+    RTGMC_NO_UNROLL
     for (int k = 0; k < 4; k++) {
         const int row = iyOutBase + k;
         const int iy = y0 + row;
@@ -2917,15 +2934,16 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
         const ushort4 h2 = rtgmc_retouch_h121_u4(detailRef[row + 2][col - 1], detailRef[row + 2][col], detailRef[row + 2][col + 1]);
         const uchar4 blurAll = convert_uchar4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
         const uchar4 centerRef = as_uchar4(detailRef[row + 1][col]);
-        const uchar blurArr[4] = { blurAll.x, blurAll.y, blurAll.z, blurAll.w };
-        const uchar refArr[4] = { centerRef.x, centerRef.y, centerRef.z, centerRef.w };
+        // RTGMC_NO_UNROLL内での動的配列参照によるprivateメモリスピルを防ぐためビットシフトで取り出す。
+        const uint blurPacked = as_uint(blurAll);
+        const uint refPacked = as_uint(centerRef);
 
-        __attribute__((opencl_unroll_hint(1)))
+        RTGMC_NO_UNROLL
         for (int px = 0; px < 4; px++) {
             const int x = ix + px;
             if (x >= width) break;
             const int srcOrig = (int)src[iy * srcPitch + x];
-            const int blurPix = (x <= 0 || iy <= 0 || x >= width - 1 || iy >= height - 1) ? (int)refArr[px] : (int)blurArr[px];
+            const int blurPix = (int)((((x <= 0 || iy <= 0 || x >= width - 1 || iy >= height - 1) ? refPacked : blurPacked) >> (px * 8)) & 0xFFu);
             const float val = (float)srcOrig + (float)(srcOrig - blurPix) * detailGain;
             const int srcPix = clamp((int)(clamp(val, 0.0f, 255.0f) + 0.5f), 0, 255);
             const int refPix = (int)ref[iy * refPitch + x];
@@ -2942,8 +2960,8 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
                 const int usePrevY = (primaryBlockY > 0 && primaryLocalY < 16);
                 const float wxPrev = usePrevX ? compWindowRamp[primaryLocalX] : 0.0f;
                 const float wyPrev = usePrevY ? compWindowRamp[16 + primaryLocalY] : 0.0f;
-                const float wxArr[2] = { 1.0f - wxPrev, wxPrev };
-                const float wyArr[2] = { 1.0f - wyPrev, wyPrev };
+                const float wx0S = 1.0f - wxPrev;
+                const float wy0S = 1.0f - wyPrev;
                 const int bCntX = usePrevX ? 2 : 1;
                 const int bCntY = usePrevY ? 2 : 1;
                 const int backDisabled = rtgmc_degrain_ref_direction_disabled(compDisableMask, compRefDirBack);
@@ -2955,6 +2973,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
                     const int localY = primaryLocalY + by * 16;
                     const int blockY = primaryBlockY - by;
                     const int blockRow = primaryBlock - by * compBlocksX;
+                    const float wyS = (by == 0) ? wy0S : wyPrev;
                     for (int bx = 0; bx < bCntX; bx++) {
                         const int localX = primaryLocalX + bx * 16;
                         const int blockX = primaryBlockX - bx;
@@ -2963,7 +2982,7 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
                             continue;
                         }
                         const int blk = blockRow - bx;
-                        const float w = wxArr[bx] * wyArr[by];
+                        const float w = ((bx == 0) ? wx0S : wxPrev) * wyS;
                         int sB = fallback;
                         if (!backDisabled) {
                             const int idx = blk * RTGMC_COMP_REFS + clampedBack;

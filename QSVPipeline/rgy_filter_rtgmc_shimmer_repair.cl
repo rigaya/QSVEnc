@@ -179,9 +179,9 @@ static inline int rtgmc_repair_pos_rank_limit(
     const int width, const int height
 ) {
     const int center = rtgmc_repair_pos_local_contract(input, inputPitch, reference, referencePitch, x, y, width, height);
-    if (RTGMC_SHIMMER_REPAIR_THIN_LEVEL != 2 && RTGMC_SHIMMER_REPAIR_THIN_LEVEL != 5) {
-        return center;
-    }
+#if RTGMC_SHIMMER_REPAIR_THIN_LEVEL != 2 && RTGMC_SHIMMER_REPAIR_THIN_LEVEL != 5
+    return center;
+#endif
     if (x <= 0 || x >= width - 1 || y <= 0 || y >= height - 1) {
         return center;
     }
@@ -206,9 +206,9 @@ static inline int rtgmc_repair_neg_rank_limit(
     const int width, const int height
 ) {
     const int center = rtgmc_repair_neg_local_expand(input, inputPitch, reference, referencePitch, x, y, width, height);
-    if (RTGMC_SHIMMER_REPAIR_THIN_LEVEL != 2 && RTGMC_SHIMMER_REPAIR_THIN_LEVEL != 5) {
-        return center;
-    }
+#if RTGMC_SHIMMER_REPAIR_THIN_LEVEL != 2 && RTGMC_SHIMMER_REPAIR_THIN_LEVEL != 5
+    return center;
+#endif
     if (x <= 0 || x >= width - 1 || y <= 0 || y >= height - 1) {
         return center;
     }
@@ -234,7 +234,9 @@ static inline int rtgmc_repair_pos_vertical_restore(
 ) {
     int value = 0;
     // 5段×3x3×5段の完全展開によるI-cache溢れ(10K命令超)を抑止しつつ、dy==0の二重計算も省く。
+#if __OPENCL_C_VERSION__ >= 200
     __attribute__((opencl_unroll_hint(1)))
+#endif
     for (int dy = -2; dy <= 2; dy++) {
         value = max(value, rtgmc_repair_pos_rank_limit(input, inputPitch, reference, referencePitch, x, y + dy, width, height));
     }
@@ -248,7 +250,9 @@ static inline int rtgmc_repair_neg_vertical_restore(
     const int width, const int height
 ) {
     int value = max_val;
+#if __OPENCL_C_VERSION__ >= 200
     __attribute__((opencl_unroll_hint(1)))
+#endif
     for (int dy = -2; dy <= 2; dy++) {
         value = min(value, rtgmc_repair_neg_rank_limit(input, inputPitch, reference, referencePitch, x, y + dy, width, height));
     }
@@ -398,13 +402,13 @@ static inline int rtgmc_repair_pos_limit(
     const int width, const int height
 ) {
     int value = rtgmc_repair_pos_restore_wide(input, inputPitch, reference, referencePitch, x, y, width, height);
-    if (RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 1 || RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 2) {
-        value = (RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 1)
-            ? rtgmc_repair_pos_restore_soft_once(input, inputPitch, reference, referencePitch, x, y, width, height)
-            : rtgmc_repair_pos_restore_soft_twice(input, inputPitch, reference, referencePitch, x, y, width, height);
-    } else if (RTGMC_SHIMMER_REPAIR_PAD_LEVEL >= 3) {
-        value = rtgmc_repair_pos_restore_area(input, inputPitch, reference, referencePitch, x, y, width, height);
-    }
+#if RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 1 || RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 2
+    value = (RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 1)
+        ? rtgmc_repair_pos_restore_soft_once(input, inputPitch, reference, referencePitch, x, y, width, height)
+        : rtgmc_repair_pos_restore_soft_twice(input, inputPitch, reference, referencePitch, x, y, width, height);
+#elif RTGMC_SHIMMER_REPAIR_PAD_LEVEL >= 3
+    value = rtgmc_repair_pos_restore_area(input, inputPitch, reference, referencePitch, x, y, width, height);
+#endif
     return value;
 }
 
@@ -415,13 +419,13 @@ static inline int rtgmc_repair_neg_limit(
     const int width, const int height
 ) {
     int value = rtgmc_repair_neg_restore_wide(input, inputPitch, reference, referencePitch, x, y, width, height);
-    if (RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 1 || RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 2) {
-        value = (RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 1)
-            ? rtgmc_repair_neg_restore_soft_once(input, inputPitch, reference, referencePitch, x, y, width, height)
-            : rtgmc_repair_neg_restore_soft_twice(input, inputPitch, reference, referencePitch, x, y, width, height);
-    } else if (RTGMC_SHIMMER_REPAIR_PAD_LEVEL >= 3) {
-        value = rtgmc_repair_neg_restore_area(input, inputPitch, reference, referencePitch, x, y, width, height);
-    }
+#if RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 1 || RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 2
+    value = (RTGMC_SHIMMER_REPAIR_PAD_LEVEL == 1)
+        ? rtgmc_repair_neg_restore_soft_once(input, inputPitch, reference, referencePitch, x, y, width, height)
+        : rtgmc_repair_neg_restore_soft_twice(input, inputPitch, reference, referencePitch, x, y, width, height);
+#elif RTGMC_SHIMMER_REPAIR_PAD_LEVEL >= 3
+    value = rtgmc_repair_neg_restore_area(input, inputPitch, reference, referencePitch, x, y, width, height);
+#endif
     return value;
 }
 
@@ -1094,8 +1098,9 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    uint edgePosArr[5];
-    uint edgeNegArr[5];
+    // 動的添字によるprivateメモリスピルを避けるため5行分をスカラで保持する。
+    uint ep0 = 0u, ep1 = 0u, ep2 = 0u, ep3 = 0u, ep4 = 0u;
+    uint en0 = 0u, en1 = 0u, en2 = 0u, en3 = 0u, en4 = 0u;
     const int edgeRowBegin = ly * 5;
     if (lx < 30) {
         const int x = x0 + lx * 4;
@@ -1108,6 +1113,7 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
         ushort4 hp1 = rtgmc_repair_hsum3_u4(tilePos[edgeRowBegin + 1][lx], tilePos[edgeRowBegin + 1][lx + 1], tilePos[edgeRowBegin + 1][lx + 2]);
         ushort4 hn0 = rtgmc_repair_hsum3_u4(tileNeg[edgeRowBegin + 0][lx], tileNeg[edgeRowBegin + 0][lx + 1], tileNeg[edgeRowBegin + 0][lx + 2]);
         ushort4 hn1 = rtgmc_repair_hsum3_u4(tileNeg[edgeRowBegin + 1][lx], tileNeg[edgeRowBegin + 1][lx + 1], tileNeg[edgeRowBegin + 1][lx + 2]);
+        #pragma unroll
         for (int k = 0; k < 5; k++) {
             const int iy = edgeRowBegin + k;
             const ushort4 hp2 = rtgmc_repair_hsum3_u4(tilePos[iy + 2][lx], tilePos[iy + 2][lx + 1], tilePos[iy + 2][lx + 2]);
@@ -1125,18 +1131,24 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
                 outPos = select(cPos, min(cPos, meanPos), interiorX);
                 outNeg = select(cNeg, max(cNeg, meanNeg), interiorX);
             }
-            edgePosArr[k] = as_uint(outPos);
-            edgeNegArr[k] = as_uint(outNeg);
+            const uint opU = as_uint(outPos);
+            const uint onU = as_uint(outNeg);
+            if (k == 0) { ep0 = opU; en0 = onU; }
+            else if (k == 1) { ep1 = opU; en1 = onU; }
+            else if (k == 2) { ep2 = opU; en2 = onU; }
+            else if (k == 3) { ep3 = opU; en3 = onU; }
+            else { ep4 = opU; en4 = onU; }
             hp0 = hp1; hp1 = hp2;
             hn0 = hn1; hn1 = hn2;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (lx < 30) {
-        for (int k = 0; k < 5; k++) {
-            tilePos[edgeRowBegin + k][lx] = edgePosArr[k];
-            tileNeg[edgeRowBegin + k][lx] = edgeNegArr[k];
-        }
+        tilePos[edgeRowBegin + 0][lx] = ep0; tileNeg[edgeRowBegin + 0][lx] = en0;
+        tilePos[edgeRowBegin + 1][lx] = ep1; tileNeg[edgeRowBegin + 1][lx] = en1;
+        tilePos[edgeRowBegin + 2][lx] = ep2; tileNeg[edgeRowBegin + 2][lx] = en2;
+        tilePos[edgeRowBegin + 3][lx] = ep3; tileNeg[edgeRowBegin + 3][lx] = en3;
+        tilePos[edgeRowBegin + 4][lx] = ep4; tileNeg[edgeRowBegin + 4][lx] = en4;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -1162,16 +1174,16 @@ __kernel void kernel_rtgmc_shimmer_repair_staged_tile_u8x4(
                 const short4 outS = clamp(convert_short4(as_uchar4(inU)) + convert_short4(limDiff) - (short4)128, (short4)0, (short4)255);
                 ((__global uint *)(pDst + y * dstPitch))[x >> 2] = as_uint(convert_uchar4(outS));
             } else {
-                const uchar upArr[4] = { upper.x, upper.y, upper.z, upper.w };
-                const uchar loArr[4] = { lower.x, lower.y, lower.z, lower.w };
+                const uint upPacked = as_uint(upper);
+                const uint loPacked = as_uint(lower);
                 for (int c = 0; c < 4 && x + c < width; c++) {
                     const int inV = (int)pInput[y * inputPitch + x + c];
                     const int refV = (int)pReference[y * referencePitch + x + c];
                     int diff = clamp(refV - inV + 128, 0, 255);
                     if (diff >= 129) {
-                        diff = max((int)upArr[c], 128);
+                        diff = max((int)((upPacked >> (c * 8)) & 0xFFu), 128);
                     } else if (diff <= 127) {
-                        diff = min((int)loArr[c], 128);
+                        diff = min((int)((loPacked >> (c * 8)) & 0xFFu), 128);
                     }
                     pDst[y * dstPitch + x + c] = (uchar)clamp(inV + diff - 128, 0, 255);
                 }
