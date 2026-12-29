@@ -1657,7 +1657,7 @@ RGYOpenCLKernelLauncher RGYOpenCLKernelHolder::config(RGYOpenCLQueue &queue, con
 
 RGYOpenCLKernelHolder::RGYOpenCLKernelHolder(RGYOpenCLKernel *kernel, shared_ptr<RGYLog> pLog) : m_kernel(kernel), m_log(pLog) {};
 
-RGYOpenCLKernelHolder RGYOpenCLProgram::kernel(const char *kernelName) {
+RGYOpenCLKernelHolder RGYOpenCLProgram::kernel(const char *kernelName, bool optional) {
     // 引数設定から投入まで別スレッドに上書きされないよう、プログラムだけを共有する。
     std::lock_guard<std::mutex> lock(m_kernelMutex);
     auto& kernels = m_kernels[std::this_thread::get_id()];
@@ -1668,6 +1668,9 @@ RGYOpenCLKernelHolder RGYOpenCLProgram::kernel(const char *kernelName) {
     }
     cl_int err = CL_SUCCESS;
     auto kernel = clCreateKernel(m_program, kernelName, &err);
+    if (optional && err == CL_INVALID_KERNEL_NAME) {
+        return RGYOpenCLKernelHolder(nullptr, m_log);
+    }
     if (err != CL_SUCCESS) {
         CL_LOG(RGY_LOG_ERROR, _T("Failed to get kernel %s: %s\n"), char_to_tstring(kernelName).c_str(), cl_errmes(err));
     }

@@ -38,6 +38,18 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #endif
 
+#ifndef __has_builtin
+#define __has_builtin(x) 0
+#endif
+#if bit_depth == 8 && defined(KFM_ANALYZE_AMD_SG) && (KFM_ANALYZE_AMD_SG == 32 || KFM_ANALYZE_AMD_SG == 64) \
+    && (__has_builtin(__builtin_amdgcn_sad_u8) || defined(cl_amd_media_ops))
+#define KFM_ANALYZE_AMD 1
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#if !__has_builtin(__builtin_amdgcn_sad_u8) && defined(cl_amd_media_ops)
+#pragma OPENCL EXTENSION cl_amd_media_ops : enable
+#endif
+#endif
+
 #define KFM_CAT_(a, b) a##b
 #define KFM_CAT(a, b) KFM_CAT_(a, b)
 #define Type16 KFM_CAT(Type, 16)
@@ -793,6 +805,310 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean_sg16(
         }
     }
 }
+#endif
+
+#ifdef KFM_ANALYZE_AMD
+// AMD GPU (Wave32/Wave64) 向け高速版:
+// 1) short4 x 24本の差分演算をネイティブ1命令のv_sad_u8(またはamd_sad) + uint1本へ置き換え、VGPRを劇的削減
+// 2) 縦2ブロック(12行)を連続処理して重複4行のグローバル読込(-25%)を削減
+// 3) 横隣接列の共有にds_bpermute(非対応環境はSLM+sub_group_barrier)を使い、集計もsub_group_reduce_addで圧縮
+static inline uint kfm_analyze_amd_sad_u8(const uint a, const uint b, const uint acc) {
+#if __has_builtin(__builtin_amdgcn_sad_u8)
+    return __builtin_amdgcn_sad_u8(a, b, acc);
+#else
+    return amd_sad(a, b, acc);
+#endif
+}
+
+static inline void kfm_analyze_col4_pair_8bit_amd(
+    const __global uint *f0_u,
+    const __global uint *f1_u,
+    const int pitch4,
+    const int parity,
+    const int col4,
+    const int by0,
+    const int hasSecond,
+    short4 *outCol0,
+    short4 *outCol1) {
+    const int yBase = by0 * 4;
+    const uint a0 = f0_u[col4 + (yBase + 0) * pitch4];
+    const uint a1 = f0_u[col4 + (yBase + 1) * pitch4];
+    const uint a2 = f0_u[col4 + (yBase + 2) * pitch4];
+    const uint a3 = f0_u[col4 + (yBase + 3) * pitch4];
+    const uint a4 = f0_u[col4 + (yBase + 4) * pitch4];
+    const uint a5 = f0_u[col4 + (yBase + 5) * pitch4];
+    const uint a6 = f0_u[col4 + (yBase + 6) * pitch4];
+    const uint a7 = f0_u[col4 + (yBase + 7) * pitch4];
+    const uint b0 = f1_u[col4 + (yBase + 0) * pitch4];
+    const uint b1 = f1_u[col4 + (yBase + 1) * pitch4];
+    const uint b2 = f1_u[col4 + (yBase + 2) * pitch4];
+    const uint b3 = f1_u[col4 + (yBase + 3) * pitch4];
+    const uint b4 = f1_u[col4 + (yBase + 4) * pitch4];
+    const uint b5 = f1_u[col4 + (yBase + 5) * pitch4];
+    const uint b6 = f1_u[col4 + (yBase + 6) * pitch4];
+    const uint b7 = f1_u[col4 + (yBase + 7) * pitch4];
+
+    const uint dE46  = kfm_analyze_amd_sad_u8(a4, a6, 0u);
+    const uint dO57  = kfm_analyze_amd_sad_u8(a5, a7, 0u);
+    const uint d56   = kfm_analyze_amd_sad_u8(a5, a6, 0u);
+    const uint m0_46 = kfm_analyze_amd_sad_u8(a4, b4, kfm_analyze_amd_sad_u8(a6, b6, 0u));
+    const uint m1_57 = kfm_analyze_amd_sad_u8(a5, b5, kfm_analyze_amd_sad_u8(a7, b7, 0u));
+
+    const uint diffE_a0 = kfm_analyze_amd_sad_u8(a0, a2, kfm_analyze_amd_sad_u8(a2, a4, dE46));
+    const uint diffO_a0 = kfm_analyze_amd_sad_u8(a1, a3, kfm_analyze_amd_sad_u8(a3, a5, dO57));
+    const uint same0Pos = kfm_analyze_amd_sad_u8(a1, a2,
+        kfm_analyze_amd_sad_u8(a2, a3,
+        kfm_analyze_amd_sad_u8(a3, a4,
+        kfm_analyze_amd_sad_u8(a4, a5,
+        kfm_analyze_amd_sad_u8(a0, a7, d56)))));
+    const int same0 = (int)same0Pos - (int)diffE_a0 - (int)diffO_a0;
+
+    int mixed0;
+    uint dEB46 = 0u, dOB57 = 0u, dA5B6 = 0u, dB5A6 = 0u;
+    if (parity) {
+        dEB46 = kfm_analyze_amd_sad_u8(b4, b6, 0u);
+        dA5B6 = kfm_analyze_amd_sad_u8(a5, b6, 0u);
+        const uint diffE_b0 = kfm_analyze_amd_sad_u8(b0, b2, kfm_analyze_amd_sad_u8(b2, b4, dEB46));
+        const uint mixed0Pos = kfm_analyze_amd_sad_u8(a1, b2,
+            kfm_analyze_amd_sad_u8(b2, a3,
+            kfm_analyze_amd_sad_u8(a3, b4,
+            kfm_analyze_amd_sad_u8(b4, a5,
+            kfm_analyze_amd_sad_u8(b0, a7, dA5B6)))));
+        mixed0 = (int)mixed0Pos - (int)diffE_b0 - (int)diffO_a0;
+    } else {
+        dOB57 = kfm_analyze_amd_sad_u8(b5, b7, 0u);
+        dB5A6 = kfm_analyze_amd_sad_u8(b5, a6, 0u);
+        const uint diffO_b0 = kfm_analyze_amd_sad_u8(b1, b3, kfm_analyze_amd_sad_u8(b3, b5, dOB57));
+        const uint mixed0Pos = kfm_analyze_amd_sad_u8(b1, a2,
+            kfm_analyze_amd_sad_u8(a2, b3,
+            kfm_analyze_amd_sad_u8(b3, a4,
+            kfm_analyze_amd_sad_u8(a4, b5,
+            kfm_analyze_amd_sad_u8(a0, b7, dB5A6)))));
+        mixed0 = (int)mixed0Pos - (int)diffE_a0 - (int)diffO_b0;
+    }
+    const uint move0_0 = kfm_analyze_amd_sad_u8(a0, b0, kfm_analyze_amd_sad_u8(a2, b2, m0_46));
+    const uint move1_0 = kfm_analyze_amd_sad_u8(a1, b1, kfm_analyze_amd_sad_u8(a3, b3, m1_57));
+    const int combe0_0 = parity ? same0 : mixed0;
+    const int combe1_0 = parity ? mixed0 : same0;
+    *outCol0 = (short4)((short)combe0_0, (short)move0_0, (short)combe1_0, (short)move1_0);
+
+    if (!hasSecond) {
+        *outCol1 = (short4)0;
+        return;
+    }
+
+    const uint a8  = f0_u[col4 + (yBase + 8) * pitch4];
+    const uint a9  = f0_u[col4 + (yBase + 9) * pitch4];
+    const uint a10 = f0_u[col4 + (yBase + 10) * pitch4];
+    const uint a11 = f0_u[col4 + (yBase + 11) * pitch4];
+    const uint b8  = f1_u[col4 + (yBase + 8) * pitch4];
+    const uint b9  = f1_u[col4 + (yBase + 9) * pitch4];
+    const uint b10 = f1_u[col4 + (yBase + 10) * pitch4];
+    const uint b11 = f1_u[col4 + (yBase + 11) * pitch4];
+
+    const uint diffE_a1 = kfm_analyze_amd_sad_u8(a6, a8, kfm_analyze_amd_sad_u8(a8, a10, dE46));
+    const uint diffO_a1 = kfm_analyze_amd_sad_u8(a7, a9, kfm_analyze_amd_sad_u8(a9, a11, dO57));
+    const uint same1Pos = kfm_analyze_amd_sad_u8(a6, a7,
+        kfm_analyze_amd_sad_u8(a7, a8,
+        kfm_analyze_amd_sad_u8(a8, a9,
+        kfm_analyze_amd_sad_u8(a9, a10,
+        kfm_analyze_amd_sad_u8(a4, a11, d56)))));
+    const int same1 = (int)same1Pos - (int)diffE_a1 - (int)diffO_a1;
+
+    int mixed1;
+    if (parity) {
+        const uint diffE_b1 = kfm_analyze_amd_sad_u8(b6, b8, kfm_analyze_amd_sad_u8(b8, b10, dEB46));
+        const uint mixed1Pos = kfm_analyze_amd_sad_u8(b6, a7,
+            kfm_analyze_amd_sad_u8(a7, b8,
+            kfm_analyze_amd_sad_u8(b8, a9,
+            kfm_analyze_amd_sad_u8(a9, b10,
+            kfm_analyze_amd_sad_u8(b4, a11, dA5B6)))));
+        mixed1 = (int)mixed1Pos - (int)diffE_b1 - (int)diffO_a1;
+    } else {
+        const uint diffO_b1 = kfm_analyze_amd_sad_u8(b7, b9, kfm_analyze_amd_sad_u8(b9, b11, dOB57));
+        const uint mixed1Pos = kfm_analyze_amd_sad_u8(a6, b7,
+            kfm_analyze_amd_sad_u8(b7, a8,
+            kfm_analyze_amd_sad_u8(a8, b9,
+            kfm_analyze_amd_sad_u8(b9, a10,
+            kfm_analyze_amd_sad_u8(a4, b11, dB5A6)))));
+        mixed1 = (int)mixed1Pos - (int)diffE_a1 - (int)diffO_b1;
+    }
+    const uint move0_1 = kfm_analyze_amd_sad_u8(a8, b8, kfm_analyze_amd_sad_u8(a10, b10, m0_46));
+    const uint move1_1 = kfm_analyze_amd_sad_u8(a9, b9, kfm_analyze_amd_sad_u8(a11, b11, m1_57));
+    const int combe0_1 = parity ? same1 : mixed1;
+    const int combe1_1 = parity ? mixed1 : same1;
+    *outCol1 = (short4)((short)combe0_1, (short)move0_1, (short)combe1_1, (short)move1_1);
+}
+
+static inline uchar kfm_analyze_block_move1_8bit_amd(
+    const __global uchar *f0,
+    const __global uchar *f1,
+    const int pitch,
+    const int bx,
+    const int by) {
+    if ((pitch & 3) == 0) {
+        const int pitch4 = pitch >> 2;
+        const __global uint *p0 = (const __global uint *)f0 + (by * 4) * pitch4 + bx;
+        const __global uint *p1 = (const __global uint *)f1 + (by * 4) * pitch4 + bx;
+        uint s = kfm_analyze_amd_sad_u8(p0[1 * pitch4 + 0], p1[1 * pitch4 + 0], 0u);
+        s = kfm_analyze_amd_sad_u8(p0[1 * pitch4 + 1], p1[1 * pitch4 + 1], s);
+        s = kfm_analyze_amd_sad_u8(p0[3 * pitch4 + 0], p1[3 * pitch4 + 0], s);
+        s = kfm_analyze_amd_sad_u8(p0[3 * pitch4 + 1], p1[3 * pitch4 + 1], s);
+        s = kfm_analyze_amd_sad_u8(p0[5 * pitch4 + 0], p1[5 * pitch4 + 0], s);
+        s = kfm_analyze_amd_sad_u8(p0[5 * pitch4 + 1], p1[5 * pitch4 + 1], s);
+        s = kfm_analyze_amd_sad_u8(p0[7 * pitch4 + 0], p1[7 * pitch4 + 0], s);
+        s = kfm_analyze_amd_sad_u8(p0[7 * pitch4 + 1], p1[7 * pitch4 + 1], s);
+        return (uchar)min(s >> 4, 255u);
+    }
+    return kfm_analyze_block_move1(f0, f1, pitch, 1, 0, bx, by);
+}
+
+#define KFM_ANALYZE_AMD_LOCAL_X KFM_ANALYZE_AMD_SG
+#define KFM_ANALYZE_AMD_LOCAL_Y (128 / KFM_ANALYZE_AMD_SG)
+__attribute__((reqd_work_group_size(KFM_ANALYZE_AMD_LOCAL_X, KFM_ANALYZE_AMD_LOCAL_Y, 1)))
+__kernel void kernel_kfm_analyze_count_cmflags_clean_amd(
+    __global FMCount *dst,
+    const int dstOffset,
+    const __global uchar *prevSrc0,
+    const __global uchar *prevSrc1,
+    const __global uchar *curSrc0,
+    const __global uchar *curSrc1,
+    const int prevSrcPitch,
+    const int curSrcPitch,
+    const int width,
+    const int height,
+    const int prevParity,
+    const int curParity,
+    const int countParity,
+    const int pixelStep,
+    const int pixelOffset,
+    const int threshM,
+    const int threshS,
+    const int threshLS,
+    const int cleanThresh,
+    __global uchar4 *clean,
+    const int cleanOffset) {
+    (void)prevParity;
+    (void)pixelStep;
+    (void)pixelOffset;
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x = (int)get_group_id(0) * (KFM_ANALYZE_AMD_SG - 1) + lx;
+    const int y0 = (int)get_global_id(1) * 2;
+    const int has0 = (y0 < height);
+    const int has1 = (y0 + 1 < height);
+
+    short4 col0 = (short4)0;
+    short4 col1 = (short4)0;
+    if (x <= width && has0) {
+        const int pitch4 = curSrcPitch >> 2;
+        const __global uint *f0_u = (const __global uint *)curSrc0;
+        const __global uint *f1_u = (const __global uint *)curSrc1;
+        kfm_analyze_col4_pair_8bit_amd(f0_u, f1_u, pitch4, curParity, x, y0, has1, &col0, &col1);
+    }
+
+#if __has_builtin(__builtin_amdgcn_ds_bpermute)
+    const int peerR = min(lx + 1, KFM_ANALYZE_AMD_SG - 1) << 2;
+    const uint2 c0u = as_uint2(col0);
+    const short4 col0R = as_short4((uint2)(
+        as_uint(__builtin_amdgcn_ds_bpermute(peerR, as_int(c0u.x))),
+        as_uint(__builtin_amdgcn_ds_bpermute(peerR, as_int(c0u.y)))));
+    const uint2 c1u = as_uint2(col1);
+    const short4 col1R = as_short4((uint2)(
+        as_uint(__builtin_amdgcn_ds_bpermute(peerR, as_int(c1u.x))),
+        as_uint(__builtin_amdgcn_ds_bpermute(peerR, as_int(c1u.y)))));
+#else
+    __local short4 lcol0[KFM_ANALYZE_AMD_LOCAL_Y][KFM_ANALYZE_AMD_LOCAL_X];
+    __local short4 lcol1[KFM_ANALYZE_AMD_LOCAL_Y][KFM_ANALYZE_AMD_LOCAL_X];
+    lcol0[ly][lx] = col0;
+    lcol1[ly][lx] = col1;
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    const int rx = min(lx + 1, KFM_ANALYZE_AMD_SG - 1);
+    const short4 col0R = lcol0[ly][rx];
+    const short4 col1R = lcol1[ly][rx];
+#endif
+
+    uint pack0 = 0u;
+    uint pack1 = 0u;
+    const bool validX = (lx < KFM_ANALYZE_AMD_SG - 1) && (x < width);
+    if (validX && has0) {
+        const uchar4 curBlock = convert_uchar4(clamp((col0 + col0R) >> (short4)4, (short4)0, (short4)255));
+        uchar2 v0 = (uchar2)(curBlock.x, curBlock.y);
+        uchar2 v1 = (uchar2)(curBlock.z, curBlock.w);
+        if (v0.y <= cleanThresh && v0.x > 0) {
+            const uchar prevMove1 = kfm_analyze_block_move1_8bit_amd(prevSrc0, prevSrc1, prevSrcPitch, x, y0);
+            if (prevMove1 <= cleanThresh) {
+                v0.x = 0;
+            }
+        }
+        if (curBlock.y <= cleanThresh && v1.y <= cleanThresh) {
+            v1.x = 0;
+        }
+        if (clean) {
+            clean[cleanOffset + y0 * (width + 1) + x] = (uchar4)(v0, v1);
+        }
+        pack0 += (uint)(v0.y >= threshM) | ((uint)(v0.x >= threshS) << 10) | ((uint)(v0.x >= threshLS) << 20);
+        pack1 += (uint)(v1.y >= threshM) | ((uint)(v1.x >= threshS) << 10) | ((uint)(v1.x >= threshLS) << 20);
+    }
+    if (validX && has1) {
+        const int y1 = y0 + 1;
+        const uchar4 curBlock = convert_uchar4(clamp((col1 + col1R) >> (short4)4, (short4)0, (short4)255));
+        uchar2 v0 = (uchar2)(curBlock.x, curBlock.y);
+        uchar2 v1 = (uchar2)(curBlock.z, curBlock.w);
+        if (v0.y <= cleanThresh && v0.x > 0) {
+            const uchar prevMove1 = kfm_analyze_block_move1_8bit_amd(prevSrc0, prevSrc1, prevSrcPitch, x, y1);
+            if (prevMove1 <= cleanThresh) {
+                v0.x = 0;
+            }
+        }
+        if (curBlock.y <= cleanThresh && v1.y <= cleanThresh) {
+            v1.x = 0;
+        }
+        if (clean) {
+            clean[cleanOffset + y1 * (width + 1) + x] = (uchar4)(v0, v1);
+        }
+        pack0 += (uint)(v0.y >= threshM) | ((uint)(v0.x >= threshS) << 10) | ((uint)(v0.x >= threshLS) << 20);
+        pack1 += (uint)(v1.y >= threshM) | ((uint)(v1.x >= threshS) << 10) | ((uint)(v1.x >= threshLS) << 20);
+    }
+
+    // 1WG最大248(Wave32)または252(Wave64)ブロック(<1024)のため10bit x 3パックが桁溢れなく収まる。
+    const uint sg0 = sub_group_reduce_add(pack0);
+    const uint sg1 = sub_group_reduce_add(pack1);
+    __local uint lpack0[KFM_ANALYZE_AMD_LOCAL_Y];
+    __local uint lpack1[KFM_ANALYZE_AMD_LOCAL_Y];
+    if (lx == 0) {
+        lpack0[ly] = sg0;
+        lpack1[ly] = sg1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (ly == 0 && lx == 0) {
+        uint total0 = 0u;
+        uint total1 = 0u;
+        #pragma unroll
+        for (int i = 0; i < KFM_ANALYZE_AMD_LOCAL_Y; i++) {
+            total0 += lpack0[i];
+            total1 += lpack1[i];
+        }
+        dst += dstOffset;
+        const int idx0 = (countParity == 0) ? 1 : 0;
+        const int idx1 = 1 - idx0;
+        const uint m0 = total0 & 1023u;
+        const uint s0 = (total0 >> 10) & 1023u;
+        const uint ls0 = (total0 >> 20) & 1023u;
+        const uint m1 = total1 & 1023u;
+        const uint s1 = (total1 >> 10) & 1023u;
+        const uint ls1 = (total1 >> 20) & 1023u;
+        if (m0)  atomic_add((volatile __global int *)&dst[idx0].move, (int)m0);
+        if (s0)  atomic_add((volatile __global int *)&dst[idx0].shima, (int)s0);
+        if (ls0) atomic_add((volatile __global int *)&dst[idx0].lshima, (int)ls0);
+        if (m1)  atomic_add((volatile __global int *)&dst[idx1].move, (int)m1);
+        if (s1)  atomic_add((volatile __global int *)&dst[idx1].shima, (int)s1);
+        if (ls1) atomic_add((volatile __global int *)&dst[idx1].lshima, (int)ls1);
+    }
+}
+#undef KFM_ANALYZE_AMD_LOCAL_X
+#undef KFM_ANALYZE_AMD_LOCAL_Y
 #endif
 
 __kernel void kernel_kfm_count_cmflags_2planes(

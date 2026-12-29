@@ -1110,7 +1110,7 @@ public:
     RGYOpenCLProgram(cl_program program, shared_ptr<RGYLog> pLog, uint64_t program_id = 0);
     virtual ~RGYOpenCLProgram();
 
-    RGYOpenCLKernelHolder kernel(const char *kernelName);
+    RGYOpenCLKernelHolder kernel(const char *kernelName, bool optional = false);
     std::vector<uint8_t> getBinary();
     uint64_t programId() const { return m_program_id; }
 protected:
