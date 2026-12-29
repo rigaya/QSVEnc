@@ -837,8 +837,8 @@ struct RGYOpenCLDeviceInfo {
     uint8_t uuid[CL_UUID_SIZE_KHR];
     uint8_t luid[CL_LUID_SIZE_KHR];
 
-#if ENCODER_QSV || CLFILTERS_AUF
     int ip_version_intel;
+#if ENCODER_QSV || CLFILTERS_AUF
     uint32_t id_intel;
     uint32_t num_slices_intel;
     uint32_t num_subslices_intel;

@@ -700,10 +700,10 @@ RGYOpenCLDeviceInfo::RGYOpenCLDeviceInfo() :
     version(),
     extensions(),
     uuid(),
-    luid()
+    luid(),
+    ip_version_intel(0)
 #if ENCODER_QSV || CLFILTERS_AUF
     ,
-    ip_version_intel(0),
     id_intel(0),
     num_slices_intel(0),
     num_subslices_intel(0),
@@ -817,8 +817,10 @@ RGYOpenCLDeviceInfo RGYOpenCLDevice::info() const {
         clGetInfo(clGetDeviceInfo, m_device, CL_DEVICE_EXTENSIONS, &info.extensions);
         clGetDeviceInfo(m_device, CL_DEVICE_UUID_KHR, sizeof(info.uuid), info.uuid, nullptr);
         clGetDeviceInfo(m_device, CL_DEVICE_LUID_KHR, sizeof(info.luid), info.luid, nullptr);
+        if (info.vendor_id == 0x8086) {
+            clGetInfo(clGetDeviceInfo, m_device, CL_DEVICE_IP_VERSION_INTEL, &info.ip_version_intel);
+        }
 #if ENCODER_QSV || CLFILTERS_AUF
-        clGetInfo(clGetDeviceInfo, m_device, CL_DEVICE_IP_VERSION_INTEL, &info.ip_version_intel);
         clGetInfo(clGetDeviceInfo, m_device, CL_DEVICE_ID_INTEL, &info.id_intel);
         clGetInfo(clGetDeviceInfo, m_device, CL_DEVICE_NUM_SLICES_INTEL, &info.num_slices_intel);
         clGetInfo(clGetDeviceInfo, m_device, CL_DEVICE_NUM_SUB_SLICES_PER_SLICE_INTEL, &info.num_subslices_intel);
