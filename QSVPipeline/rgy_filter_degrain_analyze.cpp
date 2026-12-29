@@ -525,8 +525,11 @@ RGY_ERR RGYFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<RGYFilterPa
             // 完全に解消するため1WG=1ブロック(L0=16/L1=16)とする。
             const auto devInfo = RGYOpenCLDevice(m_cl->queue().devid()).info();
             if (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12) {
-                sgblockExtraOptions += " -D DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1";
                 if (reqdSubgroupSize == 16) {
+                    // 分割探索カーネルは8bitかつサブグループ幅16のときだけ生成される。
+                    if (motionSearchConfig.pixelBytes == 1) {
+                        sgblockExtraOptions += " -D DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1";
+                    }
                     sgblockLocalSizeL0 = 16;
                     sgblockLocalSizeL1 = 16;
                 }
