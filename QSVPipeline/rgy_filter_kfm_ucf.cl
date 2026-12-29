@@ -952,7 +952,7 @@ __kernel void kernel_kfm_ucf_analyze_partial(
     // 8bitでは偶数行y0と奇数行y0+1をペア処理し、src0(10->6行)・src1(5->3行)の重複読込40%削減、
     // y&1の分岐発散解消、およびworkgroup数・リダクション回数の半減を同時に実現する。
     const int y0 = (int)get_global_id(1) * 2;
-    __attribute__((opencl_unroll_hint(1)))
+    #pragma unroll
     for (int r = 0; r < 2; r++) {
         const int y = y0 + r;
         if (y < noiseHeight) {
