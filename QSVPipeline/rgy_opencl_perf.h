@@ -207,8 +207,9 @@ struct RGYOpenCLPerfTimelineEvent {
     uint64_t       dev_submit_ns       = UINT64_MAX;
     uint64_t       dev_start_ns        = UINT64_MAX;
     uint64_t       dev_end_ns          = UINT64_MAX;
-    RGYOpenCLEvent event;                            // device 時刻回収用に flush まで保持
+    RGYOpenCLEvent event;                            // device 時刻回収用に保持 (完了時に逐次解放)
     bool           has_event           = false;
+    bool           dev_times_raw       = false;      // true のとき dev_*_ns は未正規化の生 device 時刻
 };
 
 // ----------------------------------------
@@ -276,6 +277,8 @@ private:
 
     // pending を消化して agg に加算 (mutex 保持下で呼ぶこと)
     void drainPending();
+    // 完了済み pending event のみを逐次回収・解放し、大量の cl_event 滞留を防ぐ (mutex 保持下で呼ぶこと)
+    void drainCompletedPendingLocked();
 
     // JSONL 書き出し
     void writeProgramsJsonl(const std::string& path);
@@ -326,6 +329,7 @@ private:
     double                m_cal_scale;                    // clock speed ratio (steady / device), default 1.0
     bool                  m_cal_finalized;                // 2nd calibration done
     std::atomic<uint64_t> m_timeline_seq;
+    uint64_t              m_records_since_drain;
     std::vector<RGYOpenCLPerfTimelineEvent> m_timeline_events;
     std::vector<RGYOpenCLPerfTimelineEvent> m_timeline_pending;
 };

@@ -135,6 +135,7 @@ RGYOpenCLPerfCollector::RGYOpenCLPerfCollector()
       m_has_dev_host_timer(false), m_timeline_devid(nullptr),
       m_cal_dev0(0), m_cal_steady0(0), m_cal_scale(1.0), m_cal_finalized(false),
       m_timeline_seq(0),
+      m_records_since_drain(0),
       m_timeline_events(), m_timeline_pending() {
 }
 
@@ -444,6 +445,10 @@ void RGYOpenCLPerfCollector::recordLaunch(
             m_timeline_pending.push_back(std::move(te));
         }
     }
+    if (++m_records_since_drain >= 256) {
+        m_records_since_drain = 0;
+        drainCompletedPendingLocked();
+    }
 }
 
 void RGYOpenCLPerfCollector::recordCommand(
@@ -492,6 +497,10 @@ void RGYOpenCLPerfCollector::recordCommand(
             }
             m_timeline_pending.push_back(std::move(te));
         }
+    }
+    if (++m_records_since_drain >= 256) {
+        m_records_since_drain = 0;
+        drainCompletedPendingLocked();
     }
 }
 
@@ -576,6 +585,131 @@ void RGYOpenCLPerfCollector::drainPending() {
     m_command_pending.clear();
 }
 
+void RGYOpenCLPerfCollector::drainCompletedPendingLocked() {
+    // 完了済みのイベントから順次プロファイル情報を回収して解放する。
+    // 大量の cl_event (HSA signal 等) を終了時まで滞留させると、iGPU 等でイベント枯渇やタイムアウトを招く。
+    {
+        size_t keep = 0;
+        for (size_t i = 0; i < m_pending.size(); i++) {
+            auto& [key, event, kobj] = m_pending[i];
+            bool complete = true;
+            if (event() != nullptr) {
+                const auto err = event.isComplete(complete);
+                if (err != RGY_ERR_NONE) {
+                    // エラー状態イベントは破棄して解放する
+                    complete = true;
+                }
+            }
+            if (!complete) {
+                if (keep != i) {
+                    m_pending[keep] = std::move(m_pending[i]);
+                }
+                keep++;
+                continue;
+            }
+            if (event() != nullptr) {
+                uint64_t t_start = 0, t_end = 0;
+                const RGY_ERR err1 = event.getProfilingTimeStart(t_start);
+                const RGY_ERR err2 = event.getProfilingTimeEnd(t_end);
+                if (err1 == RGY_ERR_NONE && err2 == RGY_ERR_NONE && t_end >= t_start) {
+                    const uint64_t dt = t_end - t_start;
+                    auto& agg = m_aggs[key];
+                    agg.count++;
+                    agg.time_sum_ns += dt;
+                    if (dt < agg.time_min_ns) agg.time_min_ns = dt;
+                    if (dt > agg.time_max_ns) agg.time_max_ns = dt;
+                    agg.hist_log[rgy_cl_perf_hist_bucket(dt)]++;
+                }
+            }
+        }
+        m_pending.resize(keep);
+    }
+
+    {
+        size_t keep = 0;
+        for (size_t i = 0; i < m_command_pending.size(); i++) {
+            auto& [key, event, bytes, host_time_ns] = m_command_pending[i];
+            bool complete = true;
+            if (event() != nullptr) {
+                const auto err = event.isComplete(complete);
+                if (err != RGY_ERR_NONE) {
+                    complete = true;
+                }
+            }
+            if (!complete) {
+                if (keep != i) {
+                    m_command_pending[keep] = std::move(m_command_pending[i]);
+                }
+                keep++;
+                continue;
+            }
+            auto& agg = m_command_aggs[key];
+            agg.count++;
+            agg.bytes_sum += bytes;
+            agg.host_time_sum_ns += host_time_ns;
+            if (host_time_ns < agg.host_time_min_ns) agg.host_time_min_ns = host_time_ns;
+            if (host_time_ns > agg.host_time_max_ns) agg.host_time_max_ns = host_time_ns;
+            if (event() != nullptr) {
+                uint64_t t_queued = 0, t_submit = 0, t_start = 0, t_end = 0;
+                const auto err_queued = event.getProfilingTimeQueued(t_queued);
+                const auto err_submit = event.getProfilingTimeSubmit(t_submit);
+                const auto err_start = event.getProfilingTimeStart(t_start);
+                const auto err_end = event.getProfilingTimeEnd(t_end);
+                if (err_start == RGY_ERR_NONE && err_end == RGY_ERR_NONE && t_end >= t_start) {
+                    const uint64_t dt = t_end - t_start;
+                    agg.time_sum_ns += dt;
+                    if (dt < agg.time_min_ns) agg.time_min_ns = dt;
+                    if (dt > agg.time_max_ns) agg.time_max_ns = dt;
+                    agg.hist_log[rgy_cl_perf_hist_bucket(dt)]++;
+                }
+                if (err_queued == RGY_ERR_NONE && err_submit == RGY_ERR_NONE && t_submit >= t_queued) {
+                    agg.queued_to_submit_sum_ns += t_submit - t_queued;
+                }
+                if (err_submit == RGY_ERR_NONE && err_start == RGY_ERR_NONE && t_start >= t_submit) {
+                    agg.submit_to_start_sum_ns += t_start - t_submit;
+                }
+                if (err_queued == RGY_ERR_NONE && err_start == RGY_ERR_NONE && t_start >= t_queued) {
+                    agg.queued_to_start_sum_ns += t_start - t_queued;
+                }
+            }
+        }
+        m_command_pending.resize(keep);
+    }
+
+    {
+        size_t keep = 0;
+        for (size_t i = 0; i < m_timeline_pending.size(); i++) {
+            auto& te = m_timeline_pending[i];
+            bool complete = true;
+            if (te.has_event && te.event() != nullptr) {
+                const auto err = te.event.isComplete(complete);
+                if (err != RGY_ERR_NONE) {
+                    complete = true;
+                }
+            }
+            if (!complete) {
+                if (keep != i) {
+                    m_timeline_pending[keep] = std::move(m_timeline_pending[i]);
+                }
+                keep++;
+                continue;
+            }
+            if (te.has_event && te.event() != nullptr) {
+                uint64_t t_queued = 0, t_submit = 0, t_start = 0, t_end = 0;
+                if (te.event.getProfilingTimeQueued(t_queued) == RGY_ERR_NONE) te.dev_queued_ns = t_queued;
+                if (te.event.getProfilingTimeSubmit(t_submit) == RGY_ERR_NONE) te.dev_submit_ns = t_submit;
+                if (te.event.getProfilingTimeStart(t_start) == RGY_ERR_NONE)   te.dev_start_ns  = t_start;
+                if (te.event.getProfilingTimeEnd(t_end) == RGY_ERR_NONE)       te.dev_end_ns    = t_end;
+                te.dev_times_raw = true;
+            }
+            te.event = RGYOpenCLEvent();
+            te.has_event = false;
+            m_timeline_events.push_back(std::move(te));
+        }
+        m_timeline_pending.resize(keep);
+    }
+}
+
 void RGYOpenCLPerfCollector::drainTimelinePending() {
     for (auto& te : m_timeline_pending) {
         if (te.has_event && te.event() != nullptr) {
@@ -623,8 +757,22 @@ void RGYOpenCLPerfCollector::flush() {
         if (m_timeline_enabled.load(std::memory_order_acquire)) {
             finalizeTimelineCalibration(m_timeline_devid);
         }
+        for (auto& te : m_timeline_events) {
+            if (!te.dev_times_raw) continue;
+            if (te.dev_queued_ns != UINT64_MAX) te.dev_queued_ns = normalizeDevNs(te.dev_queued_ns);
+            if (te.dev_submit_ns != UINT64_MAX) te.dev_submit_ns = normalizeDevNs(te.dev_submit_ns);
+            if (te.dev_start_ns  != UINT64_MAX) te.dev_start_ns  = normalizeDevNs(te.dev_start_ns);
+            if (te.dev_end_ns    != UINT64_MAX) te.dev_end_ns    = normalizeDevNs(te.dev_end_ns);
+            te.dev_times_raw = false;
+        }
         if (!m_timeline_pending.empty()) {
             drainTimelinePending();
+        }
+        if (!m_timeline_events.empty()) {
+            std::sort(m_timeline_events.begin(), m_timeline_events.end(),
+                [](const RGYOpenCLPerfTimelineEvent& a, const RGYOpenCLPerfTimelineEvent& b) {
+                    return a.seq < b.seq;
+                });
         }
 
         const bool has_agg = !m_programs.empty() || !m_aggs.empty() || !m_command_aggs.empty() || !m_allocation_aggs.empty();
