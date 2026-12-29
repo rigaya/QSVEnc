@@ -6050,16 +6050,6 @@ RGY_ERR RGYFilterKfm::clearStaticFlag(RGYOpenCLQueue &queue, const std::vector<R
     return RGY_ERR_NONE;
 }
 
-RGY_ERR RGYFilterKfm::analyzeStaticFlag(RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
-    if (!m_staticFlag || !m_programs[KFM_PROG_STATIC].get()) {
-        return RGY_ERR_INVALID_CALL;
-    }
-    if (m_sourceCache.empty()) {
-        return clearStaticFlag(queue, wait_events, event);
-    }
-    return analyzeStaticFlag(m_sourceCache.back().sourceIndex, queue, wait_events, event);
-}
-
 RGY_ERR RGYFilterKfm::analyzeStaticFlag(int sourceIndex, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     if (!m_staticFlag || !m_programs[KFM_PROG_STATIC].get()) {
         return RGY_ERR_INVALID_CALL;
@@ -7784,15 +7774,7 @@ RGY_ERR RGYFilterKfm::processMainRtgmcOutputs(const RGYFilterParamKfm& prm, RGYF
     if (rtgmcOutNum <= 0) {
         return RGY_ERR_NONE;
     }
-    std::vector<RGYOpenCLEvent> mergeWaitEvents = wait_events;
-    RGYOpenCLEvent staticEvent;
-    auto sts = analyzeStaticFlag(queue, wait_events, &staticEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    if (staticEvent() != nullptr) {
-        mergeWaitEvents.push_back(staticEvent);
-    }
+    auto sts = RGY_ERR_NONE;
     for (int i = 0; i < rtgmcOutNum; i++) {
         const auto *sourceEntry = findSourceByFrame(rtgmcOutFrames[i]);
         if (!sourceEntry || !sourceEntry->frame || !sourceEntry->frame->frame.ptr[0]) {
@@ -7851,9 +7833,18 @@ RGY_ERR RGYFilterKfm::processMainRtgmcOutputs(const RGYFilterParamKfm& prm, RGYF
         if (!out) {
             return RGY_ERR_INVALID_CALL;
         }
-        auto frameWaitEvents = mergeWaitEvents;
+        auto frameWaitEvents = wait_events;
         if (sourceEntry->event() != nullptr) {
             frameWaitEvents.push_back(sourceEntry->event);
+        }
+        // RTGMCの出力は入力より遅れるため、合成する原画を中心に静止判定する。
+        RGYOpenCLEvent staticEvent;
+        sts = analyzeStaticFlag(sourceEntry->sourceIndex, queue, frameWaitEvents, &staticEvent);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        if (staticEvent() != nullptr) {
+            frameWaitEvents.push_back(staticEvent);
         }
         const auto source = &sourceEntry->frame->frame;
         RGYOpenCLEvent mergeEvent;
