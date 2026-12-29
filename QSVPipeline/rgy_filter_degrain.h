@@ -297,6 +297,7 @@ protected:
     RGYDegrainAnalyzeResultSet m_directAnalyzeResultSet;
     RGYDegrainAnalyzeResult m_boundAnalyzeResult;
     std::shared_ptr<RGYFrameDataDegrain> m_frameAnalysisData;
+    std::shared_ptr<RGYFrameDataDegrain> m_lastSnapshotData;
     RGYDegrainBlockLayout m_frameAnalysisLayout;
     std::unique_ptr<PendingSceneChange> m_pendingSceneChange;
     std::shared_ptr<RGYDegrainBufferPool> m_sideDataBufferPool;

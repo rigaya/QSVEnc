@@ -523,6 +523,7 @@ void RGYFilterDegrain::requestDegrainMotionSearchProgram(const std::string &norm
     m_degrainMotionSearchSgblockBlocksPerGroup[normalizedBuildOptions] = sgblockBlocksPerGroup;
     auto &asyncProgram = m_degrainMotionSearchPrograms[normalizedBuildOptions];
     asyncProgram.set(m_cl->threadPool()->enqueue([cl = m_cl, log = m_pLog, normalizedBuildOptions, local, global, specializeSubgroup, level, sgblockBlocksPerGroup]() {
+    int specializedSubgroupSize = 0;
     auto buildProgram = [&](const std::string &buildOptions) -> std::unique_ptr<RGYOpenCLProgram> {
         auto program = buildDegrainCLProgram(cl, log, buildOptions);
         if (!program || !specializeSubgroup) {
@@ -555,6 +556,7 @@ void RGYFilterDegrain::requestDegrainMotionSearchProgram(const std::string &norm
             log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP, _T("degrain motion search %s subgroup size specialized: %d.\n"),
                 level.c_str(), (int)subgroupSizeSearchParallel);
         }
+        specializedSubgroupSize = (int)subgroupSizeSearchParallel;
         return specializedProgram;
     };
     // sgblock版 (kernel_degrain_mv_search_sgblock) のオプションは末尾に付けている。
@@ -583,7 +585,11 @@ void RGYFilterDegrain::requestDegrainMotionSearchProgram(const std::string &norm
             const auto reqdPos = normalizedBuildOptions.find(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION);
             const int minSubgroupSize = (reqdPos != std::string::npos)
                 ? std::atoi(normalizedBuildOptions.c_str() + reqdPos + strlen(DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG_OPTION)) : 8;
+            // 通常版の特殊化幅をsgblockの配列長とAMDの行分担にも使うため、実行幅が異なる場合は通常版に戻す。
+            // Intelの幅指定がある場合は、カーネル側と同様にそちらを優先する。
+            const int expectedSize = (reqdPos != std::string::npos) ? minSubgroupSize : specializedSubgroupSize;
             const bool usable = subgroupSize == refineSize && subgroupCount == refineCount
+                && (expectedSize == 0 || subgroupSize == expectedSize)
                 && subgroupSize >= minSubgroupSize && subgroupCount >= 1
                 && subgroupSize * subgroupCount == sgblockLocalSize
                 && subgroupCount <= sgblockLocalSize / minSubgroupSize;
@@ -1527,6 +1533,7 @@ void RGYFilterDegrain::resetTemporalState() {
     m_analysis.lastDuration = 0;
     m_analysis.lastAvailabilityDisableRefs.fill(true);
     m_analysis.event.reset();
+    m_lastSnapshotData.reset();
     clearDirectAnalyzeResult();
     clearFrameAnalysisData();
     for (auto &f : m_cacheFrameRefs) {
@@ -1587,6 +1594,7 @@ void RGYFilterDegrain::close() {
         luma.reset();
     }
     m_analysis.event.reset();
+    m_lastSnapshotData.reset();
     m_analysis.mvBytes = 0;
     m_analysis.sadBytes = 0;
     m_analysis.analysisLumaBytes = 0;

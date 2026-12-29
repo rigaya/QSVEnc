@@ -418,6 +418,7 @@ RGY_ERR RGYFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<RGYFilterPa
     }
     m_analysis.analysisLumaEvent.reset();
     m_analysis.event.reset();
+    m_lastSnapshotData.reset();
 
     if (!modeRequiresAnalysis(prm->degrain.mode)) {
         m_analysis.mv.reset();
@@ -534,6 +535,8 @@ RGY_ERR RGYFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<RGYFilterPa
                     sgblockLocalSizeL1 = 16;
                 }
             }
+        } else if (sgblockMode == 1 && RGYOpenCLDevice(m_cl->queue().devid()).info().vendor_id == 0x1002) {
+            sgblockExtraOptions += " -D DEGRAIN_MOTION_SEARCH_AMD=1";
         }
         auto appendSgblockOptions = [&](std::string &options, const int localSize) {
             options += strsprintf("%s%d%s%d",
@@ -873,6 +876,9 @@ void RGYFilterDegrain::clearFrameAnalysisData() {
 }
 
 RGYDegrainAnalyzeResult RGYFilterDegrain::analyzeResult() const {
+    if (m_lastSnapshotData) {
+        return m_lastSnapshotData->analyzeResult();
+    }
     auto prm = std::dynamic_pointer_cast<RGYFilterParamDegrain>(m_param);
     RGYDegrainAnalyzeResult result;
     if (!prm || !modeRequiresAnalysis(prm->degrain.mode) || !m_analysis.mv || !m_analysis.sad || m_analysis.event() == nullptr) {
@@ -1124,6 +1130,35 @@ RGY_ERR RGYFilterDegrain::createAnalysisSideDataSnapshot(const RGYFrameInfo *fra
     if (!sad) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate degrain frame SAD side data buffer.\n"));
         return RGY_ERR_MEMORY_ALLOC;
+    }
+
+    // in-orderキューではm_analysis.mv/sadを新規プールバッファとゼロコピースワップし、
+    // 毎フレームのclEnqueueCopyBuffer x2を省略する。
+    if (queue.isInOrder()) {
+        std::swap(m_analysis.mv, mv);
+        std::swap(m_analysis.sad, sad);
+        RGYOpenCLEvent readyEvent = m_analysis.event;
+        if (!wait_events.empty() && wait_events.back()() != nullptr) {
+            readyEvent = wait_events.back();
+        }
+        m_analysis.event.reset();
+
+        auto prm = std::dynamic_pointer_cast<RGYFilterParamDegrain>(m_param);
+        const uint32_t flags = degrainAnalyzeFlags(prm, useAnalysisLumaCache() || m_lastAnalysisUsedSearchLuma, m_lastAnalysisIncludedChroma);
+
+        frameDataOut = std::make_shared<RGYFrameDataDegrain>(
+            rgy_degrain_make_frame_meta_header(m_analysis.layout, flags),
+            std::move(mv),
+            std::move(sad),
+            readyEvent,
+            currentFrame,
+            frame->inputFrameId,
+            frame->timestamp,
+            frame->duration,
+            availabilityDisableRefs,
+            m_sideDataBufferPool);
+        m_lastSnapshotData = frameDataOut;
+        return RGY_ERR_NONE;
     }
 
     std::vector<RGYOpenCLEvent> mvWaitEvents = wait_events;
@@ -1904,16 +1939,8 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
             }
         }
         RGYOpenCLEvent level0VectorReadyEvent = searchLevel0Event;
-        if (level0SpatialRefineCount <= 0 && !level0WroteFinal) {
-            RGYOpenCLEvent copyEvent;
-            err = copyMotionSearchVectors(ws.level0.vectors.get(), (size_t)planeBase0 + vectorSentinelCount,
-                ws.level0.vectorsFinal.get(), (size_t)blockBase0, blockCount0, { level0VectorReadyEvent },
-                &copyEvent, _T("level0 current-to-final"));
-            if (err != RGY_ERR_NONE) {
-                return err;
-            }
-            level0VectorReadyEvent = copyEvent;
-        }
+        // level0でspatial refineを行わない場合はvectorsFinalへのコピーを省略し、export_sadがvectorsを直接参照する。
+        const bool level0ExportDirectFromVectors = (level0SpatialRefineCount <= 0 && !level0WroteFinal);
         for (int refine = 0; refine < level0SpatialRefineCount; refine++) {
             RGYOpenCLEvent refineEvent;
             err = programL0->kernel(sgblockL0 > 0 ? "kernel_degrain_mv_spatial_refine_sgblock" : "kernel_degrain_mv_spatial_refine").config(
@@ -1961,11 +1988,11 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         const RGYWorkSize exportLocal0(DEGRAIN_MV_EXPORT_SAD_LOCAL_SIZE);
         err = programL0->kernel("kernel_degrain_mv_export_sad").config(
             queue, exportLocal0, RGYWorkSize(blockCount0).ceilGlobal(exportLocal0), { level0VectorReadyEvent }, &exportLevel0Event).launch(
-                ws.level0.vectorsFinal->mem(),
+                level0ExportDirectFromVectors ? ws.level0.vectors->mem() : ws.level0.vectorsFinal->mem(),
                 ws.level0.sads->mem(),
                 m_analysis.mv->mem(),
                 m_analysis.sad->mem(),
-                blockBase0,
+                level0ExportDirectFromVectors ? (planeBase0 + vectorSentinelCount) : blockBase0,
                 blockBase0,
                 blockCount0,
                 0,
@@ -1985,6 +2012,7 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         return RGY_ERR_UNSUPPORTED;
     }
     m_analysis.event = previousEvent;
+    m_lastSnapshotData.reset();
     m_lastAnalysisIncludedChroma = false;
     if (profileEnabled) {
         const auto profileTotalMs = profileElapsedMs(profileTotalStart, ProfileClock::now());
@@ -2008,6 +2036,7 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisState(const RGYFilterDegrainFrameSet &f
     const int requiredDelta = std::min(RGY_DEGRAIN_MAX_DELTA, std::max(1, m_analysis.layout.temporalDirections / 2));
     m_lastAnalysisUsedSearchLuma = false;
     m_lastAnalysisIncludedChroma = false;
+    m_lastSnapshotData.reset();
     if (!frames.cur || frames.cur->ptr[0] == nullptr || !m_analysis.mv || !m_analysis.sad) {
         AddMessage(RGY_LOG_ERROR, _T("degrain analysis buffers are not ready.\n"));
         return RGY_ERR_INVALID_CALL;
