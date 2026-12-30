@@ -86,14 +86,7 @@ typedef float8 FType8;
 // 1D Haar normalization (1/sqrt(2)).
 #define HAAR_INV_SQRT2 0.70710678118654752440084436210485f
 
-// 散布用の8×8のKaiser窓（β=2）は対称なため左上の4×4だけを保持する。
-__constant float4 c_kaiser[4] = {
-    (float4)(0.1924f, 0.2989f, 0.3846f, 0.4325f),
-    (float4)(0.2989f, 0.4642f, 0.5974f, 0.6717f),
-    (float4)(0.3846f, 0.5974f, 0.7688f, 0.8644f),
-    (float4)(0.4325f, 0.6717f, 0.8644f, 0.9718f)
-};
-// 2D Kaiser窓の1D分離成分(k[i]*k[j] == c_kaiser[i][j])。normalizeのSLM分離畳み込みに使用。
+// 散布と正規化で同じKaiser窓を使う。2次元窓を別に丸めると均一な画像にも格子状の誤差が出る。
 __constant float4 c_kaiser1d = (float4)(0.43863424f, 0.68132224f, 0.87681241f, 0.98579917f);
 
 static inline float read_pixel(const __global uchar *src, int srcPitch, int x, int y, int W, int H) {
@@ -1657,18 +1650,18 @@ static inline void filter_group(
     // 分子・分母で共通の1/sigma_sqを約分し、固定小数点int32のatomic_addで加算する。
     // total<=1e-12f時は元実装のwx=1.0fに相当するsigma_sqを用いる。
     const float wx = (total > 1e-12f) ? fmin(1.0f / total, 32.0f) : fmin(sigma_sq, 32.0f);
-    const float4 window_acc = (wx * BM3D_ACC_SCALE * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
+    const float4 window_acc = (wx * BM3D_ACC_SCALE * FSCALE_OUT) * (c_kaiser1d * c_kaiser1d[min(line, 7 - line)]);
 #if !BM3D_BLOCK_WEIGHTS
-    const float4 window_wmap = (wx * BM3D_WMAP_SCALE) * c_kaiser[min(line, 7 - line)];
+    const float4 window_wmap = (wx * BM3D_WMAP_SCALE) * (c_kaiser1d * c_kaiser1d[min(line, 7 - line)]);
 #else
     const int wx_int = (int)rint(wx * BM3D_WMAP_SCALE);
 #endif
 #else
     const float wx = (total > 1e-12f) ? 1.0f / (sigma_sq * total) : 1.0f;
     // Kaiser窓は上下左右と転置で対称。列ごとの重みは4個で足りる。
-    const float4 window = (wx * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
+    const float4 window = (wx * FSCALE_OUT) * (c_kaiser1d * c_kaiser1d[min(line, 7 - line)]);
 #if !BM3D_BLOCK_WEIGHTS
-    const float4 window_w = wx * c_kaiser[min(line, 7 - line)];
+    const float4 window_w = wx * (c_kaiser1d * c_kaiser1d[min(line, 7 - line)]);
 #endif
 #endif
 
@@ -2131,17 +2124,17 @@ static inline void filter_group_h2(
 #endif
 #if BM3D_INT_ATOMIC
     const float wx = (total > 1e-12f) ? fmin(1.0f / total, 32.0f) : fmin(sigma_sq, 32.0f);
-    const float4 window_acc = (wx * BM3D_ACC_SCALE * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
+    const float4 window_acc = (wx * BM3D_ACC_SCALE * FSCALE_OUT) * (c_kaiser1d * c_kaiser1d[min(line, 7 - line)]);
 #if !BM3D_BLOCK_WEIGHTS
-    const float4 window_wmap = (wx * BM3D_WMAP_SCALE) * c_kaiser[min(line, 7 - line)];
+    const float4 window_wmap = (wx * BM3D_WMAP_SCALE) * (c_kaiser1d * c_kaiser1d[min(line, 7 - line)]);
 #else
     const int wx_int = (int)rint(wx * BM3D_WMAP_SCALE);
 #endif
 #else
     const float wx = (total > 1e-12f) ? 1.0f / (sigma_sq * total) : 1.0f;
-    const float4 window = (wx * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
+    const float4 window = (wx * FSCALE_OUT) * (c_kaiser1d * c_kaiser1d[min(line, 7 - line)]);
 #if !BM3D_BLOCK_WEIGHTS
-    const float4 window_w = wx * c_kaiser[min(line, 7 - line)];
+    const float4 window_w = wx * (c_kaiser1d * c_kaiser1d[min(line, 7 - line)]);
 #endif
 #endif
 
