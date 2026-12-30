@@ -1318,6 +1318,7 @@ public:
     RGY_ERR copyFrame(RGYFrameInfo *dst, const RGYFrameInfo *src, const sInputCrop *srcCrop, RGYOpenCLQueue &queue);
     RGY_ERR copyFrame(RGYFrameInfo *dst, const RGYFrameInfo *src, const sInputCrop *srcCrop, RGYOpenCLQueue &queue, RGYOpenCLEvent *event);
     RGY_ERR copyFrame(RGYFrameInfo *dst, const RGYFrameInfo *src, const sInputCrop *srcCrop, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event = nullptr, RGYFrameCopyMode copyMode = RGYFrameCopyMode::FRAME, const char *perfLabel = nullptr);
+    RGY_ERR copyNv12ImgToYv12Buf(RGYFrameInfo *dst, const RGYFrameInfo *src, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events = {}, RGYOpenCLEvent *event = nullptr, const char *perfLabel = nullptr);
     //src/dstで別々のフィールドモードを指定できるコピー。フィールド分離(src=FIELD_xxx, dst=FRAME)/合成(その逆)に使う
     RGY_ERR copyFrameField(RGYFrameInfo *dst, const RGYFrameInfo *src, RGYFrameCopyMode srcMode, RGYFrameCopyMode dstMode, const sInputCrop *srcCrop, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events = {}, RGYOpenCLEvent *event = nullptr, const char *perfLabel = nullptr);
     RGY_ERR copyPlane(RGYFrameInfo *dst, const RGYFrameInfo *src);
