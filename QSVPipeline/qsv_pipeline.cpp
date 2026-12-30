@@ -2847,7 +2847,7 @@ std::vector<VppType> CQSVPipeline::CreateVppFilterOrder(const sInputParams *inpu
     return filterPipeline;
 }
 
-std::vector<VppType> CQSVPipeline::InitFiltersCreateVppList(const sInputParams *inputParam, const bool cspConvRequired, const bool cropRequired, const RGY_VPP_RESIZE_TYPE resizeRequired) {
+std::vector<VppType> CQSVPipeline::InitFiltersCreateVppList(const sInputParams *inputParam, const bool cspConvRequired, const bool cropRequired, const RGY_VPP_RESIZE_TYPE resizeRequired, const RGY_CSP inputSurfaceCsp) {
     auto filterPipeline = CreateVppFilterOrder(inputParam, cspConvRequired, cropRequired, resizeRequired);
     const bool useInputCspForDeint = inputParam->vpp.deintCsp == VppDeintCsp::Input && hasVppDeinterlacer(inputParam, true);
     const bool delayCspConvForDeint = useInputCspForDeint && cspConvRequired;
@@ -2913,7 +2913,9 @@ std::vector<VppType> CQSVPipeline::InitFiltersCreateVppList(const sInputParams *
             }
         } else if (filterPipeline[i] == VppType::MFX_CROP) {
             if (m_cl
-                && !delayedCspConv
+                // インタレ解除後のビット深度変換は、OpenCL内でYV12からYV12_16へ直接変換できる場合に限る。
+                && (!delayedCspConv || (prev == VppFilterType::FILTER_OPENCL && next == VppFilterType::FILTER_OPENCL
+                    && inputSurfaceCsp == RGY_CSP_NV12 && getEncoderCsp(inputParam) == RGY_CSP_P010))
                 && (prev == VppFilterType::FILTER_OPENCL || next == VppFilterType::FILTER_OPENCL)
                 && (prev != VppFilterType::FILTER_MFX    || next != VppFilterType::FILTER_MFX)) {
                 filterPipeline[i] = VppType::CL_CROP; // OpenCLに挟まれていたら、OpenCLのcropを優先する
@@ -4779,7 +4781,7 @@ RGY_ERR CQSVPipeline::InitFilters(sInputParams *inputParam) {
         PrintMes(RGY_LOG_ERROR, _T("--dhdr10-gen requires OpenCL.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
-    std::vector<VppType> filterPipeline = InitFiltersCreateVppList(inputParam, cspConvRequired, cropRequired, resizeRequired);
+    std::vector<VppType> filterPipeline = InitFiltersCreateVppList(inputParam, cspConvRequired, cropRequired, resizeRequired, inputFrame.csp);
     if (filterPipeline.size() == 0) {
         PrintMes(RGY_LOG_DEBUG, _T("No filters required.\n"));
         return RGY_ERR_NONE;
@@ -4836,9 +4838,11 @@ RGY_ERR CQSVPipeline::InitFilters(sInputParams *inputParam) {
                 param->crop = *inputCrop;
                 inputCrop = nullptr;
             }
-            param->frameIn.mem_type = m_backend == QSVBackend::VAAPI
-                ? (m_clFilterBypassForResChange ? RGY_MEM_TYPE_CPU : RGY_MEM_TYPE_GPU)
-                : RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
+            if (filters.empty()) {
+                param->frameIn.mem_type = m_backend == QSVBackend::VAAPI
+                    ? (m_clFilterBypassForResChange ? RGY_MEM_TYPE_CPU : RGY_MEM_TYPE_GPU)
+                    : RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
+            }
             param->frameOut.mem_type = RGY_MEM_TYPE_GPU;
         } else {
             param->frameOut.bitdepth = targetBitdepth;
@@ -4895,7 +4899,10 @@ RGY_ERR CQSVPipeline::InitFilters(sInputParams *inputParam) {
                 m_vpFilters.push_back(VppVilterBlock(vppmfx));
             }
         } else if (ftype1 == VppFilterType::FILTER_OPENCL) {
-            if (ftype0 != VppFilterType::FILTER_OPENCL || filterPipeline[i] == VppType::CL_CROP) { // 前のfilterがOpenCLでない場合、変換が必要
+            if (delayCspConvForDeint && filterPipeline[i] == VppType::CL_CROP && inputCrop == nullptr) {
+                outputCspConverted = true;
+            }
+            if (ftype0 != VppFilterType::FILTER_OPENCL || filterPipeline[i] == VppType::CL_CROP) {
                 auto sts = addOpenCLCopyFilter(vppOpenCLFilters, true, targetSurfaceCsp(), targetSurfaceBitdepth());
                 if (sts != RGY_ERR_NONE) {
                     return sts;
