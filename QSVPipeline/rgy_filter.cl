@@ -451,53 +451,6 @@ __kernel void kernel_copy_nv12_img_to_buf(
         *(__global uint *)(dstC + uv_y * dstPitchC + x0) = as_uint((uchar4)((uchar)u0, (uchar)v0, (uchar)u1, (uchar)v1));
     }
 }
-
-// 8bit NV12 GPUイメージ -> YV12 GPUバッファ直接変換カーネル:
-// acquire.copy と先頭 crop_nv12_yv12_all を1起動へ完全融合する。
-// global=(widthY/4, heightY + ceil(heightUV/2)), local=(32,8)。
-// Yは4画素(4B)一括ストア、UVは左右で偶奇行をパックしてU/V各4画素(4B)一括ストア(無駄スレッド0)。
-__attribute__((reqd_work_group_size(32, 8, 1)))
-__kernel void kernel_copy_nv12_img_to_yv12_buf(
-    __global uchar *restrict dstY, int dstPitchY,
-    __global uchar *restrict dstU, int dstPitchU,
-    __global uchar *restrict dstV, int dstPitchV,
-    __read_only image2d_t srcY,
-    __read_only image2d_t srcC,
-    int widthY4, int heightY
-) {
-    const int gx = (int)get_global_id(0);
-    const int gy = (int)get_global_id(1);
-    const int heightUV = heightY >> 1;
-    const int uvPairRows = (heightUV + 1) >> 1;
-    if (gx >= widthY4 || gy >= heightY + uvPairRows) {
-        return;
-    }
-    if (gy < heightY) {
-        const int x0 = gx << 2;
-        const uchar4 pix = (uchar4)(
-            LOAD(srcY, x0 + 0, gy),
-            LOAD(srcY, x0 + 1, gy),
-            LOAD(srcY, x0 + 2, gy),
-            LOAD(srcY, x0 + 3, gy));
-        *(__global uint *)(dstY + gy * dstPitchY + x0) = as_uint(pix);
-    } else {
-        const int widthUV4 = widthY4 >> 1;
-        const int odd = (gx >= widthUV4) ? 1 : 0;
-        const int uv_y = ((gy - heightY) << 1) + odd;
-        const int uv_gx = odd ? (gx - widthUV4) : gx;
-        if (uv_y >= heightUV || uv_gx >= widthUV4) {
-            return;
-        }
-        const int uv_x = uv_gx << 2;
-        TypeIn u0, v0, u1, v1, u2, v2, u3, v3;
-        LOAD_NV12_UV(srcC, u0, v0, uv_x + 0, uv_y, 0, 0);
-        LOAD_NV12_UV(srcC, u1, v1, uv_x + 1, uv_y, 0, 0);
-        LOAD_NV12_UV(srcC, u2, v2, uv_x + 2, uv_y, 0, 0);
-        LOAD_NV12_UV(srcC, u3, v3, uv_x + 3, uv_y, 0, 0);
-        *(__global uint *)(dstU + uv_y * dstPitchU + uv_x) = as_uint((uchar4)((uchar)u0, (uchar)u1, (uchar)u2, (uchar)u3));
-        *(__global uint *)(dstV + uv_y * dstPitchV + uv_x) = as_uint((uchar4)((uchar)v0, (uchar)v1, (uchar)v2, (uchar)v3));
-    }
-}
 #endif
 
 __kernel void kernel_crop_nv12_yv12(

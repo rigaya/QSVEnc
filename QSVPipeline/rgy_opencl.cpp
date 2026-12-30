@@ -2978,49 +2978,6 @@ RGY_ERR RGYOpenCLContext::copyFrame(RGYFrameInfo *dst, const RGYFrameInfo *src, 
     return copyFrameField(dst, src, copyMode, copyMode, srcCrop, queue, wait_events, event, perfLabel);
 }
 
-RGY_ERR RGYOpenCLContext::copyNv12ImgToYv12Buf(RGYFrameInfo *dst, const RGYFrameInfo *src, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event, const char *perfLabel) {
-    if (!dst || !src || src->csp != RGY_CSP_NV12 || dst->csp != RGY_CSP_YV12
-        || (src->mem_type != RGY_MEM_TYPE_GPU_IMAGE && src->mem_type != RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED)
-        || dst->mem_type != RGY_MEM_TYPE_GPU
-        || src->width != dst->width || src->height != dst->height
-        || src->width <= 0 || src->height <= 0 || (src->width & 7) != 0 || (src->height & 1) != 0) {
-        return RGY_ERR_UNSUPPORTED;
-    }
-    const auto srcY = getPlane(src, RGY_PLANE_Y);
-    const auto srcC = getPlane(src, RGY_PLANE_C);
-    const auto dstY = getPlane(dst, RGY_PLANE_Y);
-    const auto dstU = getPlane(dst, RGY_PLANE_U);
-    const auto dstV = getPlane(dst, RGY_PLANE_V);
-    if (!srcY.ptr[0] || !srcC.ptr[0] || !dstY.ptr[0] || !dstU.ptr[0] || !dstV.ptr[0]
-        || ((dstY.pitch[0] | dstU.pitch[0] | dstV.pitch[0]) & 3) != 0) {
-        return RGY_ERR_UNSUPPORTED;
-    }
-    auto copyProgram = getCspCopyProgram(dstY, srcY);
-    if (!copyProgram) {
-        return RGY_ERR_OPENCL_CRUSH;
-    }
-    auto kernel = copyProgram->kernel("kernel_copy_nv12_img_to_yv12_buf", true);
-    if (!kernel.get() || !kernel.get()->get()) {
-        return RGY_ERR_UNSUPPORTED;
-    }
-    const int widthY4 = dstY.width >> 2;
-    const int heightUV = dstY.height >> 1;
-    const int uvPairRows = (heightUV + 1) >> 1;
-    RGYWorkSize local(32, 8);
-    RGYWorkSize global(widthY4, dstY.height + uvPairRows);
-    auto err = kernel.config(queue, local, global, wait_events, event).setPerfLabel(perfLabel).launch(
-        (cl_mem)dstY.ptr[0], dstY.pitch[0],
-        (cl_mem)dstU.ptr[0], dstU.pitch[0],
-        (cl_mem)dstV.ptr[0], dstV.pitch[0],
-        (cl_mem)srcY.ptr[0], (cl_mem)srcC.ptr[0],
-        widthY4, dstY.height);
-    if (err != RGY_ERR_NONE) {
-        CL_LOG(RGY_LOG_ERROR, _T("error at kernel_copy_nv12_img_to_yv12_buf: %s.\n"), get_err_mes(err));
-        return err;
-    }
-    return RGY_ERR_NONE;
-}
-
 //src/dstで独立にフィールドモードを指定できるフレームコピー。copyFrame()は両者に同じモードを渡すだけの薄いラッパ。
 //srcMode=FIELD_TOP/BOTTOM, dstMode=FRAME でフィールド分離、その逆でフィールド合成となる。
 RGY_ERR RGYOpenCLContext::copyFrameField(RGYFrameInfo *dst, const RGYFrameInfo *src, RGYFrameCopyMode srcMode, RGYFrameCopyMode dstMode, const sInputCrop *srcCrop, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event, const char *perfLabel) {

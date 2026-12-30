@@ -3558,9 +3558,8 @@ protected:
         RGYFrameInfo frameInfo;
         RGYOpenCLEvent readyEvent;
         bool waitReadyEvent;
-        bool directYv12Converted;
         bool drain;
-        AcquireReady() : frame(), clFrame(), frameInfo(), readyEvent(), waitReadyEvent(false), directYv12Converted(false), drain(false) {};
+        AcquireReady() : frame(), clFrame(), frameInfo(), readyEvent(), waitReadyEvent(false), drain(false) {};
     };
     struct AcquireFrameHold {
         std::unique_ptr<RGYCLFrame> frame;
@@ -3632,7 +3631,6 @@ protected:
     std::atomic<int> m_releaseWorkInFlight;
     std::atomic<int> m_releaseOutputPending;
     RGYFrameInfo m_acquireFrameInInfo;
-    std::atomic<bool> m_acquireDirectYv12;
     bool m_acquireDrainSent;
     bool m_acquireDrainReady;
     bool m_acquireQueuesClosed;
@@ -3834,22 +3832,6 @@ protected:
         }
         // workerからfilterを参照しないよう、起動時点の入力フレーム情報だけをコピーして保持する。
         m_acquireFrameInInfo = m_vpFilters.front()->GetFilterParam()->frameIn;
-        bool canDirectYv12 = false;
-        if (m_vpFilters.size() >= 2 && m_normalizeResizeIdx < 0 && m_vpFilters.front() != nullptr
-            && typeid(*m_vpFilters.front()) == typeid(RGYFilterCspCrop)) {
-            if (const auto *cropParam = dynamic_cast<const RGYFilterParamCrop *>(m_vpFilters.front()->GetFilterParam())) {
-                canDirectYv12 = cropParam->frameIn.csp == RGY_CSP_NV12
-                    && cropParam->frameOut.csp == RGY_CSP_YV12
-                    && (cropParam->frameIn.mem_type == RGY_MEM_TYPE_GPU_IMAGE || cropParam->frameIn.mem_type == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED)
-                    && cropParam->frameOut.mem_type == RGY_MEM_TYPE_GPU
-                    && !cropEnabled(cropParam->crop)
-                    && cropParam->frameIn.width == cropParam->frameOut.width
-                    && cropParam->frameIn.height == cropParam->frameOut.height
-                    && (cropParam->frameIn.width & 7) == 0
-                    && (cropParam->frameIn.height & 1) == 0;
-            }
-        }
-        m_acquireDirectYv12.store(canDirectYv12);
         // D3D11 interopを複数queueで並行実行するとIntel OpenCLドライバが異常終了するため、
         // acquireからrelease完了までをinterop mutexで直列化する。
         m_acquireQueue = m_cl->createQueue(m_cl->queue().devid(), m_cl->queue().getProperties());
@@ -4089,8 +4071,6 @@ protected:
                 RGYCLFrameInterop *interop;
                 RGYFrameInfo frameInfo;
                 std::unique_ptr<RGYCLFrame> clFrame;
-                RGYOpenCLEvent copyDoneEvent;
-                bool directYv12;
             };
             std::vector<InteropAcquireItem> interopItems;
             std::set<RGYCLFrameInterop *> interopFramesInBatch;
@@ -4140,17 +4120,7 @@ protected:
                         clFrameInInterop->frame.picstruct = work->frameInfo.picstruct;
                         clFrameInInterop->frame.dataList = work->frameInfo.dataList;
 
-                        auto srcFrameInfo = clFrameInInterop->frameInfo();
-                        const bool useDirectYv12 = m_acquireDirectYv12.load()
-                            && srcFrameInfo.csp == RGY_CSP_NV12
-                            && (srcFrameInfo.mem_type == RGY_MEM_TYPE_GPU_IMAGE || srcFrameInfo.mem_type == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED)
-                            && srcFrameInfo.width == m_acquireFrameInInfo.width
-                            && srcFrameInfo.height == m_acquireFrameInInfo.height;
-                        RGYFrameInfo dstBufInfo = srcFrameInfo;
-                        if (useDirectYv12) {
-                            dstBufInfo.csp = RGY_CSP_YV12;
-                        }
-                        auto clFrame = getAcquireWorkerFrame(dstBufInfo);
+                        auto clFrame = getAcquireWorkerFrame(clFrameInInterop->frameInfo());
                         if (!clFrame) {
                             PrintMes(RGY_LOG_ERROR, _T("Failed to allocate OpenCL frame for acquire worker.\n"));
                             batchErr = RGY_ERR_MEMORY_ALLOC;
@@ -4167,7 +4137,7 @@ protected:
                         readies.push_back(std::move(ready));
                         // 同じMFX面を複数の論理フレームが共有する場合に備え、timestamp等をここで固定する。
                         // 後からinterop->frameInfo()を参照すると、バッチ内の最後のフレーム情報へ上書きされている。
-                        interopItems.push_back({ readyPtr, taskSurf, clFrameInInterop, srcFrameInfo, std::move(clFrame), RGYOpenCLEvent(), useDirectYv12 });
+                        interopItems.push_back({ readyPtr, taskSurf, clFrameInInterop, clFrameInInterop->frameInfo(), std::move(clFrame) });
                         if (!interopFramesInBatch.insert(clFrameInInterop).second) {
                             duplicateInteropFrame = true;
                         }
@@ -4201,11 +4171,8 @@ protected:
                         auto copyErr = RGY_ERR_NONE;
                         for (size_t i = begin; i < end; i++) {
                             auto& item = interopItems[i];
-                            if (item.directYv12) {
-                                copyErr = m_cl->copyNv12ImgToYv12Buf(&item.clFrame->frame, &item.frameInfo, m_acquireQueue, {}, &item.copyDoneEvent, "qsv.acquire.nv12_to_yv12");
-                            } else {
-                                copyErr = m_cl->copyFrame(&item.clFrame->frame, &item.frameInfo, nullptr, m_acquireQueue, {}, &item.copyDoneEvent, RGYFrameCopyMode::FRAME, "qsv.acquire.copy");
-                            }
+                            RGYOpenCLEvent copyDoneEvent;
+                            copyErr = m_cl->copyFrame(&item.clFrame->frame, &item.frameInfo, nullptr, m_acquireQueue, {}, &copyDoneEvent, RGYFrameCopyMode::FRAME, "qsv.acquire.copy");
                             if (copyErr != RGY_ERR_NONE) {
                                 PrintMes(RGY_LOG_ERROR, _T("Failed to copy OpenCL interop input frame: %s.\n"), get_err_mes(copyErr));
                                 break;
@@ -4227,10 +4194,8 @@ protected:
                         for (size_t i = begin; i < end; i++) {
                             auto& item = interopItems[i];
                             item.taskSurf->addClEvent(inputReleaseEvent);
-                            // 後段のフィルタはコピー完了だけで開始できるため、interop解放完了を待たずに進める。
-                            item.ready->readyEvent = item.copyDoneEvent() ? item.copyDoneEvent : inputReleaseEvent;
+                            item.ready->readyEvent = inputReleaseEvent;
                             item.ready->waitReadyEvent = true;
-                            item.ready->directYv12Converted = item.directYv12;
                             item.ready->frameInfo = item.clFrame->frameInfo();
                             item.ready->clFrame = std::move(item.clFrame);
                         }
@@ -4251,9 +4216,6 @@ protected:
                                 batchErr = finishErr;
                             }
                         }
-                    } else {
-                        // 別キュー投入のコピーがメインキュー待機まで滞留しないよう即座にフラッシュする。
-                        m_acquireQueue.flush();
                     }
                 }
             }
@@ -4757,7 +4719,7 @@ protected:
     }
 public:
     PipelineTaskOpenCL(std::vector<std::unique_ptr<RGYFilter>>& vppfilters, RGYFilterSsim *videoMetric, std::shared_ptr<RGYOpenCLContext> cl, int openclTaskThreads, const RGYParamThread& threadParam, MemType memType, QSVAllocator *allocator, MFXVideoSession *mfxSession, int outMaxQueueSize, std::shared_ptr<RGYLog> log) :
-        PipelineTask(PipelineTaskType::OPENCL, outMaxQueueSize, mfxSession, MFX_LIB_VERSION_0_0, log), m_cl(cl), m_vpFilters(vppfilters), m_surfVppInInterop(), m_surfVppOutInterop(), m_prevInputFrame(), m_prevAcquireFrame(), m_videoMetric(videoMetric), m_normalizeTargetFrame(), m_normalizeResizeParam(), m_normalizeResizeIdx(-1), m_resChangeFlush(false), m_bypassActive(false), m_encUploadViaHost(false), m_encUploadFrame(), m_openclTaskThreads(openclTaskThreads), m_threadParam(threadParam), m_acquireQueue(), m_acquireInQueue(), m_acquireReadyQueue(), m_acquireFreeQueue(), m_acquireThread(), m_acquireLastSleepEnd(), m_acquireErr(RGY_ERR_NONE), m_acquireThreadAbort(false), m_releaseQueue(), m_releaseAcquireQueue(), m_releaseReadyQueue(), m_releaseWorkQueue(), m_releaseDoneQueue(), m_releaseThread(), m_releaseErr(RGY_ERR_NONE), m_releaseThreadAbort(false), m_releaseAcquirePending(0), m_releaseWorkInFlight(0), m_releaseOutputPending(0), m_acquireFrameInInfo(), m_acquireDirectYv12(false), m_acquireDrainSent(false), m_acquireDrainReady(false), m_acquireQueuesClosed(false), m_releaseQueuesClosed(false), m_memType(memType) {
+        PipelineTask(PipelineTaskType::OPENCL, outMaxQueueSize, mfxSession, MFX_LIB_VERSION_0_0, log), m_cl(cl), m_vpFilters(vppfilters), m_surfVppInInterop(), m_surfVppOutInterop(), m_prevInputFrame(), m_prevAcquireFrame(), m_videoMetric(videoMetric), m_normalizeTargetFrame(), m_normalizeResizeParam(), m_normalizeResizeIdx(-1), m_resChangeFlush(false), m_bypassActive(false), m_encUploadViaHost(false), m_encUploadFrame(), m_openclTaskThreads(openclTaskThreads), m_threadParam(threadParam), m_acquireQueue(), m_acquireInQueue(), m_acquireReadyQueue(), m_acquireFreeQueue(), m_acquireThread(), m_acquireLastSleepEnd(), m_acquireErr(RGY_ERR_NONE), m_acquireThreadAbort(false), m_releaseQueue(), m_releaseAcquireQueue(), m_releaseReadyQueue(), m_releaseWorkQueue(), m_releaseDoneQueue(), m_releaseThread(), m_releaseErr(RGY_ERR_NONE), m_releaseThreadAbort(false), m_releaseAcquirePending(0), m_releaseWorkInFlight(0), m_releaseOutputPending(0), m_acquireFrameInInfo(), m_acquireDrainSent(false), m_acquireDrainReady(false), m_acquireQueuesClosed(false), m_releaseQueuesClosed(false), m_memType(memType) {
         m_allocator = allocator;
         //解像度変更時に「戻すべき解像度」は初期化時点のチェーン先頭の出力。ここで控えておかないと、
         //先頭CspCropを再初期化した後では取得できなくなる。
@@ -4928,7 +4890,6 @@ public:
                     }
                     //acquireワーカーが確保するフレームの情報も新しいものに更新する。drainフラグもflushで消費済みなので戻しておく
                     m_acquireFrameInInfo = m_vpFilters.front()->GetFilterParam()->frameIn;
-                    m_acquireDirectYv12.store(false);
                     m_acquireDrainSent = false;
                     m_acquireDrainReady = false;
                     flushGuard.release();
@@ -4995,9 +4956,8 @@ public:
                         firstFilterWaitEvents.push_back(acquireReady->readyEvent);
                     }
                     if (acquireReady->clFrame) {
-                        const uint32_t startFilterIdx = (acquireReady->directYv12Converted && m_normalizeResizeIdx < 0 && m_vpFilters.size() >= 2) ? 1u : 0u;
                         m_prevAcquireFrame.emplace_back(std::move(acquireReady->clFrame), RGYOpenCLEvent(), false);
-                        filterframes.push_back(std::make_pair(m_prevAcquireFrame.back().frame->frameInfo(), startFilterIdx));
+                        filterframes.push_back(std::make_pair(m_prevAcquireFrame.back().frame->frameInfo(), 0u));
                     } else {
                         filterframes.push_back(std::make_pair(acquireReady->frameInfo, 0u));
                     }
@@ -5083,14 +5043,9 @@ public:
                 if (!firstFilterWaitEvents.empty()) {
                     sts_filter = m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames, m_cl->queue(), firstFilterWaitEvents, &firstFilterDoneEvent);
                     firstFilterWaitEvents.clear();
-                    if (!m_prevAcquireFrame.empty() && !m_prevAcquireFrame.back().waitEvent) {
-                        if (firstFilterDoneEvent()) {
-                            m_prevAcquireFrame.back().event = firstFilterDoneEvent;
-                            m_prevAcquireFrame.back().waitEvent = true;
-                        } else if (ifilter > 0 && m_cl->queue().getmarker(m_prevAcquireFrame.back().event) == RGY_ERR_NONE) {
-                            // 先頭CspCropをバイパスした遅延フィルタが今回出力を出さずevent未設定の場合も、入力読込完了後に解放する。
-                            m_prevAcquireFrame.back().waitEvent = true;
-                        }
+                    if (!m_prevAcquireFrame.empty() && !m_prevAcquireFrame.back().waitEvent && firstFilterDoneEvent()) {
+                        m_prevAcquireFrame.back().event = firstFilterDoneEvent;
+                        m_prevAcquireFrame.back().waitEvent = true;
                     }
                 } else {
                     sts_filter = m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames);
