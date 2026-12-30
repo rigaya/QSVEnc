@@ -75,8 +75,8 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
         && (weightPad == 0 || m_bufWeightMapAlt) && m_bufBasicEstimate
         && (!needBasicU8 || m_bufBasicU8)
         && width <= m_scratchW && height <= m_scratchH && sameLayout) {
-        m_accPitch = width * (int)sizeof(float);
-        m_wmapPitch = (width + weightPad) * (int)sizeof(float);
+        m_accPitch = width * m_sumBytes;
+        m_wmapPitch = (width + weightPad) * m_weightBytes;
         m_basicPitch = basicPitch;
         m_basicU8Pitch = ALIGN(width, 4);
         return RGY_ERR_NONE;
@@ -93,11 +93,11 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     const size_t coord_bytes = ref_count * (size_t)group_size * 2 * sizeof(int16_t);
     // block_counts: [ref_count] uchars
     const size_t count_bytes = ref_count * sizeof(uint8_t);
-    // accumulator + weight_map: float32(またはint32) per pixel. basic_estimateはFP16+U8ガイド時half格納で帯域半減。
+    // 加算値と重みは別々の要素幅で確保する。基本推定はFP16とU8ガイドの併用時にhalfで格納する。
     const int allocPitch = allocWidth * (int)sizeof(float);
     const int allocBasicPitch = useBasicFp16 ? (ALIGN(allocWidth, 2) * (int)sizeof(uint16_t)) : allocPitch;
-    const size_t acc_bytes   = (size_t)allocPitch * (size_t)allocHeight;
-    const size_t wmap_bytes  = (size_t)(allocWidth + weightPad) * (allocHeight + weightPad) * sizeof(float);
+    const size_t acc_bytes   = (size_t)allocWidth * m_sumBytes * (size_t)allocHeight;
+    const size_t wmap_bytes  = (size_t)(allocWidth + weightPad) * (allocHeight + weightPad) * m_weightBytes;
     const size_t basic_bytes = (size_t)allocBasicPitch * (size_t)allocHeight;
 
     m_bufSimilarCoords = m_cl->createBuffer(coord_bytes);
@@ -169,8 +169,8 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     m_scratchGroupSize = group_size;
     m_lastWmapW = width;
     m_lastWmapH = height;
-    m_accPitch = width * (int)sizeof(float);
-    m_wmapPitch = (width + weightPad) * (int)sizeof(float);
+    m_accPitch = width * m_sumBytes;
+    m_wmapPitch = (width + weightPad) * m_weightBytes;
     m_basicPitch = basicPitch;
     m_basicU8Pitch = ALIGN(width, 4);
     return RGY_ERR_NONE;
@@ -867,7 +867,13 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         && (cur_block_step == 4 || cur_block_step == 8));
     const RGYOpenCLDevice device(m_cl->queue().devid());
     const bool useIntAtomic = bm3dUseIntAtomic(device);
+    m_sumBytes = useIntAtomic ? 2 * sizeof(cl_int) : sizeof(float);
     m_weightPad = bm3dWeightPadding(prm->bm3d, useIntAtomic);
+    // 1画素に届く参照点は各軸で探索幅とブロック幅の和まで。時間方向も散布は現フレームのみ。
+    // 重みは1回最大32×2^18なので、255回以下なら符号付き32bitに収まる。
+    const int span = divCeil(2 * prm->bm3d.bm_range + BM3D_BLOCK_SIZE, cur_block_step);
+    const bool compactWeight = useIntAtomic && !m_weightPad && span * span * prm->bm3d.group_size <= 255;
+    m_weightBytes = compactWeight ? sizeof(cl_int) : m_sumBytes;
     const bool is8bit = RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8;
     const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
     m_useBasicU8 = is8bit && (hasPackedDot || prm->bm3d.group_size > BM3D_MAX_GROUP_SIZE_BASIC);
@@ -884,6 +890,9 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp] > 8 ? "ushort" : "uchar",
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp], temporal_build ? 1 : 0,
             prm->bm3d.group_size, std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_BASIC));
+        if (compactWeight) {
+            options += " -D BM3D_COMPACT_WEIGHT=1";
+        }
         if (m_weightPad) {
             options += " -D BM3D_BLOCK_WEIGHTS=1";
         }
@@ -920,6 +929,7 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
     if (prmPrev
         && (RGY_CSP_BIT_DEPTH[prmPrev->frameOut.csp] != RGY_CSP_BIT_DEPTH[prm->frameOut.csp]
          || prmPrev->bm3d.block_step != prm->bm3d.block_step
+         || prmPrev->bm3d.bm_range != prm->bm3d.bm_range
          || prmPrev->bm3d.group_size != prm->bm3d.group_size
          || prmPrev->bm3d.radius     != prm->bm3d.radius)) {
         m_bufSimilarCoords.reset();

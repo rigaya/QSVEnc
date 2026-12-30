@@ -107,12 +107,42 @@ static inline float read_pixel(const __global uchar *src, int srcPitch, int x, i
 #endif
 
 // 固定小数点整数atomic用のスケール定数。
-// wxからフレーム定数の1/sigma_sqを約分し、1/totalを[0,16]に抑えることで
-// 32bit符号付き整数に収めつつ高精度を維持する。
+// wxからフレーム定数の1/sigma_sqを約分し、重みを最大32に制限する。
 #if BM3D_INT_ATOMIC
 #define BM3D_ACC_SCALE  (2048.0f / (float)(1 << (bit_depth - 8)))
 #define BM3D_WMAP_SCALE 262144.0f
 #define BM3D_NORM_SCALE (BM3D_WMAP_SCALE / BM3D_ACC_SCALE)
+
+// 行の前半に符号付き下位32bit、後半に桁上がり回数を置く。
+// 下位の加算前後で符号付き範囲を越えたときだけ上位を更新する。
+// 集計中は合計を参照せず、後続の正規化カーネルで両方を読み出す。
+static inline void bm3d_add_fixed(__global int *p, int pitch, int delta) {
+    const uint prev = atomic_add((volatile __global uint *)p, as_uint(delta));
+    const uint next = prev + as_uint(delta);
+    if (((prev ^ next) & (as_uint(delta) ^ next)) >> 31) {
+        atomic_add((volatile __global int *)(p + pitch / 8), delta < 0 ? -1 : 1);
+    }
+}
+
+static inline float bm3d_read_fixed(const __global int *p, int pitch) {
+    return (float)p[0] + (float)p[pitch / 8] * 4294967296.0f;
+}
+
+static inline float bm3d_take_fixed(__global int *p, int pitch) {
+    const float sum = bm3d_read_fixed(p, pitch);
+    p[0] = p[pitch / 8] = 0;
+    return sum;
+}
+
+#if !BM3D_BLOCK_WEIGHTS
+static inline void bm3d_add_weight(__global int *p, int pitch, int delta) {
+#if BM3D_COMPACT_WEIGHT
+    atomic_add((volatile __global int *)p, delta);
+#else
+    bm3d_add_fixed(p, pitch, delta);
+#endif
+}
+#endif
 #endif
 
 static inline void atomic_add_global_float(volatile __global float *addr, float val) {
@@ -340,8 +370,8 @@ static inline float bm3d_weight_slm(
         if (gy < H + 7) {
 #if BM3D_INT_ATOMIC
             const __global int *row = (const __global int *)((const __global uchar *)map + gy * pitch);
-            if (bx0 + lx < W + 7) v0 = (float)row[bx0 + lx];
-            if (lx < 7 && bx0 + 32 + lx < W + 7) v1 = (float)row[bx0 + 32 + lx];
+            if (bx0 + lx < W + 7) v0 = bm3d_read_fixed(row + bx0 + lx, pitch);
+            if (lx < 7 && bx0 + 32 + lx < W + 7) v1 = bm3d_read_fixed(row + bx0 + 32 + lx, pitch);
 #else
             const __global float *row = (const __global float *)((const __global uchar *)map + gy * pitch);
             if (bx0 + lx < W + 7) v0 = row[bx0 + lx];
@@ -377,9 +407,13 @@ static inline float bm3d_weight_slm(
     if (x >= W || y >= H) return 0.0f;
 #if BM3D_INT_ATOMIC
     __global int *p = (__global int *)((__global uchar *)map + y * pitch) + x;
-    const float w = (float)(*p);
+#if BM3D_COMPACT_WEIGHT
+    const float w = (float)*p;
     *p = 0;
     return w;
+#else
+    return bm3d_take_fixed(p, pitch);
+#endif
 #else
     __global float *p = (__global float *)((__global uchar *)map + y * pitch) + x;
     const float w = *p;
@@ -391,15 +425,20 @@ static inline float bm3d_weight_slm(
 
 #if BM3D_BLOCK_WEIGHTS
 // 前段で使い終えたピンポン用weight_mapを(W+8)x(H+8)全領域ゼロクリアし、FillBufferを削減する。
+#if BM3D_INT_ATOMIC
+typedef uint2 WmapClearType;
+#else
+typedef uint WmapClearType;
+#endif
 static inline void clear_wmap_pad(__global float *wmap_clear, int wmapPitch, int W, int H, int x, int y) {
-    ((__global uint *)((__global uchar *)wmap_clear + y * wmapPitch))[x] = 0u;
+    ((__global WmapClearType *)((__global uchar *)wmap_clear + y * wmapPitch))[x] = 0u;
     if (x < 8) {
-        ((__global uint *)((__global uchar *)wmap_clear + y * wmapPitch))[W + x] = 0u;
+        ((__global WmapClearType *)((__global uchar *)wmap_clear + y * wmapPitch))[W + x] = 0u;
     }
     if (y < 8) {
-        ((__global uint *)((__global uchar *)wmap_clear + (H + y) * wmapPitch))[x] = 0u;
+        ((__global WmapClearType *)((__global uchar *)wmap_clear + (H + y) * wmapPitch))[x] = 0u;
         if (x < 8) {
-            ((__global uint *)((__global uchar *)wmap_clear + (H + y) * wmapPitch))[W + x] = 0u;
+            ((__global WmapClearType *)((__global uchar *)wmap_clear + (H + y) * wmapPitch))[W + x] = 0u;
         }
     }
 }
@@ -437,8 +476,7 @@ __kernel void kernel_bm3d_normalize(
 
 #if BM3D_INT_ATOMIC
     __global int *acc_row = (__global int *)((__global char *)accumulator + y * accPitch);
-    const int acc_val = acc_row[x];
-    acc_row[x] = 0;
+    const float acc_val = bm3d_take_fixed(acc_row + x, accPitch);
 #else
     __global float *acc_row = (__global float *)((__global char *)accumulator + y * accPitch);
     const float acc_val = acc_row[x];
@@ -497,8 +535,7 @@ __kernel void kernel_bm3d_normalize_f32(
 
 #if BM3D_INT_ATOMIC
     __global int *acc_row = (__global int *)((__global char *)accumulator + y * accPitch);
-    const int acc_val = acc_row[x];
-    acc_row[x] = 0;
+    const float acc_val = bm3d_take_fixed(acc_row + x, accPitch);
 #else
     __global float *acc_row = (__global float *)((__global char *)accumulator + y * accPitch);
     const float acc_val = acc_row[x];
@@ -1697,7 +1734,7 @@ static inline void filter_group(
         if (line == 0 && x >= -7 && x < W && y >= -7 && y < H) {
 #if BM3D_INT_ATOMIC
             __global int *row = (__global int *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
-            atomic_add((volatile __global int *)&row[x + 7], wx_int);
+            bm3d_add_fixed(&row[x + 7], wmapPitch, wx_int);
 #else
             __global float *row = (__global float *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
             atomic_add_global_float(&row[x + 7], wx);
@@ -1712,10 +1749,10 @@ static inline void filter_group(
 #if BM3D_INT_ATOMIC
             __global int *acc_row = (__global int *)((__global uchar *)accumulator + py * accPitch);
             const int ii = min(i, 7 - i);
-            atomic_add((volatile __global int *)&acc_row[x], (int)rint((float)v[i] * window_acc[ii]));
+            bm3d_add_fixed(&acc_row[x], accPitch, convert_int_sat_rte((float)v[i] * window_acc[ii]));
 #if !BM3D_BLOCK_WEIGHTS
             __global int *wmap_row = (__global int *)((__global uchar *)weight_map + py * wmapPitch);
-            atomic_add((volatile __global int *)&wmap_row[x], (int)rint(window_wmap[ii]));
+            bm3d_add_weight(&wmap_row[x], wmapPitch, (int)rint(window_wmap[ii]));
 #endif
 #else
             __global float *acc_row = (__global float *)((__global uchar *)accumulator + py * accPitch);
@@ -1881,7 +1918,7 @@ static inline void scatter_block_col_h(
     if (line == 0 && x >= -7 && x < W && y >= -7 && y < H) {
 #if BM3D_INT_ATOMIC
         __global int *row = (__global int *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
-        atomic_add((volatile __global int *)&row[x + 7], wx_int);
+        bm3d_add_fixed(&row[x + 7], wmapPitch, wx_int);
 #else
         __global float *row = (__global float *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
         atomic_add_global_float(&row[x + 7], wx);
@@ -1899,10 +1936,10 @@ static inline void scatter_block_col_h(
         #pragma unroll
         for (int i = 0; i < 8; i++) {
             const int ii = min(i, 7 - i);
-            atomic_add((volatile __global int *)ap, (int)rint((float)v[i] * window_acc[ii]));
+            bm3d_add_fixed((__global int *)ap, accPitch, convert_int_sat_rte((float)v[i] * window_acc[ii]));
             ap += accPitch;
 #if !BM3D_BLOCK_WEIGHTS
-            atomic_add((volatile __global int *)wp, (int)rint(window_wmap[ii]));
+            bm3d_add_weight((__global int *)wp, wmapPitch, (int)rint(window_wmap[ii]));
             wp += wmapPitch;
 #endif
         }
@@ -1931,10 +1968,10 @@ static inline void scatter_block_col_h(
         const int ii = min(i, 7 - i);
 #if BM3D_INT_ATOMIC
         __global int *acc_row = (__global int *)((__global uchar *)accumulator + py * accPitch);
-        atomic_add((volatile __global int *)&acc_row[x], (int)rint((float)v[i] * window_acc[ii]));
+        bm3d_add_fixed(&acc_row[x], accPitch, convert_int_sat_rte((float)v[i] * window_acc[ii]));
 #if !BM3D_BLOCK_WEIGHTS
         __global int *wmap_row = (__global int *)((__global uchar *)weight_map + py * wmapPitch);
-        atomic_add((volatile __global int *)&wmap_row[x], (int)rint(window_wmap[ii]));
+        bm3d_add_weight(&wmap_row[x], wmapPitch, (int)rint(window_wmap[ii]));
 #endif
 #else
         __global float *acc_row = (__global float *)((__global uchar *)accumulator + py * accPitch);

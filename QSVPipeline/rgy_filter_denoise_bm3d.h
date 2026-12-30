@@ -73,6 +73,8 @@ protected:
 
     RGYOpenCLProgramAsync m_bm3d;
     // カーネルのビルドとバッファ確保、起動条件で共通の設定を使う。
+    int m_sumBytes = sizeof(float);
+    int m_weightBytes = sizeof(float);
     int m_weightPad = 0;
     bool m_useFp16 = false;
     bool m_useBasicU8 = false;
