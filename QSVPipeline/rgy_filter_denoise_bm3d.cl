@@ -2210,7 +2210,11 @@ __kernel void kernel_bm3d_wiener(
 
 #if BM3D_USE_FP16
     __local half2 stack[STACK_SIZE_H2((GROUP_SIZE > 16 ? 16 : GROUP_SIZE))];
+#if GROUP_SIZE > 16
     __local half2 restore_tile[STACK_SIZE_H2(8)];
+#else
+    __local half2 *restore_tile = 0;
+#endif
     __local float weights[32];
     filter_group_h2(src, srcPitch, basic, basicPitch,
 #if TEMPORAL
@@ -2222,7 +2226,11 @@ __kernel void kernel_bm3d_wiener(
         stack, restore_tile, weights);
 #else
     __local FType stack[STACK_SIZE((GROUP_SIZE > 16 ? 16 : GROUP_SIZE))];
+#if GROUP_SIZE > 16
     __local FType restore_tile[STACK_SIZE(8)];
+#else
+    __local FType *restore_tile = 0;
+#endif
     __local float weights[64];
     filter_group(src, srcPitch, basic, basicPitch,
 #if TEMPORAL
