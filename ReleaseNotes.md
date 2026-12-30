@@ -16,9 +16,9 @@
 - Fix wrong chroma when [--avsw](./QSVEncC_Options.en.md#--avsw-string) is used with left [--crop](./QSVEncC_Options.en.md#--crop-intintintint) and a bit-depth change. ( #351 )
 - Add AVX-512BW color conversion.
 - Fix HDR10+ metadata being lost or shifted with denoise, frame drop, deinterlace, IVTC, and [--vpp-kfm](./QSVEncC_Options.en.md#--vpp-kfm-param1value1param2value2). ( #352 )
-- Support multiple HEVC SEI messages and temporal layers, distinguish HDR10+ from captions, and recognize HDR10+ version 0 on AV1. ( #353 )
-- Limit the timestamp check when copying HDR10+ to [--avhw](./QSVEncC_Options.en.md#--avhw). ( #354 )
-- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( #360 )
+- Support multiple HEVC SEI messages and temporal layers, distinguish HDR10+ from captions, and recognize HDR10+ version 0 on AV1. ( #353 ) by @teaching-droid
+- Limit the timestamp check when copying HDR10+ to [--avhw](./QSVEncC_Options.en.md#--avhw). ( #354 ) by @teaching-droid
+- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( #360 ) by @teaching-droid
 - Synchronize output header and error state across threads, and reflect mux failure during shutdown in the exit code. ( #360 )
 - On Linux, load libvsscript.so if the traditional VapourSynth library name is not found.
 - On Linux, show combined QSV and VA-API device lists by number when auto-selecting.
