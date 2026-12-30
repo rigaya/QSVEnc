@@ -70,13 +70,15 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(device));
     const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
     const bool needBasicU8 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && (hasPackedDot || group_size > BM3D_MAX_GROUP_SIZE_BASIC);
+    const bool useBasicFp16 = needBasicU8 && device.checkExtension("cl_khr_fp16");
+    const int basicPitch = useBasicFp16 ? (ALIGN(width, 2) * (int)sizeof(uint16_t)) : (width * (int)sizeof(float));
     const bool sameLayout = block_step == m_scratchBlockStep && group_size == m_scratchGroupSize;
     if (m_bufSimilarCoords && m_bufBlockCounts && m_bufAccumulator && m_bufWeightMap && m_bufBasicEstimate
         && (!needBasicU8 || m_bufBasicU8)
         && width <= m_scratchW && height <= m_scratchH && sameLayout) {
         m_accPitch = width * (int)sizeof(float);
         m_wmapPitch = (width + weightPad) * (int)sizeof(float);
-        m_basicPitch = width * (int)sizeof(float);
+        m_basicPitch = basicPitch;
         m_basicU8Pitch = ALIGN(width, 4);
         return RGY_ERR_NONE;
     }
@@ -92,11 +94,12 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     const size_t coord_bytes = ref_count * (size_t)group_size * 2 * sizeof(int16_t);
     // block_counts: [ref_count] uchars
     const size_t count_bytes = ref_count * sizeof(uint8_t);
-    // accumulator + weight_map + basic_estimate: float32 per pixel.
+    // accumulator + weight_map: float32(またはint32) per pixel. basic_estimateはFP16+U8ガイド時half格納で帯域半減。
     const int allocPitch = allocWidth * (int)sizeof(float);
+    const int allocBasicPitch = useBasicFp16 ? (ALIGN(allocWidth, 2) * (int)sizeof(uint16_t)) : allocPitch;
     const size_t acc_bytes   = (size_t)allocPitch * (size_t)allocHeight;
     const size_t wmap_bytes  = (size_t)(allocWidth + weightPad) * (allocHeight + weightPad) * sizeof(float);
-    const size_t basic_bytes = (size_t)allocPitch * (size_t)allocHeight;
+    const size_t basic_bytes = (size_t)allocBasicPitch * (size_t)allocHeight;
 
     m_bufSimilarCoords = m_cl->createBuffer(coord_bytes);
     m_bufBlockCounts   = m_cl->createBuffer(count_bytes);
@@ -155,7 +158,7 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     m_scratchGroupSize = group_size;
     m_accPitch = width * (int)sizeof(float);
     m_wmapPitch = (width + weightPad) * (int)sizeof(float);
-    m_basicPitch = width * (int)sizeof(float);
+    m_basicPitch = basicPitch;
     m_basicU8Pitch = ALIGN(width, 4);
     return RGY_ERR_NONE;
 }
@@ -601,11 +604,12 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureRingBuffers(int planeIdx, int width, int hei
     const int bit_depth = RGY_CSP_BIT_DEPTH[prm->frameOut.csp];
     const int bytes_per_sample = (bit_depth > 8) ? 2 : 1;
     const int noisy_pitch = width * bytes_per_sample;
-    const int basic_pitch = width * (int)sizeof(float);
     const int basic_u8_pitch = ALIGN(width, 4);
     const RGYOpenCLDevice device(m_cl->queue().devid());
     const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
     const bool needBasicU8 = (bit_depth == 8) && (hasPackedDot || prm->bm3d.group_size > BM3D_MAX_GROUP_SIZE_BASIC);
+    const bool useBasicFp16 = needBasicU8 && device.checkExtension("cl_khr_fp16");
+    const int basic_pitch = useBasicFp16 ? (ALIGN(width, 2) * (int)sizeof(uint16_t)) : (width * (int)sizeof(float));
 
     if (m_pastNoisyRing[planeIdx] && m_pastBasicRing[planeIdx]
         && (!needBasicU8 || m_pastBasicU8Ring[planeIdx])
@@ -818,6 +822,7 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         options += strsprintf(" -D BM3D_HAS_INTEL_REQD_SG=%d", device.checkExtension("cl_intel_required_subgroup_size") ? 1 : 0);
         const bool useFp16 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && device.checkExtension("cl_khr_fp16");
         options += strsprintf(" -D BM3D_USE_FP16=%d", useFp16 ? 1 : 0);
+        options += strsprintf(" -D BM3D_BASIC_FP16=%d", (useFp16 && useBasicU8) ? 1 : 0);
         const bool hasFloatAtomics = device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics");
         options += strsprintf(" -D BM3D_INT_ATOMIC=%d", useIntAtomic ? 1 : 0);
         if (hasFloatAtomics) {

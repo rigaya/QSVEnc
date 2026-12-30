@@ -40,6 +40,9 @@
 #ifndef BM3D_USE_FP16
 #define BM3D_USE_FP16 0
 #endif
+#ifndef BM3D_BASIC_FP16
+#define BM3D_BASIC_FP16 0
+#endif
 #if BM3D_USE_FP16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 typedef half  FType;
@@ -48,6 +51,8 @@ typedef half8 FType8;
 #define FSCALE_IN  ((half)0.125f)
 #define FSCALE_OUT 8.0f
 #define FSCALE_IN_F 0.125f
+#define FSCALE_H2_IN   ((half)0.015625f)
+#define FSCALE_H2_IN_F 0.015625f
 #else
 typedef float  FType;
 typedef float8 FType8;
@@ -195,32 +200,35 @@ static inline void idct8_row_h2(half2 v[8]) {
     v[7] = w[0] - w[7];
 }
 
-static inline void haar8_h2(half2 x[8], half2 y[8]) {
+// 非正規化8点Haar変換(乗算0回)。出力は正規化版比で 2*sqrt(2) 倍。
+static inline void haar8_h2_unnorm(half2 x[8], half2 y[8]) {
     int k = 8;
+    #pragma unroll
     for (int j = 0; j < 3; j++) {
         int k2 = k;
         k >>= 1;
+        #pragma unroll
         for (int i = 0; i < k; i++) {
             int i2 = i << 1;
-            int i21 = i2 + 1;
-            y[i]     = (x[i2] + x[i21]) * (half)HAAR_INV_SQRT2;
-            y[i + k] = (x[i2] - x[i21]) * (half)HAAR_INV_SQRT2;
+            y[i]     = x[i2] + x[i2 + 1];
+            y[i + k] = x[i2] - x[i2 + 1];
         }
+        #pragma unroll
         for (int i = 0; i < k2; i++) x[i] = y[i];
     }
 }
 
-static inline void ihaar8_h2(half2 x[8], half2 y[8]) {
-    int k = 1;
-    for (int j = 0; j < 3; j++) {
-        for (int i = 0; i < k; i++) {
-            int i2 = i << 1;
-            int ik = i + k;
-            y[i2]     = (x[i] + x[ik]) * (half)HAAR_INV_SQRT2;
-            y[i2 + 1] = (x[i] - x[ik]) * (half)HAAR_INV_SQRT2;
-        }
-        k <<= 1;
-        for (int i = 0; i < k; i++) x[i] = y[i];
+// 非正規化8点逆Haar変換(乗算0回)。
+// 各解像度帯の正規化係数(1/8, 1/4, 1/2)と逆2D DCT正規化(1/8)はフィルタ段の重みに統合済み。
+static inline void ihaar8_h2_unnorm(half2 x[8], half2 y[8]) {
+    y[0] = x[0] + x[1];
+    y[1] = x[0] - x[1];
+    x[0] = y[0] + x[2]; x[1] = y[0] - x[2];
+    x[2] = y[1] + x[3]; x[3] = y[1] - x[3];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        y[i * 2]     = x[i] + x[i + 4];
+        y[i * 2 + 1] = x[i] - x[i + 4];
     }
 }
 #endif
@@ -424,7 +432,11 @@ __kernel void kernel_bm3d_normalize(
 // precision so the Wiener step's block-matching and shrinkage have
 // the cleanest possible reference).
 __kernel void kernel_bm3d_normalize_f32(
+#if BM3D_BASIC_FP16
+    __global half *dst, const int dstPitch,
+#else
     __global float *dst, const int dstPitch,
+#endif
 #if BM3D_BASIC_U8
     __global uchar *dst_u8, const int dstU8Pitch,
 #endif
@@ -453,7 +465,6 @@ __kernel void kernel_bm3d_normalize_f32(
     acc_row[x] = 0.0f;
 #endif
 
-    __global float *dst_row = (__global float *)((__global char *)dst + y * dstPitch);
     float val;
     if (w <= 0.0f) {
         const __global Type *src_row = (const __global Type *)(src + y * srcPitch);
@@ -465,7 +476,13 @@ __kernel void kernel_bm3d_normalize_f32(
         val = acc_val / w;
 #endif
     }
+#if BM3D_BASIC_FP16
+    __global half *dst_row = (__global half *)((__global char *)dst + y * dstPitch);
+    dst_row[x] = (half)(val * FSCALE_H2_IN_F);
+#else
+    __global float *dst_row = (__global float *)((__global char *)dst + y * dstPitch);
     dst_row[x] = val;
+#endif
 #if BM3D_BASIC_U8
     dst_u8[y * dstU8Pitch + x] = (uchar)(clamp(val, 0.0f, 255.0f) + 0.5f);
 #endif
@@ -1649,6 +1666,7 @@ static inline void filter_group(
 #if BM3D_USE_FP16
 #define STACK_SIZE_H2(count) (((count) + 7) / 8 * 4 * BLOCK_SIZE_SQ)
 
+// 順変換の1/8正規化はロード時の1/64スケールに、逆変換の1/8正規化はihaar8_h2_scaledに吸収済みのため乗算不要。
 static inline void transform_tile_h2(__local half2 *tile, half2 v[8], int n, int line, int inverse, int valid) {
     if (valid) {
         if (inverse) idct8_row_h2(v);
@@ -1662,8 +1680,6 @@ static inline void transform_tile_h2(__local half2 *tile, half2 v[8], int n, int
         for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, i, line)];
         if (inverse) idct8_row_h2(v);
         else dct8_row_h2(v);
-        #pragma unroll
-        for (int i = 0; i < 8; i++) v[i] *= (half)DCT_NORM_2D;
     }
     if (!inverse) {
         #pragma unroll
@@ -1672,33 +1688,26 @@ static inline void transform_tile_h2(__local half2 *tile, half2 v[8], int n, int
     }
 }
 
-static inline void load_block_row_h(
+// noiseとguideの読込を分離し、transform_tile_h2(noise)実行中にguideがライブレジスタを圧迫するのを防ぐ。
+static inline half8 load_block_row_noise_h(
     const __global uchar *src, int srcPitch,
-    const __global float *basic, int basicPitch,
 #if TEMPORAL
     const __global uchar *noisy_ring, int noisy_ring_pitch, int noisy_ring_slot_stride,
-    const __global float *basic_ring, int basic_ring_pitch, int basic_ring_slot_stride,
     int ring_cursor, int ring_radius, const __global uchar *similar_frame_idx,
 #endif
     int W, int H, int rx, int ry, int line, int idx,
-    const __global short *similar_coords, int wiener,
-    half8 *out_noise, half8 *out_clean) {
+    const __global short *similar_coords) {
 
     const int x = rx + similar_coords[2 * idx];
     const int y = ry + similar_coords[2 * idx + 1] + line;
     const __global uchar *input = src;
-    const __global float *guide = basic;
-    int pitch = srcPitch, guidePitch = basicPitch;
+    int pitch = srcPitch;
 #if TEMPORAL
     const int back = similar_frame_idx[idx];
     if (back > 0) {
         const int slot = (ring_cursor + ring_radius - back) % ring_radius;
         input = noisy_ring + slot * noisy_ring_slot_stride;
         pitch = noisy_ring_pitch;
-        if (wiener) {
-            guide = (const __global float *)((const __global uchar *)basic_ring + slot * basic_ring_slot_stride);
-            guidePitch = basic_ring_pitch;
-        }
     }
 #endif
 #if bit_depth == 8 && defined(__ENDIAN_LITTLE__)
@@ -1708,22 +1717,74 @@ static inline void load_block_row_h(
         const uint3 p = vload3(0, (const __global uint *)(input + py * pitch + left));
         const int bits = 8 * (x & 3);
         const uint2 data = bits ? (p.xy >> bits) | (p.yz << (32 - bits)) : p.xy;
-        *out_noise = convert_half8(as_uchar8(data)) * FSCALE_IN;
-        if (wiener) {
-            const __global uchar *row = (const __global uchar *)guide + py * guidePitch;
-            *out_clean = convert_half8(vload8(0, (const __global float *)row + x) * FSCALE_IN_F);
-        }
-        return;
+        return convert_half8(as_uchar8(data)) * FSCALE_H2_IN;
     }
 #endif
-    half tmp_n[8], tmp_c[8];
+    half tmp[8];
     #pragma unroll
     for (int i = 0; i < 8; i++) {
-        tmp_n[i] = (half)(read_pixel(input, pitch, x + i, y, W, H) * FSCALE_IN_F);
-        if (wiener) tmp_c[i] = (half)(read_pixel_f32(guide, guidePitch, x + i, y, W, H) * FSCALE_IN_F);
+        tmp[i] = (half)(read_pixel(input, pitch, x + i, y, W, H) * FSCALE_H2_IN_F);
     }
-    *out_noise = vload8(0, tmp_n);
-    if (wiener) *out_clean = vload8(0, tmp_c);
+    return vload8(0, tmp);
+}
+
+static inline half8 load_block_row_guide_h(
+#if BM3D_BASIC_FP16
+    const __global half *basic, int basicPitch,
+#if TEMPORAL
+    const __global half *basic_ring, int basic_ring_pitch, int basic_ring_slot_stride,
+    int ring_cursor, int ring_radius, const __global uchar *similar_frame_idx,
+#endif
+#else
+    const __global float *basic, int basicPitch,
+#if TEMPORAL
+    const __global float *basic_ring, int basic_ring_pitch, int basic_ring_slot_stride,
+    int ring_cursor, int ring_radius, const __global uchar *similar_frame_idx,
+#endif
+#endif
+    int W, int H, int rx, int ry, int line, int idx,
+    const __global short *similar_coords) {
+
+    const int x = rx + similar_coords[2 * idx];
+    const int y = ry + similar_coords[2 * idx + 1] + line;
+#if BM3D_BASIC_FP16
+    const __global half *guide = basic;
+#else
+    const __global float *guide = basic;
+#endif
+    int guidePitch = basicPitch;
+#if TEMPORAL
+    const int back = similar_frame_idx[idx];
+    if (back > 0) {
+        const int slot = (ring_cursor + ring_radius - back) % ring_radius;
+#if BM3D_BASIC_FP16
+        guide = (const __global half *)((const __global uchar *)basic_ring + slot * basic_ring_slot_stride);
+#else
+        guide = (const __global float *)((const __global uchar *)basic_ring + slot * basic_ring_slot_stride);
+#endif
+        guidePitch = basic_ring_pitch;
+    }
+#endif
+    const int py = clamp(y, 0, H - 1);
+    const __global uchar *row = (const __global uchar *)guide + py * guidePitch;
+    if (x >= 0 && x + 7 < W) {
+#if BM3D_BASIC_FP16
+        return vload8(0, (const __global half *)row + x);
+#else
+        return convert_half8(vload8(0, (const __global float *)row + x) * FSCALE_H2_IN_F);
+#endif
+    }
+    half tmp[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int px = clamp(x + i, 0, W - 1);
+#if BM3D_BASIC_FP16
+        tmp[i] = ((const __global half *)row)[px];
+#else
+        tmp[i] = (half)(((const __global float *)row)[px] * FSCALE_H2_IN_F);
+#endif
+    }
+    return vload8(0, tmp);
 }
 
 static inline void scatter_block_col_h(
@@ -1786,10 +1847,18 @@ static inline void scatter_block_col_h(
 
 static inline void filter_group_h2(
     const __global uchar *src, int srcPitch,
+#if BM3D_BASIC_FP16
+    const __global half *basic, int basicPitch,
+#else
     const __global float *basic, int basicPitch,
+#endif
 #if TEMPORAL
     const __global uchar *noisy_ring, int noisy_ring_pitch, int noisy_ring_slot_stride,
+#if BM3D_BASIC_FP16
+    const __global half *basic_ring, int basic_ring_pitch, int basic_ring_slot_stride,
+#else
     const __global float *basic_ring, int basic_ring_pitch, int basic_ring_slot_stride,
+#endif
     int ring_cursor, int ring_radius, const __global uchar *similar_frame_idx,
 #endif
     int W, int H, const __global short *similar_coords,
@@ -1807,8 +1876,8 @@ static inline void filter_group_h2(
     const int line = get_local_id(0);
     const int n = get_local_id(1); // 0..3
     const float sigma_sq = sigma_scaled * sigma_scaled;
-    const float sigma_sq_scaled = sigma_sq * (FSCALE_IN_F * FSCALE_IN_F);
-    const half tau_scaled = (half)(tau_1d * FSCALE_IN_F);
+    const float sigma_sq_base = sigma_sq * (FSCALE_IN_F * FSCALE_IN_F);
+    const float tau_base = tau_1d * FSCALE_IN_F;
     float sum = 0.0f;
 
     half8 first_x, first_y, second_x, second_y;
@@ -1817,24 +1886,21 @@ static inline void filter_group_h2(
         const int valid0 = (offset + n) < count;
         const int valid1 = (offset + n + 4) < count;
         half8 n0 = (half8)((half)0.0f), n1 = (half8)((half)0.0f);
-        half8 c0 = (half8)((half)0.0f), c1 = (half8)((half)0.0f);
         if (valid0) {
-            load_block_row_h(src, srcPitch, basic, basicPitch,
+            n0 = load_block_row_noise_h(src, srcPitch,
 #if TEMPORAL
                 noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride,
-                basic_ring, basic_ring_pitch, basic_ring_slot_stride,
                 ring_cursor, ring_radius, similar_frame_idx,
 #endif
-                W, H, rx, ry, line, base + offset + n, similar_coords, wiener, &n0, &c0);
+                W, H, rx, ry, line, base + offset + n, similar_coords);
         }
         if (valid1) {
-            load_block_row_h(src, srcPitch, basic, basicPitch,
+            n1 = load_block_row_noise_h(src, srcPitch,
 #if TEMPORAL
                 noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride,
-                basic_ring, basic_ring_pitch, basic_ring_slot_stride,
                 ring_cursor, ring_radius, similar_frame_idx,
 #endif
-                W, H, rx, ry, line, base + offset + n + 4, similar_coords, wiener, &n1, &c1);
+                W, H, rx, ry, line, base + offset + n + 4, similar_coords);
         }
         half2 noise[8];
         noise[0] = (half2)(n0.s0, n1.s0); noise[1] = (half2)(n0.s1, n1.s1);
@@ -1851,8 +1917,28 @@ static inline void filter_group_h2(
             noise[k]     = (half2)(a.x, b.x);
             noise[k + 4] = (half2)(a.y, b.y);
         }
-        half2 clean[8];
+        half2 coeff[8];
+        haar8_h2_unnorm(noise, coeff);
         if (wiener) {
+            // noiseの係数取得とHaar完了後にguideをロードすることで、ライブレジスタ消費を抑える。
+            half8 c0 = (half8)((half)0.0f), c1 = (half8)((half)0.0f);
+            if (valid0) {
+                c0 = load_block_row_guide_h(basic, basicPitch,
+#if TEMPORAL
+                    basic_ring, basic_ring_pitch, basic_ring_slot_stride,
+                    ring_cursor, ring_radius, similar_frame_idx,
+#endif
+                    W, H, rx, ry, line, base + offset + n, similar_coords);
+            }
+            if (valid1) {
+                c1 = load_block_row_guide_h(basic, basicPitch,
+#if TEMPORAL
+                    basic_ring, basic_ring_pitch, basic_ring_slot_stride,
+                    ring_cursor, ring_radius, similar_frame_idx,
+#endif
+                    W, H, rx, ry, line, base + offset + n + 4, similar_coords);
+            }
+            half2 clean[8];
             clean[0] = (half2)(c0.s0, c1.s0); clean[1] = (half2)(c0.s1, c1.s1);
             clean[2] = (half2)(c0.s2, c1.s2); clean[3] = (half2)(c0.s3, c1.s3);
             clean[4] = (half2)(c0.s4, c1.s4); clean[5] = (half2)(c0.s5, c1.s5);
@@ -1866,30 +1952,36 @@ static inline void filter_group_h2(
                 clean[k]     = (half2)(a.x, b.x);
                 clean[k + 4] = (half2)(a.y, b.y);
             }
-        }
-        half2 coeff[8], guide_coeff[8];
-        haar8_h2(noise, coeff);
-        if (wiener) haar8_h2(clean, guide_coeff);
-        #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            if (wiener) {
+            half2 guide_coeff[8];
+            haar8_h2_unnorm(clean, guide_coeff);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                // 非正規化Haarの帯域別倍率: i<2は8倍, i<4は4倍, i>=4は2倍。逆変換+IDCT正規化(1/8)も同時に掛ける。
+                const float sig_i = (i < 2) ? (sigma_sq_base * 8.0f) : ((i < 4) ? (sigma_sq_base * 4.0f) : (sigma_sq_base * 2.0f));
+                const float inv_s = (i < 2) ? 0.015625f : ((i < 4) ? 0.03125f : 0.0625f);
                 const float gx = (float)guide_coeff[i].x;
                 const float gy = (float)guide_coeff[i].y;
                 const float b2x = gx * gx;
                 const float b2y = gy * gy;
-                const float wx_i = b2x * (1.0f / (b2x + sigma_sq_scaled));
-                const float wy_i = b2y * (1.0f / (b2y + sigma_sq_scaled));
+                const float wx_i = b2x * (1.0f / (b2x + sig_i));
+                const float wy_i = b2y * (1.0f / (b2y + sig_i));
                 sum += wx_i * wx_i + wy_i * wy_i;
-                coeff[i] = (half2)((half)((float)coeff[i].x * wx_i), (half)((float)coeff[i].y * wy_i));
-            } else {
+                coeff[i] = (half2)((half)((float)coeff[i].x * (wx_i * inv_s)), (half)((float)coeff[i].y * (wy_i * inv_s)));
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const half tau_i = (i < 2) ? (half)(tau_base * 2.8284271247461903f)
+                                 : ((i < 4) ? (half)(tau_base * 2.0f) : (half)(tau_base * 1.4142135623730951f));
+                const half inv_s = (i < 2) ? (half)0.015625f : ((i < 4) ? (half)0.03125f : (half)0.0625f);
                 half cx = coeff[i].x;
                 half cy = coeff[i].y;
-                if (fabs(cx) <= tau_scaled) cx = (half)0.0f; else sum += 1.0f;
-                if (fabs(cy) <= tau_scaled) cy = (half)0.0f; else sum += 1.0f;
+                if (fabs(cx) <= tau_i) cx = (half)0.0f; else { sum += 1.0f; cx *= inv_s; }
+                if (fabs(cy) <= tau_i) cy = (half)0.0f; else { sum += 1.0f; cy *= inv_s; }
                 coeff[i] = (half2)(cx, cy);
             }
         }
-        ihaar8_h2(coeff, noise);
+        ihaar8_h2_unnorm(coeff, noise);
         if (group_size > 16 && offset + 16 < count) {
             const half8 sx = (half8)(noise[0].x, noise[1].x, noise[2].x, noise[3].x,
                                      noise[4].x, noise[5].x, noise[6].x, noise[7].x);
@@ -2063,11 +2155,20 @@ __kernel void kernel_bm3d_wiener(
     const __global uchar *noisy_ring, const int noisy_ring_pitch,
     const int noisy_ring_slot_stride,
 #endif
+#if BM3D_BASIC_FP16
+    const __global half *basic, const int basicPitch,
+#if TEMPORAL
+    const __global half *basic_ring, const int basic_ring_pitch,
+    const int basic_ring_slot_stride,
+    const int ring_cursor, const int ring_radius,
+#endif
+#else
     const __global float *basic, const int basicPitch,
 #if TEMPORAL
     const __global float *basic_ring, const int basic_ring_pitch,
     const int basic_ring_slot_stride,
     const int ring_cursor, const int ring_radius,
+#endif
 #endif
     const int W, const int H,
     const __global short *similar_coords,
