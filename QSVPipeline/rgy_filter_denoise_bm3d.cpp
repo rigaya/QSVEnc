@@ -37,8 +37,21 @@ static const int BM3D_BLOCK_SIZE = 8;
 static const int BM3D_MAX_GROUP_SIZE_BASIC = 16;
 static const int BM3D_MAX_GROUP_SIZE_WIENER = 32;
 
-// 密な空間探索ではブロックごとに重みを集約する。負の座標を含め、幅と高さに1ブロック分の余白を取る。
-static int bm3dWeightPadding(const VppDenoiseBm3d& prm) {
+static bool bm3dUseIntAtomic(const RGYOpenCLDevice& device) {
+    const auto devInfo = device.info();
+    const bool hasFloatAtomics = device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics");
+    // Intel Gen9/Gen11 (IP < 12) ではcl_ext_float_atomicsがCASループへ展開されて極端に重いため、
+    // 固定小数点int32のHW atomic_addを使用する。
+    const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
+    return !hasFloatAtomics || isIntelGen11OrOlder;
+}
+
+// FP32アトミック環境(Xe以降)では全モードでブロック単位重み集約を行いweight_mapのatomicを1/64化。
+// 整数アトミック環境(Gen9等)はint32 atomicが十分高速なため密な探索(group_size>16かつblock_step<=4)のみ適用する。
+static int bm3dWeightPadding(const VppDenoiseBm3d& prm, bool useIntAtomic) {
+    if (!useIntAtomic) {
+        return BM3D_BLOCK_SIZE;
+    }
     return prm.group_size > BM3D_MAX_GROUP_SIZE_BASIC && prm.block_step <= BM3D_BLOCK_SIZE / 2 ? BM3D_BLOCK_SIZE : 0;
 }
 
@@ -53,8 +66,8 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     // so the second pass can overwrite without resizing.
     const int group_size = std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_WIENER);
 
-    const int weightPad = bm3dWeightPadding(prm->bm3d);
     const RGYOpenCLDevice device(m_cl->queue().devid());
+    const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(device));
     const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
     const bool needBasicU8 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && (hasPackedDot || group_size > BM3D_MAX_GROUP_SIZE_BASIC);
     const bool sameLayout = block_step == m_scratchBlockStep && group_size == m_scratchGroupSize;
@@ -175,11 +188,13 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
         return RGY_ERR_NONE;
     };
 
+    const size_t weightBytes = (size_t)m_wmapPitch * (size_t)(H + bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid()))));
+
     // === Step 1: Basic estimate (temporal hard-threshold). ===
 
     sts = zeroFloatBuffer(m_bufAccumulator.get(), (size_t)m_accPitch  * (size_t)H, _T("accumulator (basic t)"));
     if (sts != RGY_ERR_NONE) return sts;
-    sts = zeroFloatBuffer(m_bufWeightMap.get(),   (size_t)m_wmapPitch * (size_t)H, _T("weight_map (basic t)"));
+    sts = zeroFloatBuffer(m_bufWeightMap.get(),   weightBytes, _T("weight_map (basic t)"));
     if (sts != RGY_ERR_NONE) return sts;
 
     // 1.1 Temporal block-match (noisy current + noisy ring).
@@ -255,7 +270,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
 
     sts = zeroFloatBuffer(m_bufAccumulator.get(), (size_t)m_accPitch  * (size_t)H, _T("accumulator (wiener t)"));
     if (sts != RGY_ERR_NONE) return sts;
-    sts = zeroFloatBuffer(m_bufWeightMap.get(),   (size_t)m_wmapPitch * (size_t)H, _T("weight_map (wiener t)"));
+    sts = zeroFloatBuffer(m_bufWeightMap.get(),   weightBytes, _T("weight_map (wiener t)"));
     if (sts != RGY_ERR_NONE) return sts;
 
     const float dist_threshold_basic = (float)dist_threshold / 6.25f;
@@ -386,7 +401,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
         return RGY_ERR_NONE;
     };
 
-    const size_t weightBytes = (size_t)m_wmapPitch * (H + bm3dWeightPadding(prm->bm3d));
+    const size_t weightBytes = (size_t)m_wmapPitch * (H + bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid()))));
 
     // === Step 1: Basic estimate (hard-threshold collaborative filter). ===
 
@@ -737,19 +752,21 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
     const bool useMatchSlm = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8
         && prm->bm3d.bm_range <= 12
         && (cur_block_step == 4 || cur_block_step == 8));
+    const RGYOpenCLDevice device(m_cl->queue().devid());
+    const bool useIntAtomic = bm3dUseIntAtomic(device);
     if (!m_bm3d.get()
         || !prmPrev
         || RGY_CSP_BIT_DEPTH[prmPrev->frameOut.csp] != RGY_CSP_BIT_DEPTH[pParam->frameOut.csp]
         || prmPrev->bm3d.group_size != prm->bm3d.group_size
         || prmPrev->bm3d.block_step != prm->bm3d.block_step
         || prmPrev->bm3d.bm_range != prm->bm3d.bm_range
-        || bm3dWeightPadding(prmPrev->bm3d) != bm3dWeightPadding(prm->bm3d)
+        || bm3dWeightPadding(prmPrev->bm3d, useIntAtomic) != bm3dWeightPadding(prm->bm3d, useIntAtomic)
         || (prmPrev->bm3d.radius > 0) != temporal_build) {
         std::string options = strsprintf("-D Type=%s -D bit_depth=%d -D TEMPORAL=%d -D GROUP_SIZE=%d -D GROUP_SIZE_BASIC=%d",
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp] > 8 ? "ushort" : "uchar",
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp], temporal_build ? 1 : 0,
             prm->bm3d.group_size, std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_BASIC));
-        if (bm3dWeightPadding(prm->bm3d)) {
+        if (bm3dWeightPadding(prm->bm3d, useIntAtomic)) {
             options += " -D BM3D_BLOCK_WEIGHTS=1";
         }
         if (useMatchSub4) {
@@ -765,8 +782,6 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         // Intel Gen9 (HD 630等) のOpenCL 3.0 NEOでは拡張非対応でも
         // __opencl_c_integer_dot_product_input_4x8bit_packed が定義され、
         // バックエンドのdp4a生成でビルド失敗するためホスト側で明示制御する。
-        const RGYOpenCLDevice device(m_cl->queue().devid());
-        const auto devInfo = device.info();
         const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
         options += strsprintf(" -D BM3D_USE_PACKED_DOT=%d", hasPackedDot ? 1 : 0);
         const bool useBasicU8 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8)
@@ -776,10 +791,6 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         const bool useFp16 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && device.checkExtension("cl_khr_fp16");
         options += strsprintf(" -D BM3D_USE_FP16=%d", useFp16 ? 1 : 0);
         const bool hasFloatAtomics = device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics");
-        // Intel Gen9/Gen11 (IP < 12) ではcl_ext_float_atomicsがCASループへ展開されて極端に重いため、
-        // 固定小数点int32のHW atomic_addを使用する。
-        const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
-        const bool useIntAtomic = !hasFloatAtomics || isIntelGen11OrOlder;
         options += strsprintf(" -D BM3D_INT_ATOMIC=%d", useIntAtomic ? 1 : 0);
         if (hasFloatAtomics) {
             options += " -cl-std=CL2.0";
