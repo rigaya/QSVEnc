@@ -1,5 +1,29 @@
 # QSVEnc Release Notes
 
+## 8.42
+
+- Speed up [--vpp-kfm](./QSVEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
+- Fix combing remaining in 60p output of [--vpp-kfm](./QSVEncC_Options.en.md#--vpp-kfm-param1value1param2value2) due to a still-frame detection mismatch.
+- Speed up [--vpp-nnedi](./QSVEncC_Options.en.md#--vpp-nnedi-param1value1param2value2), [--vpp-rtgmc](./QSVEncC_Options.en.md#--vpp-rtgmc-param1value1), and [--vpp-degrain](./QSVEncC_Options.en.md#--vpp-degrain-param1value1).
+- Speed up Spline, Lanczos, and Gauss in [--vpp-resize](./QSVEncC_Options.en.md#--vpp-resize-string).
+- Fix asymmetric interpolation weights when shrinking with bilinear in [--vpp-resize](./QSVEncC_Options.en.md#--vpp-resize-string).
+- Fix lost center-pixel weight when shrinking with Lanczos in [--vpp-resize](./QSVEncC_Options.en.md#--vpp-resize-string).
+- Fix truncation when converting resize results to integer, which prevented Jinc from outputting the maximum value. ( #356 )
+- Fix correction direction and scene-change detection of [--vpp-stab](./QSVEncC_Options.en.md#--vpp-stab-param1value1param2value2), and process from motion estimation to correction on the GPU. ( #357 )
+- Round OpenCL output to the specified bit depth, and align luma and chroma rounding of P010 raw output. ( #358 )
+- Fix [--vpp-bm3d](./QSVEncC_Options.en.md#--vpp-bm3d-param1value1param2value2) rejecting 16-bit internal format. ( #355 )
+- Limit OpenCL plane copy to the valid range after [--crop](./QSVEncC_Options.en.md#--crop-intintintint), preventing writes into the next line. ( #350 )
+- Fix wrong chroma when [--avsw](./QSVEncC_Options.en.md#--avsw-string) is used with left [--crop](./QSVEncC_Options.en.md#--crop-intintintint) and a bit-depth change. ( #351 )
+- Add AVX-512BW color conversion.
+- Fix HDR10+ metadata being lost or shifted with denoise, frame drop, deinterlace, IVTC, and [--vpp-kfm](./QSVEncC_Options.en.md#--vpp-kfm-param1value1param2value2). ( #352 )
+- Support multiple HEVC SEI messages and temporal layers, distinguish HDR10+ from captions, and recognize HDR10+ version 0 on AV1. ( #353 )
+- Limit the timestamp check when copying HDR10+ to [--avhw](./QSVEncC_Options.en.md#--avhw). ( #354 )
+- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( #360 )
+- Synchronize output header and error state across threads, and reflect mux failure during shutdown in the exit code. ( #360 )
+- On Linux, load libvsscript.so if the traditional VapourSynth library name is not found.
+- On Linux, show combined QSV and VA-API device lists by number when auto-selecting.
+- Speed up 1x DoG of [--vpp-anime4k-shader](./QSVEncC_Options.en.md#--vpp-anime4k-shader-param1value1param2value2).
+
 ## 8.41
 
 - Speed up [--vpp-kfm](./QSVEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
