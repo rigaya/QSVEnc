@@ -218,9 +218,11 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
     }
 
     // 1.2 Temporal basic collaborative filter.
+    const bool useFp16Filter = (bit_depth == 8) && RGYOpenCLDevice(m_cl->queue().devid()).checkExtension("cl_khr_fp16");
+    const int filter_ly = useFp16Filter ? 4 : BM3D_BLOCK_SIZE;
     {
-        RGYWorkSize local(8, 8);
-        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * BM3D_BLOCK_SIZE);
+        RGYWorkSize local(BM3D_BLOCK_SIZE, filter_ly);
+        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * filter_ly);
         auto err = m_bm3d.get()->kernel("kernel_bm3d_basic").config(queue, local, global).launch(
             (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
             m_pastNoisyRing[planeIdx]->mem(), noisy_pitch, noisy_slot_stride,
@@ -313,8 +315,8 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
 
     // 2.2 Temporal Wiener collaborative filter.
     {
-        RGYWorkSize local(8, 8);
-        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * BM3D_BLOCK_SIZE);
+        RGYWorkSize local(BM3D_BLOCK_SIZE, filter_ly);
+        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * filter_ly);
         auto err = m_bm3d.get()->kernel("kernel_bm3d_wiener").config(queue, local, global).launch(
             (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
             m_pastNoisyRing[planeIdx]->mem(), noisy_pitch, noisy_slot_stride,
@@ -427,9 +429,11 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
     }
 
     // Step 1.2: hard-threshold collaborative filter + scatter.
+    const bool useFp16Filter = (bit_depth == 8) && RGYOpenCLDevice(m_cl->queue().devid()).checkExtension("cl_khr_fp16");
+    const int filter_ly = useFp16Filter ? 4 : BM3D_BLOCK_SIZE;
     {
-        RGYWorkSize local(8, 8);
-        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * BM3D_BLOCK_SIZE);
+        RGYWorkSize local(BM3D_BLOCK_SIZE, filter_ly);
+        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * filter_ly);
         auto err = m_bm3d.get()->kernel("kernel_bm3d_basic").config(queue, local, global).launch(
             (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0], W, H,
             m_bufSimilarCoords->mem(),
@@ -512,8 +516,8 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
 
     // Step 2.2: Wiener collaborative filter + scatter.
     {
-        RGYWorkSize local(8, 8);
-        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * BM3D_BLOCK_SIZE);
+        RGYWorkSize local(BM3D_BLOCK_SIZE, filter_ly);
+        RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * filter_ly);
         auto err = m_bm3d.get()->kernel("kernel_bm3d_wiener").config(queue, local, global).launch(
             (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
             m_bufBasicEstimate->mem(),   m_basicPitch,

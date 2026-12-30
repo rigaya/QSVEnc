@@ -127,6 +127,102 @@ static inline void atomic_add_global_float(volatile __global float *addr, float 
 #endif
 }
 
+#if BM3D_USE_FP16
+// FP16時は2ブロック/2周波数をhalf2(32bit)にパックしてlocal=(8,4)の32スレッドで並列実行し、
+// SLMアクセス命令数を半減(d16u32->d32)しつつWG並列度とFP16 ALU充填率を高める。
+static inline void dct8_row_h2(half2 v[8]) {
+    half2 s[8], t[2], tmp;
+    s[0] = v[0] + v[7]; s[1] = v[1] + v[6]; s[2] = v[2] + v[5]; s[3] = v[3] + v[4];
+    s[4] = v[3] - v[4]; s[5] = v[2] - v[5]; s[6] = v[1] - v[6]; s[7] = v[0] - v[7];
+    half2 u0 = s[0] + s[3];
+    half2 u1 = s[1] + s[2];
+    half2 u2 = s[1] - s[2];
+    half2 u3 = s[0] - s[3];
+    tmp = (half)DCT_C3A * (s[4] + s[7]);
+    half2 u4 = tmp + (half)(DCT_C3B - DCT_C3A) * s[7];
+    half2 u7 = tmp - (half)(DCT_C3A + DCT_C3B) * s[4];
+    tmp = (half)DCT_C1A * (s[5] + s[6]);
+    half2 u5 = tmp + (half)(DCT_C1B - DCT_C1A) * s[6];
+    half2 u6 = tmp - (half)(DCT_C1A + DCT_C1B) * s[5];
+    v[0] = u0 + u1;
+    v[4] = u0 - u1;
+    tmp = (half)DCT_S2C3A * (u2 + u3);
+    v[2] = tmp + (half)(DCT_S2C3B - DCT_S2C3A) * u3;
+    v[6] = tmp - (half)(DCT_S2C3A + DCT_S2C3B) * u2;
+    t[0] = u4 + u6;
+    t[1] = u5 + u7;
+    v[3] = (u7 - u5) * (half)DCT_SQRT2;
+    v[5] = (u4 - u6) * (half)DCT_SQRT2;
+    v[1] = t[0] + t[1];
+    v[7] = t[1] - t[0];
+}
+
+static inline void idct8_row_h2(half2 v[8]) {
+    half2 r[8], s4[2], tmp;
+    s4[0] = v[1] - v[7];
+    half2 st5 = v[3] * (half)DCT_SQRT2;
+    half2 st6 = v[5] * (half)DCT_SQRT2;
+    s4[1] = v[1] + v[7];
+    r[0] = v[0] + v[4];
+    r[1] = v[0] - v[4];
+    tmp = (half)DCT_S2C3A * (v[2] + v[6]);
+    r[2] = tmp - (half)(DCT_S2C3A + DCT_S2C3B) * v[6];
+    r[3] = tmp + (half)(DCT_S2C3B - DCT_S2C3A) * v[2];
+    r[4] = s4[0] + st6;
+    r[5] = s4[1] - st5;
+    r[6] = s4[0] - st6;
+    r[7] = st5 + s4[1];
+    half2 w[8];
+    w[0] = r[0] + r[3];
+    w[1] = r[1] + r[2];
+    w[2] = r[1] - r[2];
+    w[3] = r[0] - r[3];
+    tmp = (half)DCT_C3A * (r[4] + r[7]);
+    w[4] = tmp - (half)(DCT_C3A + DCT_C3B) * r[7];
+    w[7] = tmp + (half)(DCT_C3B - DCT_C3A) * r[4];
+    tmp = (half)DCT_C1A * (r[5] + r[6]);
+    w[5] = tmp - (half)(DCT_C1A + DCT_C1B) * r[6];
+    w[6] = tmp + (half)(DCT_C1B - DCT_C1A) * r[5];
+    v[0] = w[0] + w[7];
+    v[1] = w[1] + w[6];
+    v[2] = w[2] + w[5];
+    v[3] = w[3] + w[4];
+    v[4] = w[3] - w[4];
+    v[5] = w[2] - w[5];
+    v[6] = w[1] - w[6];
+    v[7] = w[0] - w[7];
+}
+
+static inline void haar8_h2(half2 x[8], half2 y[8]) {
+    int k = 8;
+    for (int j = 0; j < 3; j++) {
+        int k2 = k;
+        k >>= 1;
+        for (int i = 0; i < k; i++) {
+            int i2 = i << 1;
+            int i21 = i2 + 1;
+            y[i]     = (x[i2] + x[i21]) * (half)HAAR_INV_SQRT2;
+            y[i + k] = (x[i2] - x[i21]) * (half)HAAR_INV_SQRT2;
+        }
+        for (int i = 0; i < k2; i++) x[i] = y[i];
+    }
+}
+
+static inline void ihaar8_h2(half2 x[8], half2 y[8]) {
+    int k = 1;
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < k; i++) {
+            int i2 = i << 1;
+            int ik = i + k;
+            y[i2]     = (x[i] + x[ik]) * (half)HAAR_INV_SQRT2;
+            y[i2 + 1] = (x[i] - x[ik]) * (half)HAAR_INV_SQRT2;
+        }
+        k <<= 1;
+        for (int i = 0; i < k; i++) x[i] = y[i];
+    }
+}
+#endif
+
 // 8-point DCT-II (in-place via temporaries). Normalised at the end.
 static inline void dct8_row(FType v[8]) {
     FType s[8], t[2], tmp;
@@ -1499,6 +1595,374 @@ static inline void filter_group(
     }
 }
 
+#if BM3D_USE_FP16
+#define STACK_SIZE_H2(count) (((count) + 7) / 8 * 4 * BLOCK_SIZE_SQ)
+
+static inline void transform_tile_h2(__local half2 *tile, half2 v[8], int n, int line, int inverse, int valid) {
+    if (valid) {
+        if (inverse) idct8_row_h2(v);
+        else dct8_row_h2(v);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) tile[tile_index(n, line, i)] = v[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (valid) {
+        #pragma unroll
+        for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, i, line)];
+        if (inverse) idct8_row_h2(v);
+        else dct8_row_h2(v);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) v[i] *= (half)DCT_NORM_2D;
+    }
+    if (!inverse) {
+        #pragma unroll
+        for (int i = 0; i < 8; i++) tile[tile_index(n, i, line)] = v[i];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+static inline void load_block_row_h(
+    const __global uchar *src, int srcPitch,
+    const __global float *basic, int basicPitch,
+#if TEMPORAL
+    const __global uchar *noisy_ring, int noisy_ring_pitch, int noisy_ring_slot_stride,
+    const __global float *basic_ring, int basic_ring_pitch, int basic_ring_slot_stride,
+    int ring_cursor, int ring_radius, const __global uchar *similar_frame_idx,
+#endif
+    int W, int H, int rx, int ry, int line, int idx,
+    const __global short *similar_coords, int wiener,
+    half8 *out_noise, half8 *out_clean) {
+
+    const int x = rx + similar_coords[2 * idx];
+    const int y = ry + similar_coords[2 * idx + 1] + line;
+    const __global uchar *input = src;
+    const __global float *guide = basic;
+    int pitch = srcPitch, guidePitch = basicPitch;
+#if TEMPORAL
+    const int back = similar_frame_idx[idx];
+    if (back > 0) {
+        const int slot = (ring_cursor + ring_radius - back) % ring_radius;
+        input = noisy_ring + slot * noisy_ring_slot_stride;
+        pitch = noisy_ring_pitch;
+        if (wiener) {
+            guide = (const __global float *)((const __global uchar *)basic_ring + slot * basic_ring_slot_stride);
+            guidePitch = basic_ring_pitch;
+        }
+    }
+#endif
+#if bit_depth == 8 && defined(__ENDIAN_LITTLE__)
+    const int left = x & ~3;
+    if ((pitch & 3) == 0 && left >= 0 && left + 11 < W) {
+        const int py = clamp(y, 0, H - 1);
+        const uint3 p = vload3(0, (const __global uint *)(input + py * pitch + left));
+        const int bits = 8 * (x & 3);
+        const uint2 data = bits ? (p.xy >> bits) | (p.yz << (32 - bits)) : p.xy;
+        *out_noise = convert_half8(as_uchar8(data)) * FSCALE_IN;
+        if (wiener) {
+            const __global uchar *row = (const __global uchar *)guide + py * guidePitch;
+            *out_clean = convert_half8(vload8(0, (const __global float *)row + x) * FSCALE_IN_F);
+        }
+        return;
+    }
+#endif
+    half tmp_n[8], tmp_c[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        tmp_n[i] = (half)(read_pixel(input, pitch, x + i, y, W, H) * FSCALE_IN_F);
+        if (wiener) tmp_c[i] = (half)(read_pixel_f32(guide, guidePitch, x + i, y, W, H) * FSCALE_IN_F);
+    }
+    *out_noise = vload8(0, tmp_n);
+    if (wiener) *out_clean = vload8(0, tmp_c);
+}
+
+static inline void scatter_block_col_h(
+    const half v[8], int rx, int ry, int line, int idx, int W, int H,
+    const __global short *similar_coords,
+    __global float *accumulator, int accPitch,
+    __global float *weight_map, int wmapPitch,
+#if BM3D_INT_ATOMIC
+    float4 window_acc,
+#if !BM3D_BLOCK_WEIGHTS
+    float4 window_wmap
+#else
+    int wx_int
+#endif
+#else
+    float4 window,
+#if !BM3D_BLOCK_WEIGHTS
+    float4 window_w
+#else
+    float wx
+#endif
+#endif
+) {
+    const int x = rx + similar_coords[2 * idx] + line;
+    const int y = ry + similar_coords[2 * idx + 1];
+#if BM3D_BLOCK_WEIGHTS
+    if (line == 0 && x >= -7 && x < W && y >= -7 && y < H) {
+#if BM3D_INT_ATOMIC
+        __global int *row = (__global int *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
+        atomic_add((volatile __global int *)&row[x + 7], wx_int);
+#else
+        __global float *row = (__global float *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
+        atomic_add_global_float(&row[x + 7], wx);
+#endif
+    }
+#endif
+    if (x < 0 || x >= W) return;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int py = y + i;
+        if (py < 0 || py >= H) continue;
+        const int ii = min(i, 7 - i);
+#if BM3D_INT_ATOMIC
+        __global int *acc_row = (__global int *)((__global uchar *)accumulator + py * accPitch);
+        atomic_add((volatile __global int *)&acc_row[x], (int)rint((float)v[i] * window_acc[ii]));
+#if !BM3D_BLOCK_WEIGHTS
+        __global int *wmap_row = (__global int *)((__global uchar *)weight_map + py * wmapPitch);
+        atomic_add((volatile __global int *)&wmap_row[x], (int)rint(window_wmap[ii]));
+#endif
+#else
+        __global float *acc_row = (__global float *)((__global uchar *)accumulator + py * accPitch);
+        atomic_add_global_float(&acc_row[x], (float)v[i] * window[ii]);
+#if !BM3D_BLOCK_WEIGHTS
+        __global float *wmap_row = (__global float *)((__global uchar *)weight_map + py * wmapPitch);
+        atomic_add_global_float(&wmap_row[x], window_w[ii]);
+#endif
+#endif
+    }
+}
+
+static inline void filter_group_h2(
+    const __global uchar *src, int srcPitch,
+    const __global float *basic, int basicPitch,
+#if TEMPORAL
+    const __global uchar *noisy_ring, int noisy_ring_pitch, int noisy_ring_slot_stride,
+    const __global float *basic_ring, int basic_ring_pitch, int basic_ring_slot_stride,
+    int ring_cursor, int ring_radius, const __global uchar *similar_frame_idx,
+#endif
+    int W, int H, const __global short *similar_coords,
+    const __global uchar *block_counts, __global float *accumulator, int accPitch,
+    __global float *weight_map, int wmapPitch, int block_step, int group_size,
+    float sigma_scaled, float tau_1d, int wiener,
+    __local half2 *stack, __local half2 *restore_tile, __local float *weights) {
+
+    const int rx = get_group_id(0) * block_step;
+    const int ry = get_group_id(1) * block_step;
+    const int ref_id = get_group_id(1) * get_num_groups(0) + get_group_id(0);
+    const int count = block_counts[ref_id];
+    if (count == 0) return;
+    const int base = ref_id * group_size;
+    const int line = get_local_id(0);
+    const int n = get_local_id(1); // 0..3
+    const float sigma_sq = sigma_scaled * sigma_scaled;
+    const float sigma_sq_scaled = sigma_sq * (FSCALE_IN_F * FSCALE_IN_F);
+    const half tau_scaled = (half)(tau_1d * FSCALE_IN_F);
+    float sum = 0.0f;
+
+    half8 first_x, first_y, second_x, second_y;
+    for (int offset = 0; offset < count; offset += 8) {
+        __local half2 *tile = stack + ((offset >> 3) & 1) * (4 * BLOCK_SIZE_SQ);
+        const int valid0 = (offset + n) < count;
+        const int valid1 = (offset + n + 4) < count;
+        half8 n0 = (half8)((half)0.0f), n1 = (half8)((half)0.0f);
+        half8 c0 = (half8)((half)0.0f), c1 = (half8)((half)0.0f);
+        if (valid0) {
+            load_block_row_h(src, srcPitch, basic, basicPitch,
+#if TEMPORAL
+                noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride,
+                basic_ring, basic_ring_pitch, basic_ring_slot_stride,
+                ring_cursor, ring_radius, similar_frame_idx,
+#endif
+                W, H, rx, ry, line, base + offset + n, similar_coords, wiener, &n0, &c0);
+        }
+        if (valid1) {
+            load_block_row_h(src, srcPitch, basic, basicPitch,
+#if TEMPORAL
+                noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride,
+                basic_ring, basic_ring_pitch, basic_ring_slot_stride,
+                ring_cursor, ring_radius, similar_frame_idx,
+#endif
+                W, H, rx, ry, line, base + offset + n + 4, similar_coords, wiener, &n1, &c1);
+        }
+        half2 noise[8];
+        noise[0] = (half2)(n0.s0, n1.s0); noise[1] = (half2)(n0.s1, n1.s1);
+        noise[2] = (half2)(n0.s2, n1.s2); noise[3] = (half2)(n0.s3, n1.s3);
+        noise[4] = (half2)(n0.s4, n1.s4); noise[5] = (half2)(n0.s5, n1.s5);
+        noise[6] = (half2)(n0.s6, n1.s6); noise[7] = (half2)(n0.s7, n1.s7);
+
+        transform_tile_h2(tile, noise, n, line, 0, valid0 || valid1);
+        // 2周波数(y=n と y=n+4)の8ブロック分を4回のhalf2ペア読込(計8回のd32)で一括取得
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const half2 a = tile[tile_index(k, n, line)];
+            const half2 b = tile[tile_index(k, n + 4, line)];
+            noise[k]     = (half2)(a.x, b.x);
+            noise[k + 4] = (half2)(a.y, b.y);
+        }
+        half2 clean[8];
+        if (wiener) {
+            clean[0] = (half2)(c0.s0, c1.s0); clean[1] = (half2)(c0.s1, c1.s1);
+            clean[2] = (half2)(c0.s2, c1.s2); clean[3] = (half2)(c0.s3, c1.s3);
+            clean[4] = (half2)(c0.s4, c1.s4); clean[5] = (half2)(c0.s5, c1.s5);
+            clean[6] = (half2)(c0.s6, c1.s6); clean[7] = (half2)(c0.s7, c1.s7);
+            barrier(CLK_LOCAL_MEM_FENCE);
+            transform_tile_h2(tile, clean, n, line, 0, valid0 || valid1);
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const half2 a = tile[tile_index(k, n, line)];
+                const half2 b = tile[tile_index(k, n + 4, line)];
+                clean[k]     = (half2)(a.x, b.x);
+                clean[k + 4] = (half2)(a.y, b.y);
+            }
+        }
+        half2 coeff[8], guide_coeff[8];
+        haar8_h2(noise, coeff);
+        if (wiener) haar8_h2(clean, guide_coeff);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            if (wiener) {
+                const float gx = (float)guide_coeff[i].x;
+                const float gy = (float)guide_coeff[i].y;
+                const float b2x = gx * gx;
+                const float b2y = gy * gy;
+                const float wx_i = b2x * (1.0f / (b2x + sigma_sq_scaled));
+                const float wy_i = b2y * (1.0f / (b2y + sigma_sq_scaled));
+                sum += wx_i * wx_i + wy_i * wy_i;
+                coeff[i] = (half2)((half)((float)coeff[i].x * wx_i), (half)((float)coeff[i].y * wy_i));
+            } else {
+                half cx = coeff[i].x;
+                half cy = coeff[i].y;
+                if (fabs(cx) <= tau_scaled) cx = (half)0.0f; else sum += 1.0f;
+                if (fabs(cy) <= tau_scaled) cy = (half)0.0f; else sum += 1.0f;
+                coeff[i] = (half2)(cx, cy);
+            }
+        }
+        ihaar8_h2(coeff, noise);
+        if (group_size > 16 && offset + 16 < count) {
+            const half8 sx = (half8)(noise[0].x, noise[1].x, noise[2].x, noise[3].x,
+                                     noise[4].x, noise[5].x, noise[6].x, noise[7].x);
+            const half8 sy = (half8)(noise[0].y, noise[1].y, noise[2].y, noise[3].y,
+                                     noise[4].y, noise[5].y, noise[6].y, noise[7].y);
+            if (offset == 0) { first_x = sx; first_y = sy; }
+            else             { second_x = sx; second_y = sy; }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                tile[tile_index(k, n, line)]     = (half2)(noise[k].x, noise[k + 4].x);
+                tile[tile_index(k, n + 4, line)] = (half2)(noise[k].y, noise[k + 4].y);
+            }
+        }
+    }
+
+    // 重み集約 (32スレッド)
+    weights[n * 8 + line] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (n == 0) {
+        sum += weights[8 + line] + weights[16 + line] + weights[24 + line];
+        weights[line] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) total += weights[i];
+#if BM3D_INT_ATOMIC
+    const float wx = (total > 1e-12f) ? fmin(1.0f / total, 32.0f) : fmin(sigma_sq, 32.0f);
+    const float4 window_acc = (wx * BM3D_ACC_SCALE * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
+#if !BM3D_BLOCK_WEIGHTS
+    const float4 window_wmap = (wx * BM3D_WMAP_SCALE) * c_kaiser[min(line, 7 - line)];
+#else
+    const int wx_int = (int)rint(wx * BM3D_WMAP_SCALE);
+#endif
+#else
+    const float wx = (total > 1e-12f) ? 1.0f / (sigma_sq * total) : 1.0f;
+    const float4 window = (wx * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
+#if !BM3D_BLOCK_WEIGHTS
+    const float4 window_w = wx * c_kaiser[min(line, 7 - line)];
+#endif
+#endif
+
+    for (int offset = 0; offset < count; offset += 8) {
+        __local half2 *tile = stack + ((offset >> 3) & 1) * (4 * BLOCK_SIZE_SQ);
+        if (group_size > 16 && offset + 16 < count) {
+            tile = restore_tile;
+            const half8 sx = (offset == 0) ? first_x : second_x;
+            const half8 sy = (offset == 0) ? first_y : second_y;
+            if (offset != 0) barrier(CLK_LOCAL_MEM_FENCE);
+            tile[tile_index(0, n, line)]     = (half2)(sx.s0, sx.s4);
+            tile[tile_index(1, n, line)]     = (half2)(sx.s1, sx.s5);
+            tile[tile_index(2, n, line)]     = (half2)(sx.s2, sx.s6);
+            tile[tile_index(3, n, line)]     = (half2)(sx.s3, sx.s7);
+            tile[tile_index(0, n + 4, line)] = (half2)(sy.s0, sy.s4);
+            tile[tile_index(1, n + 4, line)] = (half2)(sy.s1, sy.s5);
+            tile[tile_index(2, n + 4, line)] = (half2)(sy.s2, sy.s6);
+            tile[tile_index(3, n + 4, line)] = (half2)(sy.s3, sy.s7);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        const int idx0 = base + offset + n;
+        const int idx1 = base + offset + n + 4;
+        int active0 = (offset + n) < count;
+        int active1 = (offset + n + 4) < count;
+#if TEMPORAL
+        active0 = active0 && similar_frame_idx[idx0] == 0;
+        active1 = active1 && similar_frame_idx[idx1] == 0;
+#endif
+        half2 v[8];
+        if (active0 || active1) {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, line, i)];
+        }
+        transform_tile_h2(tile, v, n, line, 1, active0 || active1);
+        if (active0) {
+            half v0[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) v0[i] = v[i].x;
+            scatter_block_col_h(v0, rx, ry, line, idx0, W, H, similar_coords,
+                accumulator, accPitch, weight_map, wmapPitch,
+#if BM3D_INT_ATOMIC
+                window_acc,
+#if !BM3D_BLOCK_WEIGHTS
+                window_wmap
+#else
+                wx_int
+#endif
+#else
+                window,
+#if !BM3D_BLOCK_WEIGHTS
+                window_w
+#else
+                wx
+#endif
+#endif
+            );
+        }
+        if (active1) {
+            half v1[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) v1[i] = v[i].y;
+            scatter_block_col_h(v1, rx, ry, line, idx1, W, H, similar_coords,
+                accumulator, accPitch, weight_map, wmapPitch,
+#if BM3D_INT_ATOMIC
+                window_acc,
+#if !BM3D_BLOCK_WEIGHTS
+                window_wmap
+#else
+                wx_int
+#endif
+#else
+                window,
+#if !BM3D_BLOCK_WEIGHTS
+                window_w
+#else
+                wx
+#endif
+#endif
+            );
+        }
+    }
+}
+#endif
+
 __kernel void kernel_bm3d_basic(
     const __global uchar *src, const int srcPitch,
 #if TEMPORAL
@@ -1517,6 +1981,18 @@ __kernel void kernel_bm3d_basic(
     const int block_step,
     const float sigma_scaled, const float tau_1d) {
 
+#if BM3D_USE_FP16
+    __local half2 stack[STACK_SIZE_H2(GROUP_SIZE_BASIC)];
+    __local float weights[32];
+    filter_group_h2(src, srcPitch, 0, 0,
+#if TEMPORAL
+        noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride,
+        0, 0, 0, ring_cursor, ring_radius, similar_frame_idx,
+#endif
+        W, H, similar_coords, block_counts, accumulator, accPitch,
+        weight_map, wmapPitch, block_step, GROUP_SIZE_BASIC, sigma_scaled, tau_1d, 0,
+        stack, 0, weights);
+#else
     __local FType stack[STACK_SIZE(GROUP_SIZE_BASIC)];
     __local float weights[64];
     filter_group(src, srcPitch, 0, 0,
@@ -1527,6 +2003,7 @@ __kernel void kernel_bm3d_basic(
         W, H, similar_coords, block_counts, accumulator, accPitch,
         weight_map, wmapPitch, block_step, GROUP_SIZE_BASIC, sigma_scaled, tau_1d, 0,
         stack, 0, weights);
+#endif
 }
 
 __kernel void kernel_bm3d_wiener(
@@ -1552,6 +2029,19 @@ __kernel void kernel_bm3d_wiener(
     const int block_step,
     const float sigma_scaled) {
 
+#if BM3D_USE_FP16
+    __local half2 stack[STACK_SIZE_H2((GROUP_SIZE > 16 ? 16 : GROUP_SIZE))];
+    __local half2 restore_tile[STACK_SIZE_H2(8)];
+    __local float weights[32];
+    filter_group_h2(src, srcPitch, basic, basicPitch,
+#if TEMPORAL
+        noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride,
+        basic_ring, basic_ring_pitch, basic_ring_slot_stride, ring_cursor, ring_radius, similar_frame_idx,
+#endif
+        W, H, similar_coords, block_counts, accumulator, accPitch,
+        weight_map, wmapPitch, block_step, GROUP_SIZE, sigma_scaled, 0.0f, 1,
+        stack, restore_tile, weights);
+#else
     __local FType stack[STACK_SIZE((GROUP_SIZE > 16 ? 16 : GROUP_SIZE))];
     __local FType restore_tile[STACK_SIZE(8)];
     __local float weights[64];
@@ -1563,4 +2053,5 @@ __kernel void kernel_bm3d_wiener(
         W, H, similar_coords, block_counts, accumulator, accPitch,
         weight_map, wmapPitch, block_step, GROUP_SIZE, sigma_scaled, 0.0f, 1,
         stack, restore_tile, weights);
+#endif
 }
