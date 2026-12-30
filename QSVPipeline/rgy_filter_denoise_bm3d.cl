@@ -765,9 +765,34 @@ static inline void match_group(
 #if BM3D_MATCH_SLM && bit_depth == 8
 // 8bitブロック探索(block_step=4/8)向けのSLMタイルキャッシュ版。
 // 1フレームにつき1回だけWG共有SLMへ探索タイルを協調ロードし、
-// 中心優先順・分散行順(0,4,2,6,1,5,3,7)・早期打ち切り・DP4A/mad24をすべて境界分岐ゼロで実行する。
+// 中心優先順・分散行順(0,4,2,6,1,5,3,7)・早期打ち切り・DP4A/FP32 FMAをすべて境界分岐ゼロで実行する。
 #define MG_TILE_W      (((7 * BM3D_BLOCK_STEP + 2 * BM3D_RANGE + 18) + 3) & ~3)
 #define MG_TILE_H      (7 * BM3D_BLOCK_STEP + 2 * BM3D_RANGE + 8)
+
+// ox・MG_TILE_Wともに4バイト整列のため、フレーム内部WGはuint4バイト一括ロードで命令数を1/4化する。
+static inline void load_slm_tile_u8(
+    const __global uchar *frame, int pitch, int W, int H,
+    int ox, int oy, int lx, int ly, __local uchar *tile) {
+    if ((pitch & 3) == 0 && ox >= 0 && ox + MG_TILE_W <= W && oy >= 0 && oy + MG_TILE_H <= H) {
+        const int w_u32 = MG_TILE_W >> 2;
+        for (int dy = ly; dy < MG_TILE_H; dy += 8) {
+            const __global uint *src_u = (const __global uint *)(frame + (oy + dy) * pitch + ox);
+            __local uint *dst_u = (__local uint *)(tile + dy * MG_TILE_W);
+            for (int dx = lx; dx < w_u32; dx += 8) {
+                dst_u[dx] = src_u[dx];
+            }
+        }
+    } else {
+        for (int dy = ly; dy < MG_TILE_H; dy += 8) {
+            const int gy = clamp(oy + dy, 0, H - 1);
+            const __global uchar *row = frame + gy * pitch;
+            __local uchar *dst_row = tile + dy * MG_TILE_W;
+            for (int dx = lx; dx < MG_TILE_W; dx += 8) {
+                dst_row[dx] = row[clamp(ox + dx, 0, W - 1)];
+            }
+        }
+    }
+}
 
 static inline void match_group_slm_u8(
     const __global uchar *src, int srcPitch,
@@ -793,14 +818,7 @@ static inline void match_group_slm_u8(
     const int oy = by0 * BM3D_BLOCK_STEP - BM3D_RANGE;
 
     // 1. 現在フレームのタイルをSLMへ協調ロード
-    for (int dy = ly; dy < MG_TILE_H; dy += 8) {
-        const int gy = clamp(oy + dy, 0, H - 1);
-        const __global uchar *row = src + gy * srcPitch;
-        __local uchar *dst_row = tile + dy * MG_TILE_W;
-        for (int dx = lx; dx < MG_TILE_W; dx += 8) {
-            dst_row[dx] = row[clamp(ox + dx, 0, W - 1)];
-        }
-    }
+    load_slm_tile_u8(src, srcPitch, W, H, ox, oy, lx, ly, tile);
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // 2. 参照ブロック8行を分散順(0,4,2,6,1,5,3,7)でレジスタへ保存
@@ -833,6 +851,9 @@ static inline void match_group_slm_u8(
 #endif
     const int candidates = BM3D_PACKED_DOT ? 8 : 4;
     const int first = -BM3D_RANGE - ((rx - BM3D_RANGE) & 3);
+    const int n_wx = (BM3D_RANGE - first) / candidates + 1;
+    const int c_mid = (0 - first) / candidates;
+    const int wx_iters = max(c_mid, n_wx - 1 - c_mid) * 2 + 1;
     const int wy_count = 2 * BM3D_RANGE + 1;
     const uint thresh_u = (uint)threshold;
 
@@ -842,14 +863,7 @@ static inline void match_group_slm_u8(
             barrier(CLK_LOCAL_MEM_FENCE);
             const int slot = (ring_cursor + ring_radius - back) % ring_radius;
             const __global uchar *frame = ring + slot * slot_stride;
-            for (int dy = ly; dy < MG_TILE_H; dy += 8) {
-                const int gy = clamp(oy + dy, 0, H - 1);
-                const __global uchar *row = frame + gy * ring_pitch;
-                __local uchar *dst_row = tile + dy * MG_TILE_W;
-                for (int dx = lx; dx < MG_TILE_W; dx += 8) {
-                    dst_row[dx] = row[clamp(ox + dx, 0, W - 1)];
-                }
-            }
+            load_slm_tile_u8(frame, ring_pitch, W, H, ox, oy, lx, ly, tile);
             barrier(CLK_LOCAL_MEM_FENCE);
         }
 #endif
@@ -858,7 +872,11 @@ static inline void match_group_slm_u8(
             const int wy = (wy_i & 1) ? ((wy_i + 1) >> 1) : -(wy_i >> 1);
             const int sy_base = ry + wy - oy;
             const uint pos_base = ((uint)back << 14) | ((uint)(wy + 32) << 7);
-            for (int wx = first; wx <= BM3D_RANGE; wx += candidates) {
+            // wxも中心(0)を含むチャンクから外側へ1重ループで交互走査し、序盤から早期打ち切り率を高める。
+            for (int wx_i = 0; wx_i < wx_iters; wx_i++) {
+                const int ci = c_mid + ((wx_i & 1) ? ((wx_i + 1) >> 1) : -(wx_i >> 1));
+                if (ci < 0 || ci >= n_wx) continue;
+                const int wx = first + ci * candidates;
                 const int sx = rx + wx - ox;
                 const uint limit = min(thresh_u, positions[gcap - 1] >> 17);
 #if BM3D_PACKED_DOT
@@ -943,22 +961,18 @@ static inline void match_group_slm_u8(
 #define SUB4_U8_STRIDE   ((SUB4_CAND_W + 7) & ~3)
 
 #if bit_depth == 8
+// 呼び出し元のcxは常に4の倍数(lx*4 + ci*4)であるため、SLMから2ワードのみ直接ロードしシフトを省く。
 static inline uint4 sub4_ssd_u8(const uint ref_u[4],
 #if BM3D_PACKED_DOT
     const uint ref_sq[4],
 #endif
     const __local uchar *cand_tile, int cx, int cy) {
     uint4 sum = (uint4)(0u);
-    const int left = cx & ~3;
-    const int sh = 8 * (cx & 3);
     #pragma unroll
     for (int j = 0; j < 4; j++) {
-        const __local uint *up = (const __local uint *)(cand_tile + (cy + j) * SUB4_U8_STRIDE + left);
-        const uint w0 = up[0];
-        const uint w1 = up[1];
-        const uint w2 = up[2];
-        const uint p0 = sh ? ((w0 >> sh) | (w1 << (32 - sh))) : w0;
-        const uint p1 = sh ? ((w1 >> sh) | (w2 << (32 - sh))) : w1;
+        const __local uint *up = (const __local uint *)(cand_tile + (cy + j) * SUB4_U8_STRIDE + cx);
+        const uint p0 = up[0];
+        const uint p1 = up[1];
 #if BM3D_PACKED_DOT
         const uint q0 = p0;
         const uint q1 = (p0 >> 8)  | (p1 << 24);
@@ -995,7 +1009,7 @@ static inline void FN_NAME( \
     const __global uchar *src, int srcPitch, \
     int W, int H, int ref_count_x, int ref_count_y, __global short *similar_coords, \
     __global uchar *block_counts, int threshold, \
-    __local uchar *cand_tile, __local uint *ref_extra, __local uint *s4) { \
+    __local uchar *cand_tile, __local uint *ref_extra, __local uint *ref_extra_sq, __local uint *s4) { \
     const int lx = get_local_id(0); \
     const int ly = get_local_id(1); \
     const int tid = ly * 8 + lx; \
@@ -1034,7 +1048,9 @@ static inline void FN_NAME( \
         const int ry0 = ey * 4 + BM3D_RANGE; \
         for (int j = 0; j < 4; j++) { \
             const __local uchar *p = cand_tile + (ry0 + j) * SUB4_U8_STRIDE + rx0; \
-            ref_extra[tid * 4 + j] = (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24); \
+            const uint v = (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24); \
+            ref_extra[tid * 4 + j] = v; \
+            ref_extra_sq[tid * 4 + j] = dot_4x8packed_uu_uint(v, v); \
         } \
     } \
     uint keys[GCAP_N]; \
@@ -1042,13 +1058,22 @@ static inline void FN_NAME( \
     int count = 0; \
     int buf = 0; \
     const uint thresh_u = (uint)threshold; \
-    for (int wy = -BM3D_RANGE; wy <= BM3D_RANGE; wy++) { \
+    const int wy_count = 2 * BM3D_RANGE + 1; \
+    const int n_wx = (2 * BM3D_RANGE) / 4 + 1; \
+    const int c_mid = BM3D_RANGE / 4; \
+    const int wx_iters = max(c_mid, n_wx - 1 - c_mid) * 2 + 1; \
+    /* wy・wxともに中心優先順の1重ループで走査し、序盤でkeysを詰めて32段挿入ソートの実行回数を大幅削減する。 */ \
+    for (int wy_i = 0; wy_i < wy_count; wy_i++) { \
+        const int wy = (wy_i & 1) ? ((wy_i + 1) >> 1) : -(wy_i >> 1); \
         const int cy_main = ly * 4 + (wy + BM3D_RANGE); \
         const int cy_ext  = ey * 4 + (wy + BM3D_RANGE); \
-        for (int wx = -BM3D_RANGE; wx <= BM3D_RANGE; wx += 4) { \
+        for (int wx_i = 0; wx_i < wx_iters; wx_i++) { \
+            const int ci = c_mid + ((wx_i & 1) ? ((wx_i + 1) >> 1) : -(wx_i >> 1)); \
+            if (ci < 0 || ci >= n_wx) continue; \
+            const int wx = -BM3D_RANGE + ci * 4; \
             __local uint *s4_cur = s4 + buf * (4 * 81); \
             buf ^= 1; \
-            const int cx_main = lx * 4 + (wx + BM3D_RANGE); \
+            const int cx_main = lx * 4 + ci * 4; \
             const uint4 sm = sub4_ssd_u8(ref_main, ref_main_sq, cand_tile, cx_main, cy_main); \
             const int m_idx = ly * 9 + lx; \
             s4_cur[0 * 81 + m_idx] = sm.x; \
@@ -1059,9 +1084,9 @@ static inline void FN_NAME( \
                 uint re[4], re_sq[4]; \
                 for (int j = 0; j < 4; j++) { \
                     re[j] = ref_extra[tid * 4 + j]; \
-                    re_sq[j] = dot_4x8packed_uu_uint(re[j], re[j]); \
+                    re_sq[j] = ref_extra_sq[tid * 4 + j]; \
                 } \
-                const int cx_ext = ex * 4 + (wx + BM3D_RANGE); \
+                const int cx_ext = ex * 4 + ci * 4; \
                 const uint4 se = sub4_ssd_u8(re, re_sq, cand_tile, cx_ext, cy_ext); \
                 const int e_idx = ey * 9 + ex; \
                 s4_cur[0 * 81 + e_idx] = se.x; \
@@ -1305,10 +1330,11 @@ __kernel void kernel_bm3d_match(
 #if bit_depth == 8
     __local uchar cand_tile[SUB4_CAND_H * SUB4_U8_STRIDE];
     __local uint  ref_extra[17 * 4];
+    __local uint  ref_extra_sq[17 * 4];
     __local uint  s4[2 * 4 * 81];
     match_group_sub4_u8_basic(src, srcPitch,
         W, H, ref_count_x, ref_count_y, similar_coords, block_counts, dist_threshold,
-        cand_tile, ref_extra, s4);
+        cand_tile, ref_extra, ref_extra_sq, s4);
 #else
     __local float cand_tile[SUB4_CAND_H * SUB4_CAND_W];
     __local float ref_extra[17 * 16];
@@ -1370,10 +1396,11 @@ __kernel void kernel_bm3d_match_basic(
 #if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && BM3D_PACKED_DOT && !TEMPORAL
     __local uchar cand_tile[SUB4_CAND_H * SUB4_U8_STRIDE];
     __local uint  ref_extra[17 * 4];
+    __local uint  ref_extra_sq[17 * 4];
     __local uint  s4[2 * 4 * 81];
     match_group_sub4_u8_wiener(basic, basicPitch,
         W, H, ref_count_x, ref_count_y, similar_coords, block_counts, (int)rint(dist_threshold),
-        cand_tile, ref_extra, s4);
+        cand_tile, ref_extra, ref_extra_sq, s4);
 #elif BM3D_MATCH_SLM
     __local uchar tile[MG_TILE_H * MG_TILE_W];
     match_group_slm_u8(basic, basicPitch,
