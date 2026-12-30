@@ -46,10 +46,12 @@ __kernel void kernel_degrain_mv_export_sad(
 
     degrain_mv_internal_t finalVector = vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)];
     const uint finalSad = finalVector.sad_metric;
-    finalVector.sad_metric = finalSad;
-    finalVector.score_primary = finalSad;
-    vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] = finalVector;
-    sadsInternal[sadBase + block] = finalSad;
+    if (sadsInternal) {
+        finalVector.sad_metric = finalSad;
+        finalVector.score_primary = finalSad;
+        vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] = finalVector;
+        sadsInternal[sadBase + block] = finalSad;
+    }
 
     const int outputIndex = outOffset + degrain_ref_index(block, referenceDirection);
     if (outputMotion) {

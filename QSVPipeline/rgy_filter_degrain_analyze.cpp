@@ -1384,35 +1384,6 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         }
     }
 
-    RGYOpenCLEvent frameAverageMVEvent;
-    {
-        const cl_int zeroFrameAverageMV[2] = { 0, 0 };
-        const auto fillWaitList = degrainWaitEventList(wait_events);
-        auto& perf_collector = RGYOpenCLPerfCollector::instance();
-        const bool perf_enabled = perf_collector.isEnabled();
-        const auto host_start = degrain_cl_perf_begin(perf_enabled);
-        const auto clerr = clEnqueueFillBuffer(
-            queue.get(),
-            ws.frameAverageMV->mem(),
-            zeroFrameAverageMV,
-            sizeof(zeroFrameAverageMV),
-            0,
-            ws.frameAverageMVBytes,
-            (cl_uint)fillWaitList.size(),
-            fillWaitList.data(),
-            frameAverageMVEvent.reset_ptr());
-        const auto host_time = degrain_cl_perf_end(perf_enabled, host_start);
-        if (perf_enabled && clerr == CL_SUCCESS) {
-            perf_collector.recordCommand("clEnqueueFillBuffer:degrain.frame_average_mv", ws.frameAverageMVBytes, host_time, frameAverageMVEvent,
-                host_start, host_start + host_time, (uint64_t)(uintptr_t)queue.get());
-        }
-        auto err = err_cl_to_rgy(clerr);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to clear degrain motion search frameAverageMV buffer: %s.\n"), get_err_mes(err));
-            return err;
-        }
-    }
-
     std::array<RGYFrameInfo, RGY_DEGRAIN_MAX_LEVEL1_LUMA_FRAMES> level0Planes = {};
     level0Planes[0] = planeCur;
     for (int dir = 0; dir < refs; dir++) {
@@ -1568,41 +1539,8 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         ws.subpelLevel1Bytes = 0;
     }
 
-    RGYOpenCLEvent initLevel1Event;
-    auto profileStepStart = profileNow();
-    auto err = programL1->kernel("kernel_degrain_mv_seed_anchor_vectors").config(
-        queue, RGYWorkSize(64), RGYWorkSize(refs), { frameAverageMVEvent }, &initLevel1Event).launch(
-            ws.level1.vectors->mem(),
-            ws.frameAverageMV->mem(),
-            0,
-            planeStride1,
-            refs);
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to initialize degrain motion search level1 const vectors: %s.\n"), get_err_mes(err));
-        return err;
-    }
-    err = profileFinishStep(_T("init const vec level1"), profileInitConstVecMs, profileStepStart, -1);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-    RGYOpenCLEvent initLevel0Event;
-    profileStepStart = profileNow();
-    err = programL0->kernel("kernel_degrain_mv_seed_anchor_vectors").config(
-        queue, RGYWorkSize(64), RGYWorkSize(refs), { frameAverageMVEvent }, &initLevel0Event).launch(
-            ws.level0.vectors->mem(),
-            ws.frameAverageMV->mem(),
-            0,
-            planeStride0,
-            refs);
-    if (err != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to initialize degrain motion search level0 const vectors: %s.\n"), get_err_mes(err));
-        return err;
-    }
-    err = profileFinishStep(_T("init const vec level0"), profileInitConstVecMs, profileStepStart, -1);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-
+    // ZERO/GLOBALアンカー初期化はそれぞれlevel1のseed_zero_vectors、level0のexpand_coarse_vectorsへ
+    // 融合済みのため、frameAverageMVのFillBufferとseed_anchor_vectors x2を省略する。
     RGYOpenCLEvent previousEvent;
     for (int dir = 0; dir < refs; dir++) {
         const int planeBase1 = levelPlaneBase(dir, planeStride1);
@@ -1637,17 +1575,20 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
             }
         }
 
-        std::vector<RGYOpenCLEvent> seedLevel1Wait = { initLevel1Event };
+        std::vector<RGYOpenCLEvent> seedLevel1Wait;
+        if (dir == 0) {
+            seedLevel1Wait = wait_events;
+        }
         if (previousEvent() != nullptr) {
             seedLevel1Wait.push_back(previousEvent);
         }
         RGYOpenCLEvent seedLevel1Event;
-        profileStepStart = profileNow();
-        err = programL1->kernel("kernel_degrain_mv_seed_zero_vectors").config(
+        auto profileStepStart = profileNow();
+        auto err = programL1->kernel("kernel_degrain_mv_seed_zero_vectors").config(
             queue, RGYWorkSize(256), RGYWorkSize(blockCount1), seedLevel1Wait, &seedLevel1Event).launch(
                 ws.level1.vectors->mem(),
                 ws.level1.vectorsPrev->mem(),
-                ws.level1.sads->mem(),
+                (cl_mem)nullptr,
                 planeBase1,
                 blockBase1,
                 blockCount1);
@@ -1793,55 +1734,19 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
             return err;
         }
 
-        RGYOpenCLEvent exportLevel1Event;
-        profileStepStart = profileNow();
-        // kernel_degrain_mv_export_sad は get_global_id(0) のみに依存し、local id・local memory・barrier を
-        // 使用しないため、local sizeを変えても結果は変わらない
-        const RGYWorkSize exportLocal1(DEGRAIN_MV_EXPORT_SAD_LOCAL_SIZE);
-        err = programL1->kernel("kernel_degrain_mv_export_sad").config(
-            queue, exportLocal1, RGYWorkSize(blockCount1).ceilGlobal(exportLocal1), { level1VectorReadyEvent }, &exportLevel1Event).launch(
-                ws.level1.vectorsFinal->mem(),
-                ws.level1.sads->mem(),
-                (cl_mem)nullptr,
-                (cl_mem)nullptr,
-                blockBase1,
-                blockBase1,
-                blockCount1,
-                0,
-                dir);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to export degrain motion search level1 SAD: %s.\n"), get_err_mes(err));
-            return err;
-        }
-        err = profileFinishStep(_T("level1 export_sad"), profileLevel1ExportSadMs, profileStepStart, dir);
-        if (err != RGY_ERR_NONE) {
-            return err;
-        }
-
+        // level1.sadsは後続で参照されず、vectorsFinalのscore_primary正規化とGLOBALアンカー計算は
+        // expand_coarse_vectors側で一括実施するため、level1 export_sadとseed_global_from_coarseを省略する。
         const int planeBase0 = levelPlaneBase(dir, planeStride0);
         const int blockBase0 = blockPlaneBase(dir, blockCount0);
-        if (prm->degrain.globalMotion) {
-            // level1の平均ベクトルをlevel0のGLOBALアンカーに反映する
-            err = programL0->kernel("kernel_degrain_mv_seed_global_from_coarse").config(
-                queue, RGYWorkSize(256), RGYWorkSize(256)).launch(
-                    ws.level0.vectors->mem(),
-                    ws.level1.vectorsFinal->mem(),
-                    planeBase0,
-                    blockBase1,
-                    blockCount1);
-            if (err != RGY_ERR_NONE) {
-                AddMessage(RGY_LOG_ERROR, _T("failed to seed degrain motion search global vector from coarse level: %s.\n"), get_err_mes(err));
-                return err;
-            }
-        }
         RGYOpenCLEvent interpolateEvent;
         profileStepStart = profileNow();
+        const RGYWorkSize expandLocal(256);
         err = programL0->kernel("kernel_degrain_mv_expand_coarse_vectors").config(
-            queue, RGYWorkSize(256), RGYWorkSize(blockCount0), { exportLevel1Event, initLevel0Event }, &interpolateEvent).launch(
+            queue, expandLocal, RGYWorkSize(blockCount0).ceilGlobal(expandLocal), { level1VectorReadyEvent }, &interpolateEvent).launch(
                 ws.level1.vectorsFinal->mem(),
                 ws.level0.vectors->mem(),
                 ws.level0.vectorsPrev->mem(),
-                ws.level0.sads->mem(),
+                (cl_mem)nullptr,
                 blockBase1,
                 planeBase0,
                 blockBase0,
@@ -1849,7 +1754,8 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
                 blockCount0,
                 m_analysis.layoutLevel1.blocksX,
                 m_analysis.layoutLevel1.blocksY,
-                m_analysis.layout.blocksX);
+                m_analysis.layout.blocksX,
+                prm->degrain.globalMotion ? 1 : 0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to interpolate degrain motion search predictor: %s.\n"), get_err_mes(err));
             return err;
@@ -1989,7 +1895,7 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         err = programL0->kernel("kernel_degrain_mv_export_sad").config(
             queue, exportLocal0, RGYWorkSize(blockCount0).ceilGlobal(exportLocal0), { level0VectorReadyEvent }, &exportLevel0Event).launch(
                 level0ExportDirectFromVectors ? ws.level0.vectors->mem() : ws.level0.vectorsFinal->mem(),
-                ws.level0.sads->mem(),
+                (cl_mem)nullptr,
                 m_analysis.mv->mem(),
                 m_analysis.sad->mem(),
                 level0ExportDirectFromVectors ? (planeBase0 + vectorSentinelCount) : blockBase0,

@@ -1043,22 +1043,22 @@ RGY_ERR RGYFilterDegrain::prepareSceneChangeMask(const std::shared_ptr<RGYFilter
     }
 
     const auto countBytes = sizeof(uint32_t) * (size_t)std::max(layout.temporalDirections, 1);
+    std::vector<RGYOpenCLEvent> countWaitEvents;
     if (!m_sceneChangeCounts || m_sceneChangeCounts->size() != countBytes) {
         m_sceneChangeCounts = m_cl->createBuffer(countBytes, CL_MEM_READ_WRITE);
         if (!m_sceneChangeCounts) {
             AddMessage(RGY_LOG_ERROR, _T("failed to allocate degrain scene-change count buffer.\n"));
             return RGY_ERR_MEMORY_ALLOC;
         }
+        // 初回確保時のみゼロクリアする。以降はkernel_degrain_scene_change_mask側で自己クリアする。
+        const uint32_t zero = 0;
+        RGYOpenCLEvent clearEvent;
+        auto clearErr = m_cl->setBuf(&zero, sizeof(zero), countBytes, m_sceneChangeCounts.get(), queue, &clearEvent);
+        if (clearErr != RGY_ERR_NONE) {
+            return clearErr;
+        }
+        countWaitEvents.push_back(clearEvent);
     }
-
-    const uint32_t zero = 0;
-    RGYOpenCLEvent clearEvent;
-    auto err = m_cl->setBuf(&zero, sizeof(zero), countBytes, m_sceneChangeCounts.get(), queue, &clearEvent);
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-
-    std::vector<RGYOpenCLEvent> countWaitEvents = { clearEvent };
     if (analysisEvent()() != nullptr) {
         countWaitEvents.push_back(analysisEvent());
     }
@@ -1067,8 +1067,9 @@ RGY_ERR RGYFilterDegrain::prepareSceneChangeMask(const std::shared_ptr<RGYFilter
     const uint32_t scaledThSCD2 = (uint32_t)rgy_degrain_scale_scene_change_block_threshold(layout.blockCount(), prm->degrain.thscd2);
     RGYOpenCLEvent countEvent;
     const auto totalItems = (int)(layout.blockCount() * (size_t)layout.temporalDirections);
-    err = m_degrain.get()->kernel("kernel_degrain_scene_change_count").config(
-        queue, RGYWorkSize(256), RGYWorkSize(totalItems), countWaitEvents, &countEvent).launch(
+    const RGYWorkSize countLocal(256);
+    auto err = m_degrain.get()->kernel("kernel_degrain_scene_change_count").config(
+        queue, countLocal, RGYWorkSize(totalItems).ceilGlobal(countLocal), countWaitEvents, &countEvent).launch(
             m_sceneChangeCounts->mem(),
             sad->mem(),
             (int)layout.blockCount(),

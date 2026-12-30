@@ -61,6 +61,9 @@ __kernel void kernel_degrain_mv_build_subpel_planes(
 #endif
 }
 
+// level1(coarse)ベクトルをlevel0(fine)へ展開しつつ、WG0でZERO/GLOBALアンカーの初期化も
+// 同時に完了させる(seed_anchor_vectors / level1 export_sad / seed_global_from_coarse を1回へ融合)。
+__attribute__((reqd_work_group_size(DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE, 1, 1)))
 __kernel void kernel_degrain_mv_expand_coarse_vectors(
     __global const degrain_mv_internal_t *srcVectorsFinal,
     __global degrain_mv_internal_t *dstVectors,
@@ -73,22 +76,99 @@ __kernel void kernel_degrain_mv_expand_coarse_vectors(
     const int dstBlockCount,
     const int srcBlocksX,
     const int srcBlocksY,
-    const int dstBlocksX) {
-    const int block = get_global_id(0);
-    if (block >= dstBlockCount) {
-        return;
+    const int dstBlocksX,
+    const int seedGlobal) {
+#ifdef cl_khr_subgroups
+    __local long sumX[DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE / 8];
+    __local long sumY[DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE / 8];
+#else
+    __local long sumX[DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE];
+    __local long sumY[DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE];
+#endif
+    const int block = (int)get_global_id(0);
+    if (block < dstBlockCount) {
+        const int dstX = block % dstBlocksX;
+        const int dstY = block / dstBlocksX;
+        const int srcX = min(dstX >> 1, srcBlocksX - 1);
+        const int srcY = min(dstY >> 1, srcBlocksY - 1);
+        const int srcBlock = srcY * srcBlocksX + srcX;
+        degrain_mv_internal_t vec = srcVectorsFinal[degrain_motion_search_vec_final_index(srcFinalBase, srcBlockCount, srcBlock)];
+        vec.pos_x <<= 1;
+        vec.pos_y <<= 1;
+        // level1 export_sad省略時もFLAT_FLAG等が残らないようscore_primaryを正規化する。
+        vec.score_primary = vec.sad_metric;
+        dstVectors[degrain_motion_search_vec_current_index(dstPlaneBase, dstBlockCount, block)] = vec;
+        dstVectorsPrev[degrain_motion_search_vec_prev_index(dstPlaneBase, dstBlockCount, block)] = vec;
+        if (dstSads) {
+            dstSads[dstSadBase + block] = vec.sad_metric;
+        }
     }
-    const int dstX = block % dstBlocksX;
-    const int dstY = block / dstBlocksX;
-    const int srcX = min(dstX >> 1, srcBlocksX - 1);
-    const int srcY = min(dstY >> 1, srcBlocksY - 1);
-    const int srcBlock = srcY * srcBlocksX + srcX;
-    degrain_mv_internal_t vec = srcVectorsFinal[degrain_motion_search_vec_final_index(srcFinalBase, srcBlockCount, srcBlock)];
-    vec.pos_x <<= 1;
-    vec.pos_y <<= 1;
-    dstVectors[degrain_motion_search_vec_current_index(dstPlaneBase, dstBlockCount, block)] = vec;
-    dstVectorsPrev[degrain_motion_search_vec_prev_index(dstPlaneBase, dstBlockCount, block)] = vec;
-    dstSads[dstSadBase + block] = vec.sad_metric;
+
+    if (get_group_id(0) == 0) {
+        const int tid = (int)get_local_id(0);
+        if (tid == 0) {
+            dstVectors[degrain_motion_search_vec_zero_index(dstPlaneBase)] = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+        }
+        if (seedGlobal && srcBlockCount > 0) {
+            long sx = 0, sy = 0;
+            for (int i = tid; i < srcBlockCount; i += DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE) {
+                const degrain_mv_internal_t vec = srcVectorsFinal[degrain_motion_search_vec_final_index(srcFinalBase, srcBlockCount, i)];
+                sx += vec.pos_x;
+                sy += vec.pos_y;
+            }
+#ifdef cl_khr_subgroups
+            const long sgX = sub_group_reduce_add(sx);
+            const long sgY = sub_group_reduce_add(sy);
+            const int sgId = (int)get_sub_group_id();
+            const int numSg = (int)get_num_sub_groups();
+            if (get_sub_group_local_id() == 0) {
+                sumX[sgId] = sgX;
+                sumY[sgId] = sgY;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tid == 0) {
+                long totalX = 0, totalY = 0;
+                for (int s = 0; s < numSg; s++) {
+                    totalX += sumX[s];
+                    totalY += sumY[s];
+                }
+                const long roundHalf = (long)srcBlockCount >> 1;
+                const long scaledSumX = totalX * 2;
+                const long scaledSumY = totalY * 2;
+                const long avgX = (scaledSumX >= 0) ? (scaledSumX + roundHalf) / srcBlockCount : -((-scaledSumX + roundHalf) / srcBlockCount);
+                const long avgY = (scaledSumY >= 0) ? (scaledSumY + roundHalf) / srcBlockCount : -((-scaledSumY + roundHalf) / srcBlockCount);
+                const int globalX = (int)clamp(avgX, (long)-32768, (long)32767);
+                const int globalY = (int)clamp(avgY, (long)-32768, (long)32767);
+                dstVectors[degrain_motion_search_vec_global_index(dstPlaneBase)] = degrain_motion_search_make_vector(
+                    globalX, globalY, 0u, 0u);
+            }
+#else
+            sumX[tid] = sx;
+            sumY[tid] = sy;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (int stride = DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE >> 1; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    sumX[tid] += sumX[tid + stride];
+                    sumY[tid] += sumY[tid + stride];
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            if (tid == 0) {
+                const long roundHalf = (long)srcBlockCount >> 1;
+                const long scaledSumX = sumX[0] * 2;
+                const long scaledSumY = sumY[0] * 2;
+                const long avgX = (scaledSumX >= 0) ? (scaledSumX + roundHalf) / srcBlockCount : -((-scaledSumX + roundHalf) / srcBlockCount);
+                const long avgY = (scaledSumY >= 0) ? (scaledSumY + roundHalf) / srcBlockCount : -((-scaledSumY + roundHalf) / srcBlockCount);
+                const int globalX = (int)clamp(avgX, (long)-32768, (long)32767);
+                const int globalY = (int)clamp(avgY, (long)-32768, (long)32767);
+                dstVectors[degrain_motion_search_vec_global_index(dstPlaneBase)] = degrain_motion_search_make_vector(
+                    globalX, globalY, 0u, 0u);
+            }
+#endif
+        } else if (tid == 0) {
+            dstVectors[degrain_motion_search_vec_global_index(dstPlaneBase)] = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+        }
+    }
 }
 
 #endif

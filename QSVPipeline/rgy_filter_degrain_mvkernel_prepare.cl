@@ -109,10 +109,16 @@ __kernel void kernel_degrain_mv_seed_zero_vectors(
     if (block >= blockCount) {
         return;
     }
-    const degrain_mv_internal_t zero = vectors[degrain_motion_search_vec_zero_index(planeBase)];
+    const degrain_mv_internal_t zero = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+    if (block == 0) {
+        vectors[degrain_motion_search_vec_zero_index(planeBase)] = zero;
+        vectors[degrain_motion_search_vec_global_index(planeBase)] = zero;
+    }
     vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)] = zero;
     vectorsPrev[degrain_motion_search_vec_prev_index(planeBase, blockCount, block)] = zero;
-    sads[sadBase + block] = zero.sad_metric;
+    if (sads) {
+        sads[sadBase + block] = 0u;
+    }
 }
 
 #endif

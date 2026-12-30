@@ -170,6 +170,26 @@ __kernel void kernel_degrain_scene_change_count(
     const uint baseDisableMask) {
     const int idx = (int)get_global_id(0);
     const int total = blockCount * temporalDirections;
+#ifdef cl_khr_subgroups
+    if (temporalDirections == 2) {
+        uint hit0 = 0u;
+        uint hit1 = 0u;
+        if (idx < total) {
+            const int refDirection = idx & 1;
+            if (((baseDisableMask >> refDirection) & 1u) == 0u && sad[idx].sad > thscd1) {
+                hit0 = (refDirection == 0) ? 1u : 0u;
+                hit1 = (refDirection == 1) ? 1u : 0u;
+            }
+        }
+        const uint sum0 = sub_group_reduce_add(hit0);
+        const uint sum1 = sub_group_reduce_add(hit1);
+        if (get_sub_group_local_id() == 0) {
+            if (sum0 > 0u) atomic_add((volatile __global unsigned int *)&sceneChangeCounts[0], sum0);
+            if (sum1 > 0u) atomic_add((volatile __global unsigned int *)&sceneChangeCounts[1], sum1);
+        }
+        return;
+    }
+#endif
     if (idx >= total) {
         return;
     }
@@ -184,13 +204,16 @@ __kernel void kernel_degrain_scene_change_count(
 
 __kernel void kernel_degrain_scene_change_mask(
     __global uint *disableMaskPtr,
-    __global const uint *sceneChangeCounts,
+    __global uint *sceneChangeCounts,
     const int temporalDirections,
     const uint baseDisableMask,
     const uint thscd2) {
     uint disableMask = baseDisableMask;
     for (int refDirection = 0; refDirection < temporalDirections; refDirection++) {
-        if (sceneChangeCounts[refDirection] > thscd2) {
+        const uint cnt = sceneChangeCounts[refDirection];
+        // 次フレーム向けに自己ゼロクリアすることで毎フレームのclEnqueueFillBufferを不要にする。
+        sceneChangeCounts[refDirection] = 0u;
+        if (cnt > thscd2) {
             disableMask |= (1u << refDirection);
         }
     }
