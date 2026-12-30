@@ -640,10 +640,16 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
 
     auto prmPrev = std::dynamic_pointer_cast<RGYFilterParamDenoiseBm3d>(m_param);
     const bool temporal_build = prm->bm3d.radius > 0;
+    const int cur_block_step = std::min(prm->bm3d.block_step, BM3D_BLOCK_SIZE);
+    // 4x4サブブロック共有は空間探索(radius=0)のblock_step=4で大幅高速化する。
+    // 時間探索(radius>0)は候補数が多く行単位の早期打ち切りが支配的なため通常経路を使う。
+    const bool useMatchSub4 = (!temporal_build && cur_block_step == 4 && prm->bm3d.bm_range <= 12);
     if (!m_bm3d.get()
         || !prmPrev
         || RGY_CSP_BIT_DEPTH[prmPrev->frameOut.csp] != RGY_CSP_BIT_DEPTH[pParam->frameOut.csp]
         || prmPrev->bm3d.group_size != prm->bm3d.group_size
+        || prmPrev->bm3d.block_step != prm->bm3d.block_step
+        || prmPrev->bm3d.bm_range != prm->bm3d.bm_range
         || bm3dWeightPadding(prmPrev->bm3d) != bm3dWeightPadding(prm->bm3d)
         || (prmPrev->bm3d.radius > 0) != temporal_build) {
         std::string options = strsprintf("-D Type=%s -D bit_depth=%d -D TEMPORAL=%d -D GROUP_SIZE=%d -D GROUP_SIZE_BASIC=%d",
@@ -652,6 +658,9 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
             prm->bm3d.group_size, std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_BASIC));
         if (bm3dWeightPadding(prm->bm3d)) {
             options += " -D BM3D_BLOCK_WEIGHTS=1";
+        }
+        if (useMatchSub4) {
+            options += strsprintf(" -D BM3D_MATCH_SUB4=1 -D BM3D_RANGE=%d", prm->bm3d.bm_range);
         }
         // float加算と整数ドット積の対応可否はホスト側でも拡張有無を確認する。
         // Intel Gen9 (HD 630等) のOpenCL 3.0 NEOでは拡張非対応でも
