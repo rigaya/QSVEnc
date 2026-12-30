@@ -946,10 +946,11 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
     // 約19%高速化するが、Xe以降の256GRF世代(Arc A310等)ではUVのWG並列度低下で逆効果になるため世代で使い分ける。
     const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
     m_analyzeIntelSg16 = (bitDepth == 8) && hasIntelSubgroups && hasIntelReqdSg && isIntelGen11OrOlder;
+    m_analyzeIntelSg16Fused420 = (bitDepth == 8) && hasIntelSubgroups && hasIntelReqdSg && devInfo.vendor_id == 0x8086;
     m_analyzeAmdSg.reset();
     int amdSg = 0;
 #if ENCODER_VCEENC
-    if (!m_analyzeIntelSg16 && bitDepth == 8 && devInfo.vendor_id == 0x1002
+    if (!m_analyzeIntelSg16 && !m_analyzeIntelSg16Fused420 && bitDepth == 8 && devInfo.vendor_id == 0x1002
         && (subgroupSupport == RGYOpenCLSubGroupSupport::STD20KHR || subgroupSupport == RGYOpenCLSubGroupSupport::STD22)
         && (devInfo.wavefront_width_amd == 32 || devInfo.wavefront_width_amd == 64)) {
         amdSg = devInfo.wavefront_width_amd;
@@ -965,7 +966,7 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
                 || subgroupSupport == RGYOpenCLSubGroupSupport::STD22) {
                 programOptions += " -cl-std=CL2.0 -D KFM_UCF_SUBGROUP=1";
             }
-        } else if (i == KFM_PROG_ANALYZE && m_analyzeIntelSg16) {
+        } else if (i == KFM_PROG_ANALYZE && (m_analyzeIntelSg16 || m_analyzeIntelSg16Fused420)) {
             programOptions += " -D KFM_ANALYZE_SUBGROUP=2";
         } else if (i == KFM_PROG_ANALYZE && amdSg > 0) {
             programOptions += strsprintf(" -cl-std=CL2.0 -D KFM_ANALYZE_AMD_SG=%d", amdSg);
@@ -5157,7 +5158,69 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             }
             if (slot->clean) clean = slot->clean->mem();
         }
-        for (int iplane = 0; iplane < targetPlanes; iplane++) {
+        bool fusedAnalyzeLaunched = false;
+        if (useFusedFMCount && m_analyzeIntelSg16Fused420 && !interleavedUV && targetPlanes == 3
+            && RGY_CSP_BIT_DEPTH[csp] == 8) {
+            const auto prevY = getPlane(&src[pair + 0]->frame->frame, RGY_PLANE_Y);
+            const auto cur0Y = getPlane(&src[pair + 1]->frame->frame, RGY_PLANE_Y);
+            const auto cur1Y = getPlane(&src[pair + 2]->frame->frame, RGY_PLANE_Y);
+            const auto prevU = getPlane(&src[pair + 0]->frame->frame, RGY_PLANE_U);
+            const auto cur0U = getPlane(&src[pair + 1]->frame->frame, RGY_PLANE_U);
+            const auto cur1U = getPlane(&src[pair + 2]->frame->frame, RGY_PLANE_U);
+            const auto prevV = getPlane(&src[pair + 0]->frame->frame, RGY_PLANE_V);
+            const auto cur0V = getPlane(&src[pair + 1]->frame->frame, RGY_PLANE_V);
+            const auto cur1V = getPlane(&src[pair + 2]->frame->frame, RGY_PLANE_V);
+            const int gWY = prevY.width >> 2, gHY = prevY.height >> 2;
+            const int gWUV = prevU.width >> 2, gHUV = prevU.height >> 2;
+            if (prevY.ptr[0] && cur0Y.ptr[0] && cur1Y.ptr[0]
+                && prevU.ptr[0] && cur0U.ptr[0] && cur1U.ptr[0]
+                && prevV.ptr[0] && cur0V.ptr[0] && cur1V.ptr[0]
+                && prevY.width == cur0Y.width && prevY.height == cur0Y.height
+                && prevY.width == cur1Y.width && prevY.height == cur1Y.height
+                && prevU.width == cur0U.width && prevU.height == cur0U.height
+                && prevU.width == cur1U.width && prevU.height == cur1U.height
+                && prevU.width == prevV.width && prevU.height == prevV.height
+                && prevV.width == cur0V.width && prevV.height == cur0V.height
+                && prevV.width == cur1V.width && prevV.height == cur1V.height
+                && prevY.pitch[0] == cur0Y.pitch[0] && prevY.pitch[0] == cur1Y.pitch[0]
+                && prevU.pitch[0] == cur0U.pitch[0] && prevU.pitch[0] == cur1U.pitch[0]
+                && prevU.pitch[0] == prevV.pitch[0] && prevV.pitch[0] == cur0V.pitch[0] && prevV.pitch[0] == cur1V.pitch[0]
+                && ((prevY.pitch[0] | prevU.pitch[0]) & 3) == 0
+                && gWY >= 2 && gHY >= 2 && gWUV >= 2 && gHUV >= 2) {
+                const int wY = gWY - 1, hY = gHY - 1;
+                const int wUV = gWUV - 1, hUV = gHUV - 1;
+                const int groupsXY = divCeil(wY, 15);
+                const int groupsYY = divCeil(hY, 16);
+                const int cntY = groupsXY * groupsYY;
+                const int groupsXUV = divCeil(wUV, 15);
+                const int groupsYUV = divCeil(hUV, 16);
+                const int cntUV = groupsXUV * groupsYUV;
+                const int totalGroups = cntY + cntUV * 2;
+                const int baseClean = clean ? slot->cleanOffset : 0;
+                RGYOpenCLEvent countEvent;
+                sts = m_programs[KFM_PROG_ANALYZE].get()->kernel("kernel_kfm_analyze_count_cmflags_clean_sg16_420").config(
+                    queue, RGYWorkSize(16, 8), RGYWorkSize((size_t)totalGroups * 16, 8), { prevCountEvent }, &countEvent).launch(
+                        (cl_mem)pending.countBuf->mem(),
+                        dstOffset,
+                        (cl_mem)prevY.ptr[0], (cl_mem)cur0Y.ptr[0], (cl_mem)cur1Y.ptr[0], prevY.pitch[0],
+                        (cl_mem)prevU.ptr[0], (cl_mem)cur0U.ptr[0], (cl_mem)cur1U.ptr[0],
+                        (cl_mem)prevV.ptr[0], (cl_mem)cur0V.ptr[0], (cl_mem)cur1V.ptr[0], prevU.pitch[0],
+                        wY, hY, wUV, hUV,
+                        groupsXY, cntY, groupsXUV, cntUV,
+                        kfmFrameParity(&src[pair + 1]->frame->frame),
+                        countParity,
+                        KFM_THRESH_MOVE_Y, KFM_THRESH_SHIMA_Y, KFM_THRESH_SHIMA_Y * 3, KFM_CLEAN_THRESH_Y,
+                        KFM_THRESH_MOVE_C, KFM_THRESH_SHIMA_C, KFM_THRESH_SHIMA_C * 3, KFM_CLEAN_THRESH_C,
+                        clean, baseClean, baseClean + sizeY, baseClean + sizeY + (sizeY / 4));
+                if (sts != RGY_ERR_NONE) {
+                    AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_analyze_count_cmflags_clean_sg16_420 (pair %d): %s.\n"), pair, get_err_mes(sts));
+                    return sts;
+                }
+                prevCountEvent = countEvent;
+                fusedAnalyzeLaunched = true;
+            }
+        }
+        for (int iplane = 0; !fusedAnalyzeLaunched && iplane < targetPlanes; iplane++) {
             const bool interleavedChroma = interleavedUV && iplane > 0;
             const auto plane = interleavedChroma ? RGY_PLANE_U : (RGY_PLANE)iplane;
             const int pixelStep = interleavedChroma ? 2 : 1;

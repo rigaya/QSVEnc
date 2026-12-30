@@ -805,6 +805,167 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean_sg16(
         }
     }
 }
+
+// 8bit YV12向け: Y/U/Vの3プレーンを1カーネルへ統合したSIMD16+縦2ブロック融合版。
+// 3起動->1起動のコマンド削減に加え、UVのWGをYと同時実行することでXe世代(Arc A310等)でも
+// UVのWG並列度低下を起こさず縦2ブロック読込(-25%)とbarrier削減(3->1)の恩恵を得る(完全ビット一致)。
+__attribute__((reqd_work_group_size(16, 8, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void kernel_kfm_analyze_count_cmflags_clean_sg16_420(
+    __global FMCount *dst,
+    const int dstOffset,
+    const __global uchar *prevY, const __global uchar *cur0Y, const __global uchar *cur1Y, const int pitchY,
+    const __global uchar *prevU, const __global uchar *cur0U, const __global uchar *cur1U,
+    const __global uchar *prevV, const __global uchar *cur0V, const __global uchar *cur1V, const int pitchUV,
+    const int widthY, const int heightY,
+    const int widthUV, const int heightUV,
+    const int groupsXY, const int cntY,
+    const int groupsXUV, const int cntUV,
+    const int curParity,
+    const int countParity,
+    const int threshMY, const int threshSY, const int threshLSY, const int cleanThreshY,
+    const int threshMC, const int threshSC, const int threshLSC, const int cleanThreshC,
+    __global uchar4 *clean,
+    const int cleanOffsetY, const int cleanOffsetU, const int cleanOffsetV) {
+    const int gid = (int)get_group_id(0);
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+
+    int planeId, gx, gy, width, height;
+    int threshM, threshS, threshLS, cleanThresh, cleanOffset;
+    if (gid < cntY) {
+        planeId = 0;
+        gx = gid % groupsXY;
+        gy = gid / groupsXY;
+        width = widthY; height = heightY;
+        threshM = threshMY; threshS = threshSY; threshLS = threshLSY; cleanThresh = cleanThreshY;
+        cleanOffset = cleanOffsetY;
+    } else if (gid < cntY + cntUV) {
+        planeId = 1;
+        const int g2 = gid - cntY;
+        gx = g2 % groupsXUV;
+        gy = g2 / groupsXUV;
+        width = widthUV; height = heightUV;
+        threshM = threshMC; threshS = threshSC; threshLS = threshLSC; cleanThresh = cleanThreshC;
+        cleanOffset = cleanOffsetU;
+    } else {
+        planeId = 2;
+        const int g2 = gid - cntY - cntUV;
+        gx = g2 % groupsXUV;
+        gy = g2 / groupsXUV;
+        width = widthUV; height = heightUV;
+        threshM = threshMC; threshS = threshSC; threshLS = threshLSC; cleanThresh = cleanThreshC;
+        cleanOffset = cleanOffsetV;
+    }
+
+    const int x = gx * 15 + lx;
+    const int y0 = (gy * 8 + ly) * 2;
+    const int has0 = (y0 < height);
+    const int has1 = (y0 + 1 < height);
+
+    short4 col0 = (short4)0;
+    short4 col1 = (short4)0;
+    // 実行時ポインタ選択によるstateless(a64)化を防ぐため、各プレーン引数から直接ロードする。
+    if (x <= width && has0) {
+        if (planeId == 0) {
+            kfm_analyze_col4_pair_8bit((const __global uchar4 *)cur0Y, (const __global uchar4 *)cur1Y, pitchY >> 2, curParity, x, y0, has1, &col0, &col1);
+        } else if (planeId == 1) {
+            kfm_analyze_col4_pair_8bit((const __global uchar4 *)cur0U, (const __global uchar4 *)cur1U, pitchUV >> 2, curParity, x, y0, has1, &col0, &col1);
+        } else {
+            kfm_analyze_col4_pair_8bit((const __global uchar4 *)cur0V, (const __global uchar4 *)cur1V, pitchUV >> 2, curParity, x, y0, has1, &col0, &col1);
+        }
+    }
+
+    const uint2 c0u = as_uint2(col0);
+    const short4 col0R = as_short4((uint2)(
+        intel_sub_group_shuffle_down(c0u.x, 0u, 1u),
+        intel_sub_group_shuffle_down(c0u.y, 0u, 1u)));
+    const uint2 c1u = as_uint2(col1);
+    const short4 col1R = as_short4((uint2)(
+        intel_sub_group_shuffle_down(c1u.x, 0u, 1u),
+        intel_sub_group_shuffle_down(c1u.y, 0u, 1u)));
+
+    uint pack0 = 0u;
+    uint pack1 = 0u;
+    const bool validX = (lx < 15) && (x < width);
+    if (validX && has0) {
+        const uchar4 curBlock = convert_uchar4(clamp((col0 + col0R) >> (short4)4, (short4)0, (short4)255));
+        uchar2 v0 = (uchar2)(curBlock.x, curBlock.y);
+        uchar2 v1 = (uchar2)(curBlock.z, curBlock.w);
+        if (v0.y <= cleanThresh && v0.x > 0) {
+            uchar prevMove1;
+            if (planeId == 0)      prevMove1 = kfm_analyze_block_move1(prevY, cur0Y, pitchY, 1, 0, x, y0);
+            else if (planeId == 1) prevMove1 = kfm_analyze_block_move1(prevU, cur0U, pitchUV, 1, 0, x, y0);
+            else                   prevMove1 = kfm_analyze_block_move1(prevV, cur0V, pitchUV, 1, 0, x, y0);
+            if (prevMove1 <= cleanThresh) {
+                v0.x = 0;
+            }
+        }
+        if (curBlock.y <= cleanThresh && v1.y <= cleanThresh) {
+            v1.x = 0;
+        }
+        if (clean) {
+            clean[cleanOffset + y0 * (width + 1) + x] = (uchar4)(v0, v1);
+        }
+        pack0 += (uint)(v0.y >= threshM) | ((uint)(v0.x >= threshS) << 10) | ((uint)(v0.x >= threshLS) << 20);
+        pack1 += (uint)(v1.y >= threshM) | ((uint)(v1.x >= threshS) << 10) | ((uint)(v1.x >= threshLS) << 20);
+    }
+    if (validX && has1) {
+        const int y1 = y0 + 1;
+        const uchar4 curBlock = convert_uchar4(clamp((col1 + col1R) >> (short4)4, (short4)0, (short4)255));
+        uchar2 v0 = (uchar2)(curBlock.x, curBlock.y);
+        uchar2 v1 = (uchar2)(curBlock.z, curBlock.w);
+        if (v0.y <= cleanThresh && v0.x > 0) {
+            uchar prevMove1;
+            if (planeId == 0)      prevMove1 = kfm_analyze_block_move1(prevY, cur0Y, pitchY, 1, 0, x, y1);
+            else if (planeId == 1) prevMove1 = kfm_analyze_block_move1(prevU, cur0U, pitchUV, 1, 0, x, y1);
+            else                   prevMove1 = kfm_analyze_block_move1(prevV, cur0V, pitchUV, 1, 0, x, y1);
+            if (prevMove1 <= cleanThresh) {
+                v0.x = 0;
+            }
+        }
+        if (curBlock.y <= cleanThresh && v1.y <= cleanThresh) {
+            v1.x = 0;
+        }
+        if (clean) {
+            clean[cleanOffset + y1 * (width + 1) + x] = (uchar4)(v0, v1);
+        }
+        pack0 += (uint)(v0.y >= threshM) | ((uint)(v0.x >= threshS) << 10) | ((uint)(v0.x >= threshLS) << 20);
+        pack1 += (uint)(v1.y >= threshM) | ((uint)(v1.x >= threshS) << 10) | ((uint)(v1.x >= threshLS) << 20);
+    }
+
+    const uint sg0 = sub_group_reduce_add(pack0);
+    const uint sg1 = sub_group_reduce_add(pack1);
+    __local uint lpack0[8];
+    __local uint lpack1[8];
+    if (lx == 0) {
+        lpack0[ly] = sg0;
+        lpack1[ly] = sg1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (ly == 0) {
+        const uint total0 = sub_group_reduce_add((lx < 8) ? lpack0[lx] : 0u);
+        const uint total1 = sub_group_reduce_add((lx < 8) ? lpack1[lx] : 0u);
+        if (lx == 0) {
+            dst += dstOffset;
+            const int idx0 = (countParity == 0) ? 1 : 0;
+            const int idx1 = 1 - idx0;
+            const uint m0 = total0 & 1023u;
+            const uint s0 = (total0 >> 10) & 1023u;
+            const uint ls0 = (total0 >> 20) & 1023u;
+            const uint m1 = total1 & 1023u;
+            const uint s1 = (total1 >> 10) & 1023u;
+            const uint ls1 = (total1 >> 20) & 1023u;
+            if (m0)  atomic_add((volatile __global int *)&dst[idx0].move, (int)m0);
+            if (s0)  atomic_add((volatile __global int *)&dst[idx0].shima, (int)s0);
+            if (ls0) atomic_add((volatile __global int *)&dst[idx0].lshima, (int)ls0);
+            if (m1)  atomic_add((volatile __global int *)&dst[idx1].move, (int)m1);
+            if (s1)  atomic_add((volatile __global int *)&dst[idx1].shima, (int)s1);
+            if (ls1) atomic_add((volatile __global int *)&dst[idx1].lshima, (int)ls1);
+        }
+    }
+}
 #endif
 
 #ifdef KFM_ANALYZE_AMD
