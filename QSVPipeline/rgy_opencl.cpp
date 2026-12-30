@@ -2987,8 +2987,43 @@ RGY_ERR RGYOpenCLContext::copyFrameField(RGYFrameInfo *dst, const RGYFrameInfo *
     }
 
     RGY_ERR err = RGY_ERR_NONE;
-    const bool copied = srcMode == RGYFrameCopyMode::FRAME && dstMode == RGYFrameCopyMode::FRAME && srcCrop == nullptr
+    bool copied = srcMode == RGYFrameCopyMode::FRAME && dstMode == RGYFrameCopyMode::FRAME && srcCrop == nullptr
         && copyFrameKernel(dst, src, queue, wait_events, event, perfLabel);
+    // 8bit NV12のGPUイメージ -> GPUバッファ転送はY/UVを1起動へ融合し、4B一括ストアで書き出す。
+    if (!copied && srcMode == RGYFrameCopyMode::FRAME && dstMode == RGYFrameCopyMode::FRAME && srcCrop == nullptr
+        && src->csp == RGY_CSP_NV12 && dst->csp == RGY_CSP_NV12
+        && (src->mem_type == RGY_MEM_TYPE_GPU_IMAGE || src->mem_type == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED)
+        && dst->mem_type == RGY_MEM_TYPE_GPU
+        && src->width == dst->width && src->height == dst->height
+        && src->width > 0 && src->height > 0 && (src->width & 3) == 0 && (src->height & 1) == 0) {
+        const auto srcY = getPlane(src, RGY_PLANE_Y);
+        const auto srcC = getPlane(src, RGY_PLANE_C);
+        const auto dstY = getPlane(dst, RGY_PLANE_Y);
+        const auto dstC = getPlane(dst, RGY_PLANE_C);
+        if (srcY.ptr[0] && srcC.ptr[0] && dstY.ptr[0] && dstC.ptr[0]
+            && ((dstY.pitch[0] | dstC.pitch[0]) & 3) == 0) {
+            auto copyProgram = getCspCopyProgram(dstY, srcY);
+            if (copyProgram) {
+                auto kernel = copyProgram->kernel("kernel_copy_nv12_img_to_buf", true);
+                if (kernel.get() && kernel.get()->get()) {
+                    const int widthY4 = dstY.width >> 2;
+                    const int heightUV = dstY.height >> 1;
+                    RGYWorkSize local(32, 8);
+                    RGYWorkSize global(widthY4, dstY.height + heightUV);
+                    err = kernel.config(queue, local, global, wait_events, event).setPerfLabel(perfLabel).launch(
+                        (cl_mem)dstY.ptr[0], dstY.pitch[0],
+                        (cl_mem)dstC.ptr[0], dstC.pitch[0],
+                        (cl_mem)srcY.ptr[0], (cl_mem)srcC.ptr[0],
+                        widthY4, dstY.height);
+                    if (err != RGY_ERR_NONE) {
+                        CL_LOG(RGY_LOG_ERROR, _T("error at kernel_copy_nv12_img_to_buf: %s.\n"), get_err_mes(err));
+                        return err;
+                    }
+                    copied = true;
+                }
+            }
+        }
+    }
     // NNEDIがYを直接出力済みなら、プレーン別コピーでも最初の色差に入力待ちを引き継ぐ。
     const int firstPlane = !copied && srcMode == RGYFrameCopyMode::FRAME && dstMode == RGYFrameCopyMode::FRAME
         && !srcCrop && RGY_CSP_PLANES[dst->csp] == 3 && src->mem_type == RGY_MEM_TYPE_GPU && dst->mem_type == RGY_MEM_TYPE_GPU

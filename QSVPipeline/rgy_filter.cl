@@ -417,6 +417,42 @@ __kernel void kernel_copy_plane_nv12(
     }
 }
 
+#if IMAGE_SRC && !IMAGE_DST && in_bit_depth == 8 && out_bit_depth == 8 && out_shift == 0
+// 8bit GPUイメージ -> GPUバッファ向け: NV12のYとUVのコピーを1起動へ融合し、
+// Yは4画素(4B)・UVは2組(4B)を1回のuint一括ストアで書き出す(無駄スレッド0)。
+__attribute__((reqd_work_group_size(32, 8, 1)))
+__kernel void kernel_copy_nv12_img_to_buf(
+    __global uchar *restrict dstY, int dstPitchY,
+    __global uchar *restrict dstC, int dstPitchC,
+    __read_only image2d_t srcY,
+    __read_only image2d_t srcC,
+    int widthY4, int heightY
+) {
+    const int gx = (int)get_global_id(0);
+    const int gy = (int)get_global_id(1);
+    const int heightUV = heightY >> 1;
+    if (gx >= widthY4 || gy >= heightY + heightUV) {
+        return;
+    }
+    const int x0 = gx << 2;
+    if (gy < heightY) {
+        const uchar4 pix = (uchar4)(
+            LOAD(srcY, x0 + 0, gy),
+            LOAD(srcY, x0 + 1, gy),
+            LOAD(srcY, x0 + 2, gy),
+            LOAD(srcY, x0 + 3, gy));
+        *(__global uint *)(dstY + gy * dstPitchY + x0) = as_uint(pix);
+    } else {
+        const int uv_y = gy - heightY;
+        const int uv_x = gx << 1;
+        TypeIn u0, v0, u1, v1;
+        LOAD_NV12_UV(srcC, u0, v0, uv_x + 0, uv_y, 0, 0);
+        LOAD_NV12_UV(srcC, u1, v1, uv_x + 1, uv_y, 0, 0);
+        *(__global uint *)(dstC + uv_y * dstPitchC + x0) = as_uint((uchar4)((uchar)u0, (uchar)v0, (uchar)u1, (uchar)v1));
+    }
+}
+#endif
+
 __kernel void kernel_crop_nv12_yv12(
 #if IMAGE_DST
     __write_only image2d_t dstU,
