@@ -695,7 +695,7 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
             const int sx1 = min(width - 1, colBase + 1) + srcXOffset;
             const int sx2 = min(width - 1, colBase + 2) + srcXOffset;
             const int sx3 = min(width - 1, colBase + 3) + srcXOffset;
-            #pragma unroll
+            __attribute__((opencl_unroll_hint(1)))
             for (int i = 0; i < 12; i++) {
                 const __global uchar *rowPtr = src + ((begin0 + i) * srcYStep + srcYOffset) * srcPitch;
                 const float4 px = convert_float4((uchar4)(rowPtr[sx0], rowPtr[sx1], rowPtr[sx2], rowPtr[sx3]));
@@ -719,12 +719,12 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
         const int sx2 = min(width - 1, colBase + 2) + srcXOffset;
         const int sx3 = min(width - 1, colBase + 3) + srcXOffset;
         uchar4 uRows[4];
-        #pragma unroll
+        __attribute__((opencl_unroll_hint(1)))
         for (int r = 0; r < 4; r++) {
             const int row = min(y + r, height - 1);
             const int beginR = offsetV[row];
             float4 sum = (float4)0.0f;
-            #pragma unroll
+            __attribute__((opencl_unroll_hint(1)))
             for (int i = 0; i < 9; i++) {
                 const int iy = min(beginR + i, height - 1);
                 const __global uchar *rowPtr = src + (iy * srcYStep + srcYOffset) * srcPitch;
@@ -817,8 +817,189 @@ __kernel void kernel_kfm_ucf_preprocess_fast8(
 }
 
 // 8bit 3プレーン平面形式(YV12等)向け2フィールド×3プレーン(計6枚)一括UCF前処理。
+#if bit_depth == 8 && defined(KFM_UCF_PREPROCESS_BTI) && KFM_UCF_PREPROCESS_BTI
+// 実行時ポインタ選択によるstateless(a64)化を防ぐため、各プレーン引数から直接BTIアクセスするヘルパ。
+static inline void kfm_ucf_preprocess_fast8_plane_bti(
+    __global uchar *dst0, __global uchar *dst1, const int useDst1,
+    const int dstPitch,
+    const __global uchar *src, const int srcPitch,
+    const int width, const int height,
+    const int srcXOffset, const int srcYOffset,
+    const __global int *offsetV, const __global float *coeffV,
+    const __global int *offsetH, const __global float *coeffH,
+    const int gx, const int gy,
+    const int nmin, const int range,
+    __local uint *tile, __local float *lCoeffV) {
+    const int lane = (int)get_local_id(0);
+    const int baseX = gx * 240;
+    const int y = gy * 4;
+    if (y >= height || baseX >= width) {
+        return;
+    }
+    const int origin = offsetH[baseX];
+    const int alignedOrigin = max(origin & ~3, 0);
+    const int begin0 = offsetV[y];
+    const int fastV = (y + 3 < height && offsetV[y + 3] == begin0 + 3);
+
+    if (fastV && lane < 36) {
+        lCoeffV[lane] = coeffV[y * 9 + lane];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int colBase = alignedOrigin + lane * 4;
+    if (fastV) {
+        float4 v0 = (float4)0.0f, v1 = (float4)0.0f, v2 = (float4)0.0f, v3 = (float4)0.0f;
+        const int alignedLoad = (colBase + 3 < width) && (((srcPitch | srcXOffset) & 3) == 0);
+        if (alignedLoad) {
+            const int sx = colBase + srcXOffset;
+            #pragma unroll
+            for (int i = 0; i < 12; i++) {
+                const float4 px = convert_float4(as_uchar4(*(const __global uint *)(src + ((begin0 + i) * 2 + srcYOffset) * srcPitch + sx)));
+                if (i < 9)               v0 = fma(px, (float4)lCoeffV[ 0 + i    ], v0);
+                if (i >= 1 && i < 10)    v1 = fma(px, (float4)lCoeffV[ 9 + i - 1], v1);
+                if (i >= 2 && i < 11)    v2 = fma(px, (float4)lCoeffV[18 + i - 2], v2);
+                if (i >= 3)              v3 = fma(px, (float4)lCoeffV[27 + i - 3], v3);
+            }
+        } else {
+            const int sx0 = min(width - 1, colBase + 0) + srcXOffset;
+            const int sx1 = min(width - 1, colBase + 1) + srcXOffset;
+            const int sx2 = min(width - 1, colBase + 2) + srcXOffset;
+            const int sx3 = min(width - 1, colBase + 3) + srcXOffset;
+            __attribute__((opencl_unroll_hint(1)))
+            for (int i = 0; i < 12; i++) {
+                const __global uchar *rowPtr = src + ((begin0 + i) * 2 + srcYOffset) * srcPitch;
+                const float4 px = convert_float4((uchar4)(rowPtr[sx0], rowPtr[sx1], rowPtr[sx2], rowPtr[sx3]));
+                if (i < 9)               v0 = fma(px, (float4)lCoeffV[ 0 + i    ], v0);
+                if (i >= 1 && i < 10)    v1 = fma(px, (float4)lCoeffV[ 9 + i - 1], v1);
+                if (i >= 2 && i < 11)    v2 = fma(px, (float4)lCoeffV[18 + i - 2], v2);
+                if (i >= 3)              v3 = fma(px, (float4)lCoeffV[27 + i - 3], v3);
+            }
+        }
+        const uchar4 u0 = convert_uchar4(convert_int4(clamp(v0, 0.0f, 255.0f) + 0.5f));
+        const uchar4 u1 = convert_uchar4(convert_int4(clamp(v1, 0.0f, 255.0f) + 0.5f));
+        const uchar4 u2 = convert_uchar4(convert_int4(clamp(v2, 0.0f, 255.0f) + 0.5f));
+        const uchar4 u3 = convert_uchar4(convert_int4(clamp(v3, 0.0f, 255.0f) + 0.5f));
+        tile[lane * 4 + 0] = as_uint((uchar4)(u0.x, u1.x, u2.x, u3.x));
+        tile[lane * 4 + 1] = as_uint((uchar4)(u0.y, u1.y, u2.y, u3.y));
+        tile[lane * 4 + 2] = as_uint((uchar4)(u0.z, u1.z, u2.z, u3.z));
+        tile[lane * 4 + 3] = as_uint((uchar4)(u0.w, u1.w, u2.w, u3.w));
+    } else {
+        const int sx0 = min(width - 1, colBase + 0) + srcXOffset;
+        const int sx1 = min(width - 1, colBase + 1) + srcXOffset;
+        const int sx2 = min(width - 1, colBase + 2) + srcXOffset;
+        const int sx3 = min(width - 1, colBase + 3) + srcXOffset;
+        uchar4 uRows[4];
+        __attribute__((opencl_unroll_hint(1)))
+        for (int r = 0; r < 4; r++) {
+            const int row = min(y + r, height - 1);
+            const int beginR = offsetV[row];
+            float4 sum = (float4)0.0f;
+            __attribute__((opencl_unroll_hint(1)))
+            for (int i = 0; i < 9; i++) {
+                const int iy = min(beginR + i, height - 1);
+                const __global uchar *rowPtr = src + (iy * 2 + srcYOffset) * srcPitch;
+                const uchar4 px = (uchar4)(rowPtr[sx0], rowPtr[sx1], rowPtr[sx2], rowPtr[sx3]);
+                sum = fma(convert_float4(px), (float4)coeffV[row * 9 + i], sum);
+            }
+            uRows[r] = convert_uchar4(convert_int4(clamp(sum, 0.0f, 255.0f) + 0.5f));
+        }
+        tile[lane * 4 + 0] = as_uint((uchar4)(uRows[0].x, uRows[1].x, uRows[2].x, uRows[3].x));
+        tile[lane * 4 + 1] = as_uint((uchar4)(uRows[0].y, uRows[1].y, uRows[2].y, uRows[3].y));
+        tile[lane * 4 + 2] = as_uint((uchar4)(uRows[0].z, uRows[1].z, uRows[2].z, uRows[3].z));
+        tile[lane * 4 + 3] = as_uint((uchar4)(uRows[0].w, uRows[1].w, uRows[2].w, uRows[3].w));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lane >= 60) {
+        return;
+    }
+    const int x = baseX + lane * 4;
+    if (x >= width) {
+        return;
+    }
+    const int stride = (width + 3) & ~3;
+    const int start0 = offsetH[x] - alignedOrigin;
+    const int fastH = (x + 3 < width) && (y + 3 < height) && ((dstPitch & 3) == 0)
+        && (offsetH[x + 3] == offsetH[x] + 3) && (start0 >= 0) && (start0 + 11 < 256);
+    if (fastH) {
+        float4 c0 = convert_float4(as_uchar4(tile[start0 + 0]));
+        float4 c1 = convert_float4(as_uchar4(tile[start0 + 1]));
+        float4 c2 = convert_float4(as_uchar4(tile[start0 + 2]));
+        float4 sum0 = (float4)0.0f, sum1 = (float4)0.0f, sum2 = (float4)0.0f, sum3 = (float4)0.0f;
+        const int stride4 = stride >> 2;
+        const int x4 = x >> 2;
+        const __global float4 *coeffH4 = (const __global float4 *)coeffH;
+        #pragma unroll
+        for (int i = 0; i < 9; i++) {
+            const float4 c3 = convert_float4(as_uchar4(tile[start0 + i + 3]));
+            const float4 cH = coeffH4[i * stride4 + x4];
+            sum0 = fma((float4)(c0.x, c1.x, c2.x, c3.x), cH, sum0);
+            sum1 = fma((float4)(c0.y, c1.y, c2.y, c3.y), cH, sum1);
+            sum2 = fma((float4)(c0.z, c1.z, c2.z, c3.z), cH, sum2);
+            sum3 = fma((float4)(c0.w, c1.w, c2.w, c3.w), cH, sum3);
+            c0 = c1; c1 = c2; c2 = c3;
+        }
+        const int4 n0 = convert_int4(clamp(sum0, 0.0f, 255.0f) + 0.5f);
+        const int4 n1 = convert_int4(clamp(sum1, 0.0f, 255.0f) + 0.5f);
+        const int4 n2 = convert_int4(clamp(sum2, 0.0f, 255.0f) + 0.5f);
+        const int4 n3 = convert_int4(clamp(sum3, 0.0f, 255.0f) + 0.5f);
+        uchar4 o0, o1, o2, o3;
+        if (((srcPitch | srcXOffset) & 3) == 0) {
+            const int sx = x + srcXOffset;
+            o0 = as_uchar4(*(const __global uint *)(src + ((y + 0) * 2 + srcYOffset) * srcPitch + sx));
+            o1 = as_uchar4(*(const __global uint *)(src + ((y + 1) * 2 + srcYOffset) * srcPitch + sx));
+            o2 = as_uchar4(*(const __global uint *)(src + ((y + 2) * 2 + srcYOffset) * srcPitch + sx));
+            o3 = as_uchar4(*(const __global uint *)(src + ((y + 3) * 2 + srcYOffset) * srcPitch + sx));
+        } else {
+            o0 = vload4(0, src + ((y + 0) * 2 + srcYOffset) * srcPitch + x + srcXOffset);
+            o1 = vload4(0, src + ((y + 1) * 2 + srcYOffset) * srcPitch + x + srcXOffset);
+            o2 = vload4(0, src + ((y + 2) * 2 + srcYOffset) * srcPitch + x + srcXOffset);
+            o3 = vload4(0, src + ((y + 3) * 2 + srcYOffset) * srcPitch + x + srcXOffset);
+        }
+        const uint w0 = as_uint(convert_uchar4(kfm_ucf_limiter4((convert_int4(o0) - n0 + 256) >> 1, 128, 255, nmin, range)));
+        const uint w1 = as_uint(convert_uchar4(kfm_ucf_limiter4((convert_int4(o1) - n1 + 256) >> 1, 128, 255, nmin, range)));
+        const uint w2 = as_uint(convert_uchar4(kfm_ucf_limiter4((convert_int4(o2) - n2 + 256) >> 1, 128, 255, nmin, range)));
+        const uint w3 = as_uint(convert_uchar4(kfm_ucf_limiter4((convert_int4(o3) - n3 + 256) >> 1, 128, 255, nmin, range)));
+        if (!useDst1) {
+            *((__global uint *)(dst0 + (y + 0) * dstPitch + x)) = w0;
+            *((__global uint *)(dst0 + (y + 1) * dstPitch + x)) = w1;
+            *((__global uint *)(dst0 + (y + 2) * dstPitch + x)) = w2;
+            *((__global uint *)(dst0 + (y + 3) * dstPitch + x)) = w3;
+        } else {
+            *((__global uint *)(dst1 + (y + 0) * dstPitch + x)) = w0;
+            *((__global uint *)(dst1 + (y + 1) * dstPitch + x)) = w1;
+            *((__global uint *)(dst1 + (y + 2) * dstPitch + x)) = w2;
+            *((__global uint *)(dst1 + (y + 3) * dstPitch + x)) = w3;
+        }
+        return;
+    }
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int c = 0; c < 4; c++) {
+        const int px = x + c;
+        if (px >= width) break;
+        const int start = offsetH[px] - alignedOrigin;
+        float4 sum = (float4)0.0f;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int i = 0; i < 9; i++) {
+            sum = fma(convert_float4(as_uchar4(tile[start + i])), (float4)coeffH[i * stride + px], sum);
+        }
+        const int4 noise = convert_int4(clamp(sum, 0.0f, 255.0f) + 0.5f);
+        __attribute__((opencl_unroll_hint(1)))
+        for (int r = 0; r < 4; r++) {
+            if (y + r < height) {
+                const int original = (int)src[((y + r) * 2 + srcYOffset) * srcPitch + px + srcXOffset];
+                const uchar val = (uchar)kfm_ucf_limiter((original - noise[r] + 256) >> 1, 128, 255, nmin, range);
+                if (!useDst1) dst0[(y + r) * dstPitch + px] = val;
+                else          dst1[(y + r) * dstPitch + px] = val;
+            }
+        }
+    }
+}
+#endif
+
 // 6回のカーネル起動を1回に融合してU/Vの低占有率と起動オーバーヘッドを解消しつつ、
-// 4行タイル構成を維持してSIMD16・スピル0を確保する(完全ビット一致)。
+// 4行タイル構成と静的ポインタBTIアクセスを維持してSIMD16・スピル0を確保する(完全ビット一致)。
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void kernel_kfm_ucf_preprocess_fast8_420_both(
     __global uchar *dstY0, __global uchar *dstU0, __global uchar *dstV0,
@@ -838,7 +1019,41 @@ __kernel void kernel_kfm_ucf_preprocess_fast8_420_both(
     const int gz = (int)get_group_id(2);
     const int gxRaw = (int)get_group_id(0);
     const int gyRaw = (int)get_group_id(1);
+#if defined(KFM_UCF_PREPROCESS_BTI) && KFM_UCF_PREPROCESS_BTI
+    __local uint tile[256];
+    __local float lCoeffV[36];
 
+    if (gz < 2) {
+        if (gxRaw >= groupsX_Y || gyRaw >= groupsY_Y) return;
+        kfm_ucf_preprocess_fast8_plane_bti(
+            dstY0, dstY1, gz, dstPitchY,
+            srcY, srcPitchY, widthY, heightY,
+            srcXOffY, srcYOffY0 + gz,
+            offsetVY, coeffVY, offsetHY, coeffHY,
+            gxRaw, gyRaw, nmin, range, tile, lCoeffV);
+    } else {
+        const int isV = (gxRaw >= groupsX_UV) ? 1 : 0;
+        const int parity = (gyRaw >= groupsY_UV) ? 1 : 0;
+        const int gx = isV ? (gxRaw - groupsX_UV) : gxRaw;
+        const int gy = parity ? (gyRaw - groupsY_UV) : gyRaw;
+        if (gx >= groupsX_UV || gy >= groupsY_UV) return;
+        if (!isV) {
+            kfm_ucf_preprocess_fast8_plane_bti(
+                dstU0, dstU1, parity, dstPitchUV,
+                srcU, srcPitchUV, widthUV, heightUV,
+                srcXOffUV, srcYOffUV0 + parity,
+                offsetVUV, coeffVUV, offsetHUV, coeffHUV,
+                gx, gy, nmin, range, tile, lCoeffV);
+        } else {
+            kfm_ucf_preprocess_fast8_plane_bti(
+                dstV0, dstV1, parity, dstPitchUV,
+                srcV, srcPitchUV, widthUV, heightUV,
+                srcXOffUV, srcYOffUV0 + parity,
+                offsetVUV, coeffVUV, offsetHUV, coeffHUV,
+                gx, gy, nmin, range, tile, lCoeffV);
+        }
+    }
+#else
     __global uchar *dst;
     const __global uchar *src;
     const __global int *offsetV;
@@ -1038,6 +1253,7 @@ __kernel void kernel_kfm_ucf_preprocess_fast8_420_both(
             }
         }
     }
+#endif
 #endif
 }
 

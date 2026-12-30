@@ -945,6 +945,7 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
     // Gen9/Gen11等の128GRF世代ではSLM 4KBと3回barrierの負荷が大きいためSIMD16+2ブロック融合版が
     // 約19%高速化するが、Xe以降の256GRF世代(Arc A310等)ではUVのWG並列度低下で逆効果になるため世代で使い分ける。
     const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
+    const bool isIntelXeOrNewer = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) >= 12);
     m_analyzeIntelSg16 = (bitDepth == 8) && hasIntelSubgroups && hasIntelReqdSg && isIntelGen11OrOlder;
     m_analyzeIntelSg16Fused420 = (bitDepth == 8) && hasIntelSubgroups && hasIntelReqdSg && devInfo.vendor_id == 0x8086;
     m_analyzeAmdSg.reset();
@@ -965,6 +966,11 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
             } else if (subgroupSupport == RGYOpenCLSubGroupSupport::STD20KHR
                 || subgroupSupport == RGYOpenCLSubGroupSupport::STD22) {
                 programOptions += " -cl-std=CL2.0 -D KFM_UCF_SUBGROUP=1";
+            }
+            // Xe以降では静的ポインタ分岐によるBTI化がa64 stateless削減で大きく効くが、
+            // Gen9等ではコードサイズ増によるI-cache悪化が大きいため世代で切り替える。
+            if (isIntelXeOrNewer) {
+                programOptions += " -D KFM_UCF_PREPROCESS_BTI=1";
             }
         } else if (i == KFM_PROG_ANALYZE && (m_analyzeIntelSg16 || m_analyzeIntelSg16Fused420)) {
             programOptions += " -D KFM_ANALYZE_SUBGROUP=2";
