@@ -395,8 +395,8 @@ static inline void match_group(
     const int ref_id = rgy * ref_count_x + rgx;
     const int packed = bit_depth == 8 && !guide;
     const int candidates = packed && BM3D_PACKED_DOT ? 8 : 4;
-    // 上位候補の保持でレジスタが不足する場合、途中打ち切りまでに使う参照行を優先する。
-    const int cache_rows = (packed || gcap <= 8) ? 8 : (gcap <= 16 ? 4 : 1);
+    // Top-Kを1ワードパックしてレジスタを半減させるため、gcap<=16でも全8行をキャッシュできる。
+    const int cache_rows = (packed || gcap <= 16) ? 8 : 4;
     float8 ref[8];
 #if BM3D_PACKED_DOT
     uint2 ref_words[8];
@@ -413,19 +413,23 @@ static inline void match_group(
         }
 #endif
     }
-    float distances[GROUP_SIZE];
+    // 全経路で上位15bitに距離、下位17bitに位置を1ワードパックする。
+    // これによりDP4A非対応デバイス(Gen9等)の8bit経路でも最下位距離による早期打ち切りが正しく効き、
+    // さらにfloat配列(distances)を廃してレジスタ消費・スピルを大幅削減する。
     uint positions[GROUP_SIZE];
     #pragma unroll
     for (int i = 0; i < GROUP_SIZE; i++) {
-        distances[i] = 1e30f;
         positions[i] = 0xffffffffu;
     }
+    const float inv_thresh_scale = (threshold > 0.0f) ? (32766.0f / threshold) : 0.0f;
+    const float thresh_step = threshold * (1.0f / 32766.0f);
     int count = 0;
 #if !TEMPORAL
     const int ring_filled = 0;
 #endif
     // 8bit原画では先頭を4バイト境界まで戻し、両端の範囲外候補を挿入前に除く。
     const int first = -bm_range - (packed ? ((rx - bm_range) & 3) : 0);
+    const int wy_count = 2 * bm_range + 1;
     for (int back = 0; back <= ring_filled; back++) {
         const __global uchar *frame = src;
         int pitch = srcPitch;
@@ -436,29 +440,34 @@ static inline void match_group(
             pitch = ring_pitch;
         }
 #endif
-        for (int wy = -bm_range; wy <= bm_range; wy++) {
+        // 中心行(wy=0, 自己ブロック近傍)から外向き(0, +1, -1, +2, -2, ...)へ走査し、
+        // 序盤でTop-Kの上限距離を急激に引き締めて以降の早期打ち切り効率を最大化する。
+        for (int wy_i = 0; wy_i < wy_count; wy_i++) {
+            const int wy = (wy_i & 1) ? ((wy_i + 1) >> 1) : -(wy_i >> 1);
             for (int wx = first; wx <= bm_range; wx += candidates) {
                 // 各行のSSDは非負。全候補が閾値または現在の最下位を超えたら残りを省く。
                 const int x = rx + wx;
                 float8 dist = 0.0f;
+                const uint worst_q = positions[gcap - 1] >> 17;
 #if BM3D_PACKED_DOT
                 if (packed) {
-                    const uint limit = min((uint)threshold, positions[gcap - 1] >> 17);
+                    const uint limit = min((uint)threshold, worst_q);
                     uint8 sum = 0;
                     #pragma unroll
                     for (int j = 0; j < 8; j++) {
                         const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
                         const uint4 words = match_words(row, pitch, x, W);
                         sum += match_ssd_row(ref_words[j], ref_sq[j], words);
-                        if ((j == 1 || j == 4) && all(sum > limit)) break;
+                        if ((j == 0 || j == 1 || j == 3 || j == 5) && all(sum > limit)) break;
                     }
                     if (all(sum > limit)) continue;
                     dist = convert_float8(sum);
                 } else
 #endif
                 {
-                    // 16bitでは整数SSDが32bitを超えるため、差分からfloatで計算する。
-                    const float limit = fmin(threshold, distances[gcap - 1]);
+                    const float limit = packed
+                        ? fmin(threshold, (float)worst_q)
+                        : ((worst_q < 32767u) ? ((float)(worst_q + 1u) * thresh_step) : threshold);
                     float nearest = 0.0f;
                     #pragma unroll
                     for (int j = 0; j < 8; j++) {
@@ -468,7 +477,7 @@ static inline void match_group(
                         #pragma unroll
                         for (int i = 0; i < 8; i++) {
                             const float4 diff = r[i] - (float4)(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
-                            dist.lo += diff * diff;
+                            dist.lo = fma(diff, diff, dist.lo);
                         }
                         // 部分SSDの最小値でも上限を超えたら、4候補の残りの行を読まない。
                         nearest = fmin(fmin(dist.x, dist.y), fmin(dist.z, dist.w));
@@ -482,29 +491,15 @@ static inline void match_group(
                     if (wx + c < -bm_range || wx + c > bm_range || d > threshold) continue;
                     // 下位17bitは探索順（履歴3bit、縦横各7bit）。同距離は先着優先。
                     const uint pos = (back << 14) | ((wy + 32) << 7) | (wx + c + 32);
-                    if (packed) {
-                        // 8bit原画の採用範囲は整数SSDで0〜2500。位置と合わせて1ワードで比較できる。
-                        const uint key = ((uint)d << 17) | pos;
-                        if (key >= positions[gcap - 1]) continue;
-                        // 挿入後の各順位は、元の隣接2要素の間に新しいキーを収めた値になる。
-                        #pragma unroll
-                        for (int i = gcap - 1; i > 0; i--) {
-                            positions[i] = clamp(key, positions[i - 1], positions[i]);
-                        }
-                        positions[0] = min(positions[0], key);
-                    } else {
-                        if (d >= distances[gcap - 1]) continue;
-                        #pragma unroll
-                        for (int i = gcap - 1; i > 0; i--) {
-                            const uint p = d < distances[i - 1] ? positions[i - 1] : pos;
-                            positions[i] = d < distances[i] ? p : positions[i];
-                            distances[i] = clamp(d, distances[i - 1], distances[i]);
-                        }
-                        if (d < distances[0]) {
-                            distances[0] = d;
-                            positions[0] = pos;
-                        }
+                    const uint qd = packed ? (uint)d : min((uint)rint(d * inv_thresh_scale), 32766u);
+                    const uint key = (qd << 17) | pos;
+                    if (key >= positions[gcap - 1]) continue;
+                    // 挿入後の各順位は、元の隣接2要素の間に新しいキーを収めた値になる。
+                    #pragma unroll
+                    for (int i = gcap - 1; i > 0; i--) {
+                        positions[i] = clamp(key, positions[i - 1], positions[i]);
                     }
+                    positions[0] = min(positions[0], key);
                     count = min(count + 1, gcap);
                 }
             }
