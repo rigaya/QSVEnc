@@ -188,8 +188,27 @@ protected:
     };
     struct KfmContainsCombeReadback {
         bool submitted;
+        RGYCLBuf *countBuf;
+        RGYOpenCLEvent *unmapEvent;
 
-        KfmContainsCombeReadback() : submitted(false) {};
+        KfmContainsCombeReadback() : submitted(false), countBuf(nullptr), unmapEvent(nullptr) {};
+    };
+    struct KfmMaskPrefetchSlot {
+        std::unique_ptr<RGYCLBuf> countBuf;
+        RGYOpenCLEvent countUnmapEvent;
+        std::unique_ptr<RGYCLFrame> switchFlagFrame;
+        std::unique_ptr<RGYCLFrame> containsCombeFrame;
+    };
+    struct KfmMaskPrefetchEntry {
+        KfmCleanSuperMode mode;
+        int frameIndex;
+        bool resolved;
+        cl_uint count;
+        RGYOpenCLEvent maskEvent;
+        KfmContainsCombeReadback readback;
+        std::unique_ptr<KfmMaskPrefetchSlot> slot;
+
+        KfmMaskPrefetchEntry() : mode(KFM_CLEAN_SUPER_24), frameIndex(-1), resolved(false), count(0), maskEvent(), readback(), slot() {};
     };
     struct KfmCachedDeint60 {
         int n60;
@@ -394,6 +413,9 @@ protected:
     RGY_ERR renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFrameInfo *pContainsCombeFrame, RGYFrameInfo *pCombeMaskFrame, const RGYFrameInfo *pTelecineSuperPrevFrame, const RGYFrameInfo *pTelecineSuperFrame, const RGYFrameInfo *pTelecineSuperNextFrame, const char *switchFlagStage, const char *containsCombeStage, const char *combeMaskStage, bool generateCombeMask, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event, KfmContainsCombeReadback *containsCombeReadback = nullptr);
     RGY_ERR renderCombeMask(RGYFrameInfo *pCombeMaskFrame, const RGYFrameInfo *pSwitchFlagFrame, const RGYFrameInfo *pTelecineSuperFrame, const char *combeMaskStage, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     RGY_ERR resolveContainsCombeCount(KfmContainsCombeReadback& readback, cl_uint *containsCombeCount, RGYOpenCLQueue &queue);
+    KfmMaskPrefetchEntry *findMaskPrefetchEntry(KfmCleanSuperMode mode, int frameIndex);
+    RGY_ERR prefetchContainsCombeMasks(int availableN60, bool drain, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events);
+    void clearMaskPrefetchQueue(RGYOpenCLQueue *queue);
     RGY_ERR patchCombe(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pBaseFrame, const RGYFrameInfo *pPatchFrame, const RGYFrameInfo *pMaskFrame, int frameIndex, const char *stageName, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     int telecine24FrameCount(bool drain) const;
     std::shared_ptr<RGYCLFrame> acquireKfmFrame(const RGYFrameInfo& info, const TCHAR *label, cl_mem_flags flags = CL_MEM_READ_WRITE);
@@ -772,6 +794,8 @@ protected:
     RGYOpenCLEvent m_switchFlagWorkEvent;
     std::unique_ptr<RGYCLBuf> m_containsCombeCount;
     RGYOpenCLEvent m_containsCombeCountUnmapEvent; // 生成キューでのunmap完了。次の初期化カーネルはこれを待つ
+    std::deque<KfmMaskPrefetchEntry> m_maskPrefetchQueue;
+    std::deque<std::unique_ptr<KfmMaskPrefetchSlot>> m_maskPrefetchSlotPool;
     FILE *m_fpResult;
     FILE *m_fpFMCount;
     FILE *m_fpTimecode;
