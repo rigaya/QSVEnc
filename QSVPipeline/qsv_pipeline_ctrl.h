@@ -29,6 +29,7 @@
 #define __QSV_PIPELINE_CTRL_H__
 
 #include "rgy_version.h"
+#include "rgy_bitstream.h"
 #include "rgy_osdep.h"
 #include "rgy_input.h"
 #include "qsv_util.h"
@@ -1661,22 +1662,9 @@ protected:
         m_decSizeFallback = 2;
         return true;
     }
-    // memchrで0x01を高速スキャンし、必要個数に達した時点で打ち切る。
-    static int countMpeg2StartCode(const mfxBitstream *bs, uint8_t code, int maxCount = INT_MAX) {
-        if (!bs || !bs->Data || bs->DataLength < 4 || maxCount <= 0) return 0;
-        const uint8_t *p = bs->Data + bs->DataOffset;
-        const uint8_t *end = p + bs->DataLength;
-        int count = 0;
-        const uint8_t *cur = p + 2;
-        while (cur + 1 < end) {
-            const uint8_t *hit = (const uint8_t *)memchr(cur, 0x01, (size_t)((end - 1) - cur));
-            if (!hit) break;
-            if (hit[-2] == 0 && hit[-1] == 0 && hit[1] == code) {
-                if (++count >= maxCount) return count;
-            }
-            cur = hit + 1;
-        }
-        return count;
+    static int countMpeg2StartCode(const mfxBitstream *bs, uint8_t code, int maxCount) {
+        if (!bs || !bs->Data) return 0;
+        return count_mpeg2_start_code(bs->Data + bs->DataOffset, bs->DataLength, code, maxCount);
     }
     bool isMpeg2Decode() const {
         return m_mfxDecParams.mfx.CodecId == MFX_CODEC_MPEG2;
