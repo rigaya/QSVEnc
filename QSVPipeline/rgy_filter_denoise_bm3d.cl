@@ -70,6 +70,25 @@ static inline float read_pixel(const __global uchar *src, int srcPitch, int x, i
     return (float)row[x];
 }
 
+// ネイティブFP32 global atomic add非対応デバイス（Intel Gen9等）ではCASループの競合が
+// 非常に重いため、固定小数点int32のHW atomic_addへ自動的に切り替える。
+#ifndef BM3D_INT_ATOMIC
+#if __OPENCL_C_VERSION__ >= 200 && defined(__opencl_c_ext_fp32_global_atomic_add)
+#define BM3D_INT_ATOMIC 0
+#else
+#define BM3D_INT_ATOMIC 1
+#endif
+#endif
+
+// 固定小数点整数atomic用のスケール定数。
+// wxからフレーム定数の1/sigma_sqを約分し、1/totalを[0,16]に抑えることで
+// 32bit符号付き整数に収めつつ高精度を維持する。
+#if BM3D_INT_ATOMIC
+#define BM3D_ACC_SCALE  (2048.0f / (float)(1 << (bit_depth - 8)))
+#define BM3D_WMAP_SCALE 262144.0f
+#define BM3D_NORM_SCALE (BM3D_WMAP_SCALE / BM3D_ACC_SCALE)
+#endif
+
 static inline void atomic_add_global_float(volatile __global float *addr, float val) {
 #if __OPENCL_C_VERSION__ >= 200 && defined(__opencl_c_ext_fp32_global_atomic_add)
     atomic_fetch_add_explicit((volatile __global atomic_float *)addr, val, memory_order_relaxed, memory_scope_device);
@@ -184,14 +203,24 @@ static inline float bm3d_weight(const __global float *map, int pitch, int x, int
     float w = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; i++) {
+#if BM3D_INT_ATOMIC
+        const __global int *a = (const __global int *)((const __global uchar *)map + (y + i) * pitch);
+        const __global int *b = (const __global int *)((const __global uchar *)map + (y + 7 - i) * pitch);
+        const float8 v = convert_float8(vload8(0, a + x) + vload8(0, b + x));
+#else
         const __global float *a = (const __global float *)((const __global uchar *)map + (y + i) * pitch);
         const __global float *b = (const __global float *)((const __global uchar *)map + (y + 7 - i) * pitch);
         const float8 v = vload8(0, a + x) + vload8(0, b + x);
+#endif
         w += dot(c_kaiser[i], v.lo + v.hi.wzyx);
     }
     return w;
 #else
+#if BM3D_INT_ATOMIC
+    return (float)((const __global int *)((const __global uchar *)map + y * pitch))[x];
+#else
     return ((const __global float *)((const __global uchar *)map + y * pitch))[x];
+#endif
 #endif
 }
 
@@ -211,7 +240,6 @@ __kernel void kernel_bm3d_normalize(
     const int y = get_global_id(1);
     if (x >= W || y >= H) return;
 
-    const __global float *acc_row  = (const __global float *)((const __global char *)accumulator + y * accPitch);
     const float w = bm3d_weight(weight_map, wmapPitch, x, y);
 
     __global Type *dst_row = (__global Type *)(dst + y * dstPitch);
@@ -219,7 +247,13 @@ __kernel void kernel_bm3d_normalize(
         const __global Type *src_row = (const __global Type *)(src + y * srcPitch);
         dst_row[x] = src_row[x];
     } else {
+#if BM3D_INT_ATOMIC
+        const __global int *acc_row = (const __global int *)((const __global char *)accumulator + y * accPitch);
+        const float v = ((float)acc_row[x] / w) * BM3D_NORM_SCALE;
+#else
+        const __global float *acc_row = (const __global float *)((const __global char *)accumulator + y * accPitch);
         const float v = acc_row[x] / w;
+#endif
         const float vc = clamp(v, 0.0f, pixel_max);
         dst_row[x] = (Type)(vc + 0.5f);
     }
@@ -240,14 +274,19 @@ __kernel void kernel_bm3d_normalize_f32(
     const int y = get_global_id(1);
     if (x >= W || y >= H) return;
 
-    const __global float *acc_row  = (const __global float *)((const __global char *)accumulator + y * accPitch);
     __global float *dst_row = (__global float *)((__global char *)dst + y * dstPitch);
     const float w = bm3d_weight(weight_map, wmapPitch, x, y);
     if (w <= 0.0f) {
         const __global Type *src_row = (const __global Type *)(src + y * srcPitch);
         dst_row[x] = (float)src_row[x];
     } else {
+#if BM3D_INT_ATOMIC
+        const __global int *acc_row = (const __global int *)((const __global char *)accumulator + y * accPitch);
+        dst_row[x] = ((float)acc_row[x] / w) * BM3D_NORM_SCALE;
+#else
+        const __global float *acc_row = (const __global float *)((const __global char *)accumulator + y * accPitch);
         dst_row[x] = acc_row[x] / w;
+#endif
     }
 }
 
@@ -693,9 +732,21 @@ static inline void filter_group(
     float total = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; i++) total += weights[i];
+#if BM3D_INT_ATOMIC
+    // 分子・分母で共通の1/sigma_sqを約分し、固定小数点int32のatomic_addで加算する。
+    // total<=1e-12f時は元実装のwx=1.0fに相当するsigma_sqを用いる。
+    const float wx = (total > 1e-12f) ? fmin(1.0f / total, 32.0f) : fmin(sigma_sq, 32.0f);
+    const float4 window_acc = (wx * BM3D_ACC_SCALE) * c_kaiser[min(line, 7 - line)];
+#if !BM3D_BLOCK_WEIGHTS
+    const float4 window_wmap = (wx * BM3D_WMAP_SCALE) * c_kaiser[min(line, 7 - line)];
+#else
+    const int wx_int = (int)rint(wx * BM3D_WMAP_SCALE);
+#endif
+#else
     const float wx = (total > 1e-12f) ? 1.0f / (sigma_sq * total) : 1.0f;
     // Kaiser窓は上下左右と転置で対称。列ごとの重みは4個で足りる。
     const float4 window = wx * c_kaiser[min(line, 7 - line)];
+#endif
 
     for (int offset = 0; offset < count; offset += 8) {
         __local float *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
@@ -727,8 +778,13 @@ static inline void filter_group(
         // 同じ座標のブロックは重みだけを先に集約し、窓の適用は正規化時に行う。
         // 左端の画素が画面外でも、ブロックの一部が画面に入れば集約対象になる。
         if (line == 0 && x >= -7 && x < W && y >= -7 && y < H) {
+#if BM3D_INT_ATOMIC
+            __global int *row = (__global int *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
+            atomic_add((volatile __global int *)&row[x + 7], wx_int);
+#else
             __global float *row = (__global float *)((__global uchar *)weight_map + (y + 7) * wmapPitch);
             atomic_add_global_float(&row[x + 7], wx);
+#endif
         }
 #endif
         if (x < 0 || x >= W) continue;
@@ -736,12 +792,22 @@ static inline void filter_group(
         for (int i = 0; i < 8; i++) {
             const int py = y + i;
             if (py < 0 || py >= H) continue;
+#if BM3D_INT_ATOMIC
+            __global int *acc_row = (__global int *)((__global uchar *)accumulator + py * accPitch);
+            const int ii = min(i, 7 - i);
+            atomic_add((volatile __global int *)&acc_row[x], (int)rint(v[i] * window_acc[ii]));
+#if !BM3D_BLOCK_WEIGHTS
+            __global int *wmap_row = (__global int *)((__global uchar *)weight_map + py * wmapPitch);
+            atomic_add((volatile __global int *)&wmap_row[x], (int)rint(window_wmap[ii]));
+#endif
+#else
             __global float *acc_row = (__global float *)((__global uchar *)accumulator + py * accPitch);
             const float pix_w = window[min(i, 7 - i)];
             atomic_add_global_float(&acc_row[x], v[i] * pix_w);
 #if !BM3D_BLOCK_WEIGHTS
             __global float *wmap_row = (__global float *)((__global uchar *)weight_map + py * wmapPitch);
             atomic_add_global_float(&wmap_row[x], pix_w);
+#endif
 #endif
         }
     }

@@ -658,8 +658,15 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         // __opencl_c_integer_dot_product_input_4x8bit_packed が定義され、
         // バックエンドのdp4a生成でビルド失敗するためホスト側で明示制御する。
         const RGYOpenCLDevice device(m_cl->queue().devid());
+        const auto devInfo = device.info();
         options += strsprintf(" -D BM3D_USE_PACKED_DOT=%d", device.checkExtension("cl_khr_integer_dot_product") ? 1 : 0);
-        if (device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics")) {
+        const bool hasFloatAtomics = device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics");
+        // Intel Gen9/Gen11 (IP < 12) ではcl_ext_float_atomicsがCASループへ展開されて極端に重いため、
+        // 固定小数点int32のHW atomic_addを使用する。
+        const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
+        const bool useIntAtomic = !hasFloatAtomics || isIntelGen11OrOlder;
+        options += strsprintf(" -D BM3D_INT_ATOMIC=%d", useIntAtomic ? 1 : 0);
+        if (hasFloatAtomics) {
             options += " -cl-std=CL2.0";
         }
         m_bm3d.set(m_cl->buildResourceAsync(_T("RGY_FILTER_DENOISE_BM3D_CL"), _T("EXE_DATA"), options.c_str()));
