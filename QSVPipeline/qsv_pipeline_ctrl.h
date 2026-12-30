@@ -1334,7 +1334,7 @@ public:
         } else {
             //bitstream == nullptrの場合はflush
             //ただ、m_decInputBitstreamにデータが残っている場合はまずそちらを転送する
-            if (m_mpeg2AppendNext && countMpeg2StartCode(&m_decInputBitstream.bitstream(), 0x00) == 0) {
+            if (m_mpeg2AppendNext && countMpeg2StartCode(&m_decInputBitstream.bitstream(), 0x00, 1) == 0) {
                 m_decInputBitstream.setSize(0);
                 m_decInputBitstream.setOffset(0);
             }
@@ -1369,7 +1369,7 @@ public:
                 if (ret == RGY_ERR_MORE_BITSTREAM) {
                     m_getNextBitstream = false;
                     m_mpeg2AppendNext = false;
-                    if (countMpeg2StartCode(&m_decInputBitstream.bitstream(), 0x00) == 0) {
+                    if (countMpeg2StartCode(&m_decInputBitstream.bitstream(), 0x00, 1) == 0) {
                         m_decInputBitstream.setSize(0);
                         m_decInputBitstream.setOffset(0);
                     }
@@ -1661,15 +1661,20 @@ protected:
         m_decSizeFallback = 2;
         return true;
     }
-    static int countMpeg2StartCode(const mfxBitstream *bs, uint8_t code) {
-        if (!bs || !bs->Data || bs->DataLength < 4) return 0;
+    // memchrで0x01を高速スキャンし、必要個数に達した時点で打ち切る。
+    static int countMpeg2StartCode(const mfxBitstream *bs, uint8_t code, int maxCount = INT_MAX) {
+        if (!bs || !bs->Data || bs->DataLength < 4 || maxCount <= 0) return 0;
         const uint8_t *p = bs->Data + bs->DataOffset;
-        const mfxU32 n = bs->DataLength;
+        const uint8_t *end = p + bs->DataLength;
         int count = 0;
-        for (mfxU32 i = 0; i + 4 <= n; i++) {
-            if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1 && p[i + 3] == code) {
-                count++;
+        const uint8_t *cur = p + 2;
+        while (cur + 1 < end) {
+            const uint8_t *hit = (const uint8_t *)memchr(cur, 0x01, (size_t)((end - 1) - cur));
+            if (!hit) break;
+            if (hit[-2] == 0 && hit[-1] == 0 && hit[1] == code) {
+                if (++count >= maxCount) return count;
             }
+            cur = hit + 1;
         }
         return count;
     }
@@ -1710,7 +1715,7 @@ protected:
     // ピクチャ開始符号が1つだけのバッファは1枚分なので、次の開始符号を待たせずにデコードさせる。
     void markMpeg2CompleteFrame(mfxBitstream *bs) {
         if (!bs || !isMpeg2Decode()) return;
-        if (countMpeg2StartCode(bs, 0x00) == 1) {
+        if (countMpeg2StartCode(bs, 0x00, 2) == 1) {
             bs->DataFlag = (mfxU16)(bs->DataFlag | MFX_BITSTREAM_COMPLETE_FRAME);
         } else {
             bs->DataFlag = (mfxU16)(bs->DataFlag & ~MFX_BITSTREAM_COMPLETE_FRAME);
@@ -1838,8 +1843,8 @@ protected:
                         && inputDataLen < MPEG2_DEC_HOLD_MAX_BYTES
                         && m_mpeg2AppendCount < MPEG2_DEC_HOLD_MAX_APPEND
                         // ピクチャの後ろに残った端数バイトをヘッダとして次のピクチャへ渡さない。
-                        && countMpeg2StartCode(inputBitstream, 0xB3) > 0
-                        && countMpeg2StartCode(inputBitstream, 0x00) == 0;
+                        && countMpeg2StartCode(inputBitstream, 0xB3, 1) > 0
+                        && countMpeg2StartCode(inputBitstream, 0x00, 1) == 0;
                     if (holdMpeg2Header) {
                         m_mpeg2AppendNext = true;
                         PrintMes(RGY_LOG_DEBUG, _T("DecodeFrameAsync: keeping %d unconsumed MPEG-2 header bytes to append the next access unit.\n"), inputDataLen);
