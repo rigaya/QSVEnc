@@ -396,17 +396,37 @@ static inline float bm3d_weight_slm(
 #endif
 }
 
+#if BM3D_BLOCK_WEIGHTS
+// 前段で使い終えたピンポン用weight_mapを(W+8)x(H+8)全領域ゼロクリアし、FillBufferを削減する。
+static inline void clear_wmap_pad(__global float *wmap_clear, int wmapPitch, int W, int H, int x, int y) {
+    ((__global uint *)((__global uchar *)wmap_clear + y * wmapPitch))[x] = 0u;
+    if (x < 8) {
+        ((__global uint *)((__global uchar *)wmap_clear + y * wmapPitch))[W + x] = 0u;
+    }
+    if (y < 8) {
+        ((__global uint *)((__global uchar *)wmap_clear + (H + y) * wmapPitch))[x] = 0u;
+        if (x < 8) {
+            ((__global uint *)((__global uchar *)wmap_clear + (H + y) * wmapPitch))[W + x] = 0u;
+        }
+    }
+}
+#endif
+
 // kernel_bm3d_normalize: per output pixel, write sat(acc / w). When
 // weight_map is exactly zero (a pixel no reference patch contributed
 // to - only possible at extreme image edges with tight bm_range), the
 // source pixel passes through.
-// 読み終えたaccumulatorをその場で0クリアすることで次段のclEnqueueFillBufferを削減する。
+// 読み終えたaccumulatorとピンポン用weight_map_clearを0クリアし、clEnqueueFillBufferを完全削減する。
 __kernel void kernel_bm3d_normalize(
     __global uchar *dst, const int dstPitch,
     const __global uchar *src, const int srcPitch,
     const int W, const int H,
     __global float *accumulator, const int accPitch,
-    __global float *weight_map,  const int wmapPitch,
+    __global float *weight_map,
+#if BM3D_BLOCK_WEIGHTS
+    __global float *weight_map_clear,
+#endif
+    const int wmapPitch,
     const float pixel_max) {
 
     const int x = get_global_id(0);
@@ -418,6 +438,9 @@ __kernel void kernel_bm3d_normalize(
     const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, 0);
 #endif
     if (x >= W || y >= H) return;
+#if BM3D_BLOCK_WEIGHTS
+    clear_wmap_pad(weight_map_clear, wmapPitch, W, H, x, y);
+#endif
 
 #if BM3D_INT_ATOMIC
     __global int *acc_row = (__global int *)((__global char *)accumulator + y * accPitch);
@@ -460,7 +483,11 @@ __kernel void kernel_bm3d_normalize_f32(
     const __global uchar *src, const int srcPitch,
     const int W, const int H,
     __global float *accumulator, const int accPitch,
-    __global float *weight_map,  const int wmapPitch) {
+    __global float *weight_map,
+#if BM3D_BLOCK_WEIGHTS
+    __global float *weight_map_clear,
+#endif
+    const int wmapPitch) {
 
     const int x = get_global_id(0);
     const int y = get_global_id(1);
@@ -471,6 +498,9 @@ __kernel void kernel_bm3d_normalize_f32(
     const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, 0);
 #endif
     if (x >= W || y >= H) return;
+#if BM3D_BLOCK_WEIGHTS
+    clear_wmap_pad(weight_map_clear, wmapPitch, W, H, x, y);
+#endif
 
 #if BM3D_INT_ATOMIC
     __global int *acc_row = (__global int *)((__global char *)accumulator + y * accPitch);
@@ -1964,7 +1994,7 @@ static inline void filter_group_h2(
     float sum = 0.0f;
 
     half8 first_x, first_y, second_x, second_y;
-    for (int offset = 0; offset < count; offset += 8) {
+    for (int offset = 0; offset < count && offset < group_size; offset += 8) {
         __local half2 *tile = stack + ((offset >> 3) & 1) * (4 * BLOCK_SIZE_SQ);
         const int valid0 = (offset + n) < count;
         const int valid1 = (offset + n + 4) < count;
@@ -2119,7 +2149,7 @@ static inline void filter_group_h2(
 #endif
 #endif
 
-    for (int offset = 0; offset < count; offset += 8) {
+    for (int offset = 0; offset < count && offset < group_size; offset += 8) {
         __local half2 *tile = stack + ((offset >> 3) & 1) * (4 * BLOCK_SIZE_SQ);
         if (group_size > 16 && offset + 16 < count) {
             tile = restore_tile;

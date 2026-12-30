@@ -73,7 +73,8 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     const bool useBasicFp16 = needBasicU8 && device.checkExtension("cl_khr_fp16");
     const int basicPitch = useBasicFp16 ? (ALIGN(width, 2) * (int)sizeof(uint16_t)) : (width * (int)sizeof(float));
     const bool sameLayout = block_step == m_scratchBlockStep && group_size == m_scratchGroupSize;
-    if (m_bufSimilarCoords && m_bufBlockCounts && m_bufAccumulator && m_bufWeightMap && m_bufBasicEstimate
+    if (m_bufSimilarCoords && m_bufBlockCounts && m_bufAccumulator && m_bufWeightMap
+        && (weightPad == 0 || m_bufWeightMapAlt) && m_bufBasicEstimate
         && (!needBasicU8 || m_bufBasicU8)
         && width <= m_scratchW && height <= m_scratchH && sameLayout) {
         m_accPitch = width * (int)sizeof(float);
@@ -105,6 +106,11 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     m_bufBlockCounts   = m_cl->createBuffer(count_bytes);
     m_bufAccumulator   = m_cl->createBuffer(acc_bytes);
     m_bufWeightMap     = m_cl->createBuffer(wmap_bytes);
+    if (weightPad > 0) {
+        m_bufWeightMapAlt = m_cl->createBuffer(wmap_bytes);
+    } else {
+        m_bufWeightMapAlt.reset();
+    }
     m_bufBasicEstimate = m_cl->createBuffer(basic_bytes);
     if (needBasicU8) {
         const size_t basic_u8_bytes = (size_t)ALIGN(allocWidth, 4) * (size_t)allocHeight;
@@ -112,7 +118,8 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     } else {
         m_bufBasicU8.reset();
     }
-    if (!m_bufSimilarCoords || !m_bufBlockCounts || !m_bufAccumulator || !m_bufWeightMap || !m_bufBasicEstimate
+    if (!m_bufSimilarCoords || !m_bufBlockCounts || !m_bufAccumulator || !m_bufWeightMap
+        || (weightPad > 0 && !m_bufWeightMapAlt) || !m_bufBasicEstimate
         || (needBasicU8 && !m_bufBasicU8)) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate scratch buffers.\n"));
         return RGY_ERR_MEMORY_ALLOC;
@@ -133,7 +140,7 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     }
 
     // accumulatorはnormalize内で毎回0クリアするため、初回確保時のみゼロ初期化する。
-    // weightPad==0のときもweight_mapは1対1参照のためnormalize内で0クリアする。
+    // weight_mapも初回ゼロ初期化し、weightPad>0時は2枚ピンポンでnormalize内で交互ゼロクリアする。
     {
         const float zero = 0.0f;
         cl_int clerr = clEnqueueFillBuffer(m_cl->queue().get(), m_bufAccumulator->mem(),
@@ -142,11 +149,17 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
             AddMessage(RGY_LOG_ERROR, _T("failed to zero initial accumulator: %d.\n"), clerr);
             return err_cl_to_rgy(clerr);
         }
-        if (weightPad == 0) {
-            clerr = clEnqueueFillBuffer(m_cl->queue().get(), m_bufWeightMap->mem(),
+        clerr = clEnqueueFillBuffer(m_cl->queue().get(), m_bufWeightMap->mem(),
+            &zero, sizeof(float), 0, wmap_bytes, 0, nullptr, nullptr);
+        if (clerr != CL_SUCCESS) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to zero initial weight_map: %d.\n"), clerr);
+            return err_cl_to_rgy(clerr);
+        }
+        if (m_bufWeightMapAlt) {
+            clerr = clEnqueueFillBuffer(m_cl->queue().get(), m_bufWeightMapAlt->mem(),
                 &zero, sizeof(float), 0, wmap_bytes, 0, nullptr, nullptr);
             if (clerr != CL_SUCCESS) {
-                AddMessage(RGY_LOG_ERROR, _T("failed to zero initial weight_map: %d.\n"), clerr);
+                AddMessage(RGY_LOG_ERROR, _T("failed to zero initial weight_map_alt: %d.\n"), clerr);
                 return err_cl_to_rgy(clerr);
             }
         }
@@ -156,6 +169,8 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     m_scratchH = allocHeight;
     m_scratchBlockStep = block_step;
     m_scratchGroupSize = group_size;
+    m_lastWmapW = width;
+    m_lastWmapH = height;
     m_accPitch = width * (int)sizeof(float);
     m_wmapPitch = (width + weightPad) * (int)sizeof(float);
     m_basicPitch = basicPitch;
@@ -213,13 +228,21 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
 
     const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid())));
     const size_t weightBytes = (size_t)m_wmapPitch * (size_t)(H + weightPad);
+    const bool useWmapPingPong = (weightPad > 0 && W >= 8 && H >= 8);
 
     // === Step 1: Basic estimate (temporal hard-threshold). ===
 
-    // accumulator(およびweightPad==0時のweight_map)はnormalizeカーネル内で0クリア済み。
-    if (weightPad > 0) {
+    // weightPad>0時は2枚ピンポンでnormalize内にゼロクリアを統合する。
+    // chroma処理等で平面解像度が切り替わった場合のみ安全のため両方クリアする。
+    if (weightPad > 0 && (!useWmapPingPong || W != m_lastWmapW || H != m_lastWmapH)) {
         sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (basic t)"));
         if (sts != RGY_ERR_NONE) return sts;
+        if (m_bufWeightMapAlt) {
+            sts = zeroFloatBuffer(m_bufWeightMapAlt.get(), weightBytes, _T("weight_map_alt (basic t)"));
+            if (sts != RGY_ERR_NONE) return sts;
+        }
+        m_lastWmapW = W;
+        m_lastWmapH = H;
     }
 
     // 1.1 Temporal block-match (noisy current + noisy ring).
@@ -271,7 +294,24 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
         RGYWorkSize local(32, 8);
         RGYWorkSize global(ALIGN(W, 32), ALIGN(H, 8));
         RGY_ERR err;
-        if (useBasicU8) {
+        if (weightPad > 0) {
+            if (useBasicU8) {
+                err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
+                    m_bufBasicEstimate->mem(), m_basicPitch,
+                    m_bufBasicU8->mem(), m_basicU8Pitch,
+                    (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
+                    W, H,
+                    m_bufAccumulator->mem(), m_accPitch,
+                    m_bufWeightMap->mem(), m_bufWeightMapAlt->mem(), m_wmapPitch);
+            } else {
+                err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
+                    m_bufBasicEstimate->mem(), m_basicPitch,
+                    (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
+                    W, H,
+                    m_bufAccumulator->mem(), m_accPitch,
+                    m_bufWeightMap->mem(), m_bufWeightMapAlt->mem(), m_wmapPitch);
+            }
+        } else if (useBasicU8) {
             err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
                 m_bufBasicEstimate->mem(), m_basicPitch,
                 m_bufBasicU8->mem(), m_basicU8Pitch,
@@ -295,8 +335,8 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
 
     // === Step 2: Final estimate (temporal Wiener). ===
 
-    if (weightPad > 0) {
-        sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (wiener t)"));
+    if (weightPad > 0 && !useWmapPingPong) {
+        sts = zeroFloatBuffer(m_bufWeightMapAlt.get(), weightBytes, _T("weight_map (wiener t)"));
         if (sts != RGY_ERR_NONE) return sts;
     }
 
@@ -353,7 +393,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
             m_bufSimilarFrameIdx->mem(),
             m_bufBlockCounts->mem(),
             m_bufAccumulator->mem(), m_accPitch,
-            m_bufWeightMap->mem(),   m_wmapPitch,
+            (weightPad > 0 ? m_bufWeightMapAlt.get() : m_bufWeightMap.get())->mem(), m_wmapPitch,
             block_step, sigma_scaled);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_wiener: %s.\n"), get_err_mes(err));
@@ -366,13 +406,24 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
         const float pixel_max = (float)((1 << bit_depth) - 1);
         RGYWorkSize local(32, 8);
         RGYWorkSize global(ALIGN(W, 32), ALIGN(H, 8));
-        auto err = m_bm3d.get()->kernel("kernel_bm3d_normalize").config(queue, local, global, {}, event).launch(
-            (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0],
-            (cl_mem)pInputPlane->ptr[0],  pInputPlane->pitch[0],
-            W, H,
-            m_bufAccumulator->mem(), m_accPitch,
-            m_bufWeightMap->mem(),   m_wmapPitch,
-            pixel_max);
+        RGY_ERR err;
+        if (weightPad > 0) {
+            err = m_bm3d.get()->kernel("kernel_bm3d_normalize").config(queue, local, global, {}, event).launch(
+                (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0],
+                (cl_mem)pInputPlane->ptr[0],  pInputPlane->pitch[0],
+                W, H,
+                m_bufAccumulator->mem(), m_accPitch,
+                m_bufWeightMapAlt->mem(), m_bufWeightMap->mem(), m_wmapPitch,
+                pixel_max);
+        } else {
+            err = m_bm3d.get()->kernel("kernel_bm3d_normalize").config(queue, local, global, {}, event).launch(
+                (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0],
+                (cl_mem)pInputPlane->ptr[0],  pInputPlane->pitch[0],
+                W, H,
+                m_bufAccumulator->mem(), m_accPitch,
+                m_bufWeightMap->mem(),   m_wmapPitch,
+                pixel_max);
+        }
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_normalize (t): %s.\n"), get_err_mes(err));
             return err;
@@ -430,13 +481,20 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
 
     const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid())));
     const size_t weightBytes = (size_t)m_wmapPitch * (H + weightPad);
+    const bool useWmapPingPong = (weightPad > 0 && W >= 8 && H >= 8);
 
     // === Step 1: Basic estimate (hard-threshold collaborative filter). ===
 
-    // accumulator(およびweightPad==0時のweight_map)はnormalizeカーネル内で0クリア済み。
-    if (weightPad > 0) {
+    // weightPad>0時は2枚ピンポンでnormalize内にゼロクリアを統合する。
+    if (weightPad > 0 && (!useWmapPingPong || W != m_lastWmapW || H != m_lastWmapH)) {
         sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (basic)"));
         if (sts != RGY_ERR_NONE) return sts;
+        if (m_bufWeightMapAlt) {
+            sts = zeroFloatBuffer(m_bufWeightMapAlt.get(), weightBytes, _T("weight_map_alt (basic)"));
+            if (sts != RGY_ERR_NONE) return sts;
+        }
+        m_lastWmapW = W;
+        m_lastWmapH = H;
     }
 
     // Step 1.1: ノイズを含む入力に対するブロックマッチング。
@@ -480,7 +538,24 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
         RGYWorkSize local(32, 8);
         RGYWorkSize global(ALIGN(W, 32), ALIGN(H, 8));
         RGY_ERR err;
-        if (useBasicU8) {
+        if (weightPad > 0) {
+            if (useBasicU8) {
+                err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
+                    m_bufBasicEstimate->mem(), m_basicPitch,
+                    m_bufBasicU8->mem(), m_basicU8Pitch,
+                    (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
+                    W, H,
+                    m_bufAccumulator->mem(), m_accPitch,
+                    m_bufWeightMap->mem(), m_bufWeightMapAlt->mem(), m_wmapPitch);
+            } else {
+                err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
+                    m_bufBasicEstimate->mem(), m_basicPitch,
+                    (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
+                    W, H,
+                    m_bufAccumulator->mem(), m_accPitch,
+                    m_bufWeightMap->mem(), m_bufWeightMapAlt->mem(), m_wmapPitch);
+            }
+        } else if (useBasicU8) {
             err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
                 m_bufBasicEstimate->mem(), m_basicPitch,
                 m_bufBasicU8->mem(), m_basicU8Pitch,
@@ -504,8 +579,8 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
 
     // === Step 2: Final estimate (Wiener). ===
 
-    if (weightPad > 0) {
-        sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (final)"));
+    if (weightPad > 0 && !useWmapPingPong) {
+        sts = zeroFloatBuffer(m_bufWeightMapAlt.get(), weightBytes, _T("weight_map (final)"));
         if (sts != RGY_ERR_NONE) return sts;
     }
 
@@ -552,7 +627,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
             m_bufSimilarCoords->mem(),
             m_bufBlockCounts->mem(),
             m_bufAccumulator->mem(), m_accPitch,
-            m_bufWeightMap->mem(),   m_wmapPitch,
+            (weightPad > 0 ? m_bufWeightMapAlt.get() : m_bufWeightMap.get())->mem(), m_wmapPitch,
             block_step, sigma_scaled);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_wiener: %s.\n"), get_err_mes(err));
@@ -565,13 +640,24 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
         const float pixel_max = (float)((1 << bit_depth) - 1);
         RGYWorkSize local(32, 8);
         RGYWorkSize global(ALIGN(W, 32), ALIGN(H, 8));
-        auto err = m_bm3d.get()->kernel("kernel_bm3d_normalize").config(queue, local, global, {}, event).launch(
-            (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0],
-            (cl_mem)pInputPlane->ptr[0],  pInputPlane->pitch[0],
-            W, H,
-            m_bufAccumulator->mem(), m_accPitch,
-            m_bufWeightMap->mem(),   m_wmapPitch,
-            pixel_max);
+        RGY_ERR err;
+        if (weightPad > 0) {
+            err = m_bm3d.get()->kernel("kernel_bm3d_normalize").config(queue, local, global, {}, event).launch(
+                (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0],
+                (cl_mem)pInputPlane->ptr[0],  pInputPlane->pitch[0],
+                W, H,
+                m_bufAccumulator->mem(), m_accPitch,
+                m_bufWeightMapAlt->mem(), m_bufWeightMap->mem(), m_wmapPitch,
+                pixel_max);
+        } else {
+            err = m_bm3d.get()->kernel("kernel_bm3d_normalize").config(queue, local, global, {}, event).launch(
+                (cl_mem)pOutputPlane->ptr[0], pOutputPlane->pitch[0],
+                (cl_mem)pInputPlane->ptr[0],  pInputPlane->pitch[0],
+                W, H,
+                m_bufAccumulator->mem(), m_accPitch,
+                m_bufWeightMap->mem(),   m_wmapPitch,
+                pixel_max);
+        }
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_normalize: %s.\n"), get_err_mes(err));
             return err;
@@ -584,13 +670,14 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
 RGYFilterDenoiseBm3d::RGYFilterDenoiseBm3d(shared_ptr<RGYOpenCLContext> context) :
     RGYFilter(context), m_bm3d(),
     m_bufSimilarCoords(), m_bufBlockCounts(),
-    m_bufAccumulator(), m_bufWeightMap(), m_bufBasicEstimate(), m_bufBasicU8(),
+    m_bufAccumulator(), m_bufWeightMap(), m_bufWeightMapAlt(), m_bufBasicEstimate(), m_bufBasicU8(),
     m_pastNoisyRing(), m_pastBasicRing(), m_pastBasicU8Ring(),
     m_ringW({0, 0, 0}), m_ringH({0, 0, 0}),
     m_ringNoisyPitch({0, 0, 0}), m_ringBasicPitch({0, 0, 0}), m_ringBasicU8Pitch({0, 0, 0}),
     m_ringRadius(0), m_ringSlotCursor(0), m_ringFilled(0),
     m_scratchW(0), m_scratchH(0),
     m_scratchBlockStep(0), m_scratchGroupSize(0),
+    m_lastWmapW(0), m_lastWmapH(0),
     m_accPitch(0), m_wmapPitch(0), m_basicPitch(0), m_basicU8Pitch(0) {
     m_name = _T("bm3d");
 }
@@ -843,11 +930,14 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         m_bufBlockCounts.reset();
         m_bufAccumulator.reset();
         m_bufWeightMap.reset();
+        m_bufWeightMapAlt.reset();
         m_bufBasicEstimate.reset();
         m_bufBasicU8.reset();
         m_bufSimilarFrameIdx.reset();
         m_scratchW = 0;
         m_scratchH = 0;
+        m_lastWmapW = 0;
+        m_lastWmapH = 0;
     }
 
     sts = AllocFrameBuf(prm->frameOut, 1);
@@ -969,6 +1059,7 @@ void RGYFilterDenoiseBm3d::close() {
     m_bufBlockCounts.reset();
     m_bufAccumulator.reset();
     m_bufWeightMap.reset();
+    m_bufWeightMapAlt.reset();
     m_bufBasicEstimate.reset();
     m_bufBasicU8.reset();
     m_bufSimilarFrameIdx.reset();

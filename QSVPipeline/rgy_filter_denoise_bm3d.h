@@ -76,6 +76,9 @@ protected:
     std::unique_ptr<RGYCLBuf> m_bufBlockCounts;
     std::unique_ptr<RGYCLBuf> m_bufAccumulator;
     std::unique_ptr<RGYCLBuf> m_bufWeightMap;
+    // BM3D_BLOCK_WEIGHTS=1時にStep1/Step2で交互使用し、normalize内で前段バッファを
+    // 同時ゼロクリアすることで毎フレームのclEnqueueFillBufferを完全削減する。
+    std::unique_ptr<RGYCLBuf> m_bufWeightMapAlt;
     std::unique_ptr<RGYCLBuf> m_bufBasicEstimate;
     // 8bit時にStep2のブロック探索(match_basic)を8bit DP4A経路で行うための量子化ガイドバッファ。
     // Wienerフィルタ本体は引き続きフル精度のm_bufBasicEstimateを使用する。
@@ -101,6 +104,8 @@ protected:
     int m_scratchH;
     int m_scratchBlockStep;
     int m_scratchGroupSize;
+    int m_lastWmapW;
+    int m_lastWmapH;
     int m_accPitch;
     int m_wmapPitch;
     int m_basicPitch;
