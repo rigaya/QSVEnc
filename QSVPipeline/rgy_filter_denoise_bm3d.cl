@@ -328,40 +328,57 @@ static inline void ihaar8(FType x[8], FType y[8]) {
     }
 }
 
-// BM3D_BLOCK_WEIGHTS=1時は2D Kaiser窓の分離可能性を使い、WG(32x8)のSLMで
-// 水平8タップ(最大2行/スレッド)→barrier→垂直8タップ畳み込みを行うことで
-// グローバル読込を1/4、FMAを3/8へ削減する。
+// BM3D_BLOCK_WEIGHTS=1時は2D Kaiser窓の分離可能性を使い、WG(32x8)のSLM(tile[15*40]=2.4KB)へ
+// 重複ゼロのコアレスド協調ロード(約2.3要素/スレッド)を行ってから水平→垂直8タップ畳み込みを行う。
 static inline float bm3d_weight_slm(
     __global float *map, int pitch, int W, int H, int x, int y,
-    __local float *hsum) {
+    __local float *tile) {
 #if BM3D_BLOCK_WEIGHTS
     const int lx = get_local_id(0);
     const int ly = get_local_id(1);
+    const int bx0 = get_group_id(0) * 32;
     const int by0 = get_group_id(1) * 8;
     const float4 k1 = c_kaiser1d;
     #pragma unroll
     for (int dy = ly; dy < 15; dy += 8) {
         const int gy = by0 + dy;
-        float h = 0.0f;
-        if (x < W && gy < H + 7) {
+        float v0 = 0.0f;
+        float v1 = 0.0f;
+        if (gy < H + 7) {
 #if BM3D_INT_ATOMIC
             const __global int *row = (const __global int *)((const __global uchar *)map + gy * pitch);
-            const float8 v = convert_float8(vload8(0, row + x));
+            if (bx0 + lx < W + 7) v0 = (float)row[bx0 + lx];
+            if (lx < 7 && bx0 + 32 + lx < W + 7) v1 = (float)row[bx0 + 32 + lx];
 #else
             const __global float *row = (const __global float *)((const __global uchar *)map + gy * pitch);
-            const float8 v = vload8(0, row + x);
+            if (bx0 + lx < W + 7) v0 = row[bx0 + lx];
+            if (lx < 7 && bx0 + 32 + lx < W + 7) v1 = row[bx0 + 32 + lx];
 #endif
-            h = dot(k1, v.lo + v.hi.wzyx);
         }
-        hsum[dy * 32 + lx] = h;
+        tile[dy * 40 + lx] = v0;
+        if (lx < 7) tile[dy * 40 + 32 + lx] = v1;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+
+    const __local float *r0 = tile + ly * 40 + lx;
+    const float h0 = dot(k1, (float4)(r0[0] + r0[7], r0[1] + r0[6], r0[2] + r0[5], r0[3] + r0[4]));
+    float h1 = 0.0f;
+    if (ly < 7) {
+        const __local float *r1 = tile + (ly + 8) * 40 + lx;
+        h1 = dot(k1, (float4)(r1[0] + r1[7], r1[1] + r1[6], r1[2] + r1[5], r1[3] + r1[4]));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    tile[ly * 32 + lx] = h0;
+    if (ly < 7) tile[(ly + 8) * 32 + lx] = h1;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
     if (x >= W || y >= H) return 0.0f;
     const float4 v0 = (float4)(
-        hsum[(ly + 0) * 32 + lx] + hsum[(ly + 7) * 32 + lx],
-        hsum[(ly + 1) * 32 + lx] + hsum[(ly + 6) * 32 + lx],
-        hsum[(ly + 2) * 32 + lx] + hsum[(ly + 5) * 32 + lx],
-        hsum[(ly + 3) * 32 + lx] + hsum[(ly + 4) * 32 + lx]);
+        tile[(ly + 0) * 32 + lx] + tile[(ly + 7) * 32 + lx],
+        tile[(ly + 1) * 32 + lx] + tile[(ly + 6) * 32 + lx],
+        tile[(ly + 2) * 32 + lx] + tile[(ly + 5) * 32 + lx],
+        tile[(ly + 3) * 32 + lx] + tile[(ly + 4) * 32 + lx]);
     return dot(k1, v0);
 #else
     if (x >= W || y >= H) return 0.0f;
@@ -395,8 +412,8 @@ __kernel void kernel_bm3d_normalize(
     const int x = get_global_id(0);
     const int y = get_global_id(1);
 #if BM3D_BLOCK_WEIGHTS
-    __local float hsum[15 * 32];
-    const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, hsum);
+    __local float tile[15 * 40];
+    const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, tile);
 #else
     const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, 0);
 #endif
@@ -448,8 +465,8 @@ __kernel void kernel_bm3d_normalize_f32(
     const int x = get_global_id(0);
     const int y = get_global_id(1);
 #if BM3D_BLOCK_WEIGHTS
-    __local float hsum[15 * 32];
-    const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, hsum);
+    __local float tile[15 * 40];
+    const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, tile);
 #else
     const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, 0);
 #endif
@@ -1849,6 +1866,41 @@ static inline void scatter_block_col_h(
     }
 #endif
     if (x < 0 || x >= W) return;
+    if (y >= 0 && y + 7 < H) {
+        // ブロック全体が画面内の高速パス(境界分岐・毎行乗算を削減)。
+#if BM3D_INT_ATOMIC
+        __global uchar *ap = (__global uchar *)accumulator + y * accPitch + x * (int)sizeof(int);
+#if !BM3D_BLOCK_WEIGHTS
+        __global uchar *wp = (__global uchar *)weight_map + y * wmapPitch + x * (int)sizeof(int);
+#endif
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int ii = min(i, 7 - i);
+            atomic_add((volatile __global int *)ap, (int)rint((float)v[i] * window_acc[ii]));
+            ap += accPitch;
+#if !BM3D_BLOCK_WEIGHTS
+            atomic_add((volatile __global int *)wp, (int)rint(window_wmap[ii]));
+            wp += wmapPitch;
+#endif
+        }
+#else
+        __global uchar *ap = (__global uchar *)accumulator + y * accPitch + x * (int)sizeof(float);
+#if !BM3D_BLOCK_WEIGHTS
+        __global uchar *wp = (__global uchar *)weight_map + y * wmapPitch + x * (int)sizeof(float);
+#endif
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int ii = min(i, 7 - i);
+            atomic_add_global_float((volatile __global float *)ap, (float)v[i] * window[ii]);
+            ap += accPitch;
+#if !BM3D_BLOCK_WEIGHTS
+            atomic_add_global_float((volatile __global float *)wp, window_w[ii]);
+            wp += wmapPitch;
+#endif
+        }
+#endif
+        return;
+    }
     #pragma unroll
     for (int i = 0; i < 8; i++) {
         const int py = y + i;
@@ -2025,7 +2077,17 @@ static inline void filter_group_h2(
         }
     }
 
-    // 重み集約 (32スレッド)
+    // 重み集約 (32スレッド)。サブグループ対応環境はsub_group_reduce_addでbarrierを2回→1回へ削減。
+#if defined(cl_khr_subgroups) || defined(cl_intel_subgroups)
+    const float sg_sum = sub_group_reduce_add(sum);
+    if (get_sub_group_local_id() == 0) {
+        weights[get_sub_group_id()] = sg_sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float total = 0.0f;
+    const uint nsg = get_num_sub_groups();
+    for (uint i = 0; i < nsg; i++) total += weights[i];
+#else
     weights[n * 8 + line] = sum;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (n == 0) {
@@ -2036,6 +2098,7 @@ static inline void filter_group_h2(
     float total = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; i++) total += weights[i];
+#endif
 #if BM3D_INT_ATOMIC
     const float wx = (total > 1e-12f) ? fmin(1.0f / total, 32.0f) : fmin(sigma_sq, 32.0f);
     const float4 window_acc = (wx * BM3D_ACC_SCALE * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
