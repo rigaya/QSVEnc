@@ -2294,6 +2294,14 @@ RGY_ERR RGYFilterKfm::runUcfNoiseAnalysisFromSource(const RGYFrameInfo *frame, R
     }
     auto sts = RGY_ERR_NONE;
     const int sourceIndex = m_sourceCache.empty() ? m_cachedSourceFrames - 1 : m_sourceCache.back().sourceIndex;
+    if (kfmUseFusedUcfPreprocess() && !kfmUcfNoGaussForTest()
+        && !stageDumpRequested(sourceIndex * 2 + 0) && !stageDumpRequested(sourceIndex * 2 + 1)) {
+        bool handled = false;
+        sts = runUcfNoisePreprocessBothFromSource(frame, sourceIndex, queue, wait_events, &handled);
+        if (sts != RGY_ERR_NONE || handled) {
+            return sts;
+        }
+    }
     for (int parity = 0; parity < 2; parity++) {
         const int fieldIndex = sourceIndex * 2 + parity;
         const bool useFusedUcfPreprocess = kfmUseFusedUcfPreprocess() && !stageDumpRequested(fieldIndex);
@@ -3034,6 +3042,159 @@ RGY_ERR RGYFilterKfm::runUcfNoisePreprocessFromSource(const RGYFrameInfo *pInput
     return analyzeUcfNoiseDebug(queue);
 }
 
+RGY_ERR RGYFilterKfm::runUcfNoisePreprocessBothFromSource(const RGYFrameInfo *pInputFrame, int sourceIndex,
+    RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, bool *handled) {
+    if (handled) *handled = false;
+    if (!pInputFrame || !pInputFrame->ptr[0] || !m_programs[KFM_PROG_UCF].get()) {
+        return RGY_ERR_NONE;
+    }
+    const int planes = RGY_CSP_PLANES[pInputFrame->csp];
+    const bool interleavedUV = kfmCspHasInterleavedUV(pInputFrame->csp);
+    const auto chromaFmt = RGY_CSP_CHROMA_FORMAT[pInputFrame->csp];
+    if (planes != 3 || interleavedUV || RGY_CSP_BIT_DEPTH[pInputFrame->csp] != 8 || chromaFmt == RGY_CHROMAFMT_MONOCHROME) {
+        return RGY_ERR_NONE;
+    }
+    const int cropX = 4;
+    const int cropY = 4;
+    RGYFrameInfo fieldInfo = *pInputFrame;
+    fieldInfo.width = pInputFrame->width - cropX * 2;
+    fieldInfo.height = (pInputFrame->height >> 1) - cropY * 2;
+    if (fieldInfo.width <= 0 || fieldInfo.height <= 0 || (fieldInfo.width & 1) || (fieldInfo.height & 1)) {
+        return RGY_ERR_NONE;
+    }
+    fieldInfo.picstruct = RGY_PICSTRUCT_FRAME;
+    fieldInfo.flags = RGY_FRAME_FLAG_NONE;
+    fieldInfo.inputFrameId = pInputFrame->inputFrameId;
+    fieldInfo.timestamp = pInputFrame->timestamp;
+    fieldInfo.duration = pInputFrame->duration;
+
+    KfmCachedUcfNoise entry0, entry1;
+    entry0.fieldIndex = sourceIndex * 2 + 0;
+    entry0.inputFrameId = pInputFrame->inputFrameId;
+    entry0.timestamp = pInputFrame->timestamp;
+    entry0.frame = acquireKfmFrame(fieldInfo, _T("UCF融合前処理0"));
+    entry1.fieldIndex = sourceIndex * 2 + 1;
+    entry1.inputFrameId = pInputFrame->inputFrameId;
+    entry1.timestamp = pInputFrame->timestamp;
+    entry1.frame = acquireKfmFrame(fieldInfo, _T("UCF融合前処理1"));
+    if (!entry0.frame || !entry1.frame) {
+        return RGY_ERR_MEMORY_ALLOC;
+    }
+
+    const auto srcY = getPlane(pInputFrame, RGY_PLANE_Y);
+    const auto srcU = getPlane(pInputFrame, RGY_PLANE_U);
+    const auto srcV = getPlane(pInputFrame, RGY_PLANE_V);
+    const auto dstY0 = getPlane(&entry0.frame->frame, RGY_PLANE_Y);
+    const auto dstU0 = getPlane(&entry0.frame->frame, RGY_PLANE_U);
+    const auto dstV0 = getPlane(&entry0.frame->frame, RGY_PLANE_V);
+    const auto dstY1 = getPlane(&entry1.frame->frame, RGY_PLANE_Y);
+    const auto dstU1 = getPlane(&entry1.frame->frame, RGY_PLANE_U);
+    const auto dstV1 = getPlane(&entry1.frame->frame, RGY_PLANE_V);
+    if (!srcY.ptr[0] || !srcU.ptr[0] || !srcV.ptr[0]
+        || !dstY0.ptr[0] || !dstU0.ptr[0] || !dstV0.ptr[0]
+        || !dstY1.ptr[0] || !dstU1.ptr[0] || !dstV1.ptr[0]
+        || srcU.pitch[0] != srcV.pitch[0]
+        || dstY0.pitch[0] != dstY1.pitch[0]
+        || dstU0.pitch[0] != dstV0.pitch[0]
+        || dstU0.pitch[0] != dstU1.pitch[0]
+        || dstU0.pitch[0] != dstV1.pitch[0]
+        || dstY0.width < 9 || dstY0.height < 9
+        || dstU0.width < 9 || dstU0.height < 9
+        || dstU0.width != dstV0.width || dstU0.height != dstV0.height) {
+        return RGY_ERR_NONE;
+    }
+
+    auto ensureProg = [&](int chromaIndex, int w, int h) -> RGY_ERR {
+        const double cropW = (fieldInfo.width > 0)
+            ? (double)w + KFM_UCF_GAUSS_CROP_EPS * (double)w / fieldInfo.width
+            : (double)w + KFM_UCF_GAUSS_CROP_EPS;
+        const double cropH = (fieldInfo.height > 0)
+            ? (double)h + KFM_UCF_GAUSS_CROP_EPS * (double)h / fieldInfo.height
+            : (double)h + KFM_UCF_GAUSS_CROP_EPS;
+        auto& progV = m_ucfNoiseGaussVert[0][chromaIndex];
+        auto& progH = m_ucfNoiseGaussHori[0][chromaIndex];
+        if (!progV.offset || progV.sourceSize != h || progV.targetSize != h) {
+            auto sts = createUcfGaussProgram(progV, h, cropH, h, KFM_UCF_GAUSS_P);
+            if (sts != RGY_ERR_NONE) return sts;
+        }
+        if (!progH.offset || !progH.coeffVec4 || progH.sourceSize != w || progH.targetSize != w) {
+            auto sts = createUcfGaussProgram(progH, w, cropW, w, KFM_UCF_GAUSS_P, true);
+            if (sts != RGY_ERR_NONE) return sts;
+        }
+        return RGY_ERR_NONE;
+    };
+    auto sts = ensureProg(0, dstY0.width, dstY0.height);
+    if (sts != RGY_ERR_NONE) return sts;
+    sts = ensureProg(1, dstU0.width, dstU0.height);
+    if (sts != RGY_ERR_NONE) return sts;
+
+    const auto& progVY = m_ucfNoiseGaussVert[0][0];
+    const auto& progHY = m_ucfNoiseGaussHori[0][0];
+    const auto& progVUV = m_ucfNoiseGaussVert[0][1];
+    const auto& progHUV = m_ucfNoiseGaussHori[0][1];
+    if (progVY.filterSize != 9 || progHY.filterSize != 9 || progVUV.filterSize != 9 || progHUV.filterSize != 9
+        || progHY.sourceSize != progHY.targetSize || progHUV.sourceSize != progHUV.targetSize) {
+        return RGY_ERR_NONE;
+    }
+
+    const int xShiftUV = (chromaFmt == RGY_CHROMAFMT_YUV420 || chromaFmt == RGY_CHROMAFMT_YUV422) ? 1 : 0;
+    const int yShiftUV = (chromaFmt == RGY_CHROMAFMT_YUV420) ? 1 : 0;
+    const int srcXOffY = cropX;
+    const int srcYOffY0 = cropY << 1;
+    const int srcXOffUV = cropX >> xShiftUV;
+    const int srcYOffUV0 = (cropY >> yShiftUV) << 1;
+    const int groupsX_Y = divCeil(dstY0.width, 240);
+    const int groupsY_Y = divCeil(dstY0.height, 4);
+    const int groupsX_UV = divCeil(dstU0.width, 240);
+    const int groupsY_UV = divCeil(dstU0.height, 4);
+    const int gridX = std::max(groupsX_Y, groupsX_UV * 2);
+    const int gridY = std::max(groupsY_Y, groupsY_UV * 2);
+
+    RGYOpenCLEvent bothEvent;
+    auto err = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_preprocess_fast8_420_both")
+        .config(queue, RGYWorkSize(64, 1, 1), RGYWorkSize(gridX * 64, gridY, 3), wait_events, &bothEvent)
+        .launch(
+            (cl_mem)dstY0.ptr[0], (cl_mem)dstU0.ptr[0], (cl_mem)dstV0.ptr[0],
+            (cl_mem)dstY1.ptr[0], (cl_mem)dstU1.ptr[0], (cl_mem)dstV1.ptr[0],
+            dstY0.pitch[0], dstU0.pitch[0],
+            (cl_mem)srcY.ptr[0], (cl_mem)srcU.ptr[0], (cl_mem)srcV.ptr[0],
+            srcY.pitch[0], srcU.pitch[0],
+            dstY0.width, dstY0.height, dstU0.width, dstU0.height,
+            srcXOffY, srcYOffY0, srcXOffUV, srcYOffUV0,
+            progVY.offset->mem(), progVY.coeff->mem(),
+            progHY.offset->mem(), progHY.coeffVec4->mem(),
+            progVUV.offset->mem(), progVUV.coeff->mem(),
+            progHUV.offset->mem(), progHUV.coeffVec4->mem(),
+            groupsX_Y, groupsY_Y, groupsX_UV, groupsY_UV,
+            KFM_UCF_NOISE_LIMIT_NMIN, KFM_UCF_NOISE_LIMIT_RANGE);
+    if (err != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("UCF一括融合前処理に失敗: %s.\n"), get_err_mes(err));
+        return err;
+    }
+
+    auto pushEntry = [&](KfmCachedUcfNoise& entry) {
+        writeFrameInfoDump("ucf-field", &fieldInfo);
+        copyFramePropWithoutRes(&entry.frame->frame, &fieldInfo);
+        entry.frame->frame.dataList = pInputFrame->dataList;
+        kfmEraseRtgmcSearchLumaFrameData(&entry.frame->frame);
+        writeFrameInfoDump("ucf-noise-clip", &entry.frame->frame);
+        entry.event = bothEvent;
+        m_ucfNoiseCache.push_back(std::move(entry));
+        while (m_ucfNoiseCache.size() > sourceCacheLimit()) {
+            m_ucfNoiseCache.pop_front();
+        }
+    };
+    pushEntry(entry0);
+    sts = analyzeUcfNoiseDebug(queue);
+    if (sts != RGY_ERR_NONE) return sts;
+    pushEntry(entry1);
+    sts = analyzeUcfNoiseDebug(queue);
+    if (sts != RGY_ERR_NONE) return sts;
+
+    if (handled) *handled = true;
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR RGYFilterKfm::runUcfNoiseLimitStage(const RGYFilterParamKfm& prm, const RGYFrameInfo *pSrcFrame, const RGYFrameInfo *pNoiseFrame,
     int fieldIndex, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events) {
     (void)prm;
@@ -3332,17 +3493,98 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
         if (!batch->resultBuf) {
             return RGY_ERR_MEMORY_ALLOC;
         }
+        // アトミック直接加算に備えてバッチ確保時に1回だけゼロクリアする(64フレームに1回)。
+        const cl_uint zeroPattern = 0;
+        const cl_int fillErr = clEnqueueFillBuffer(queue.get(), batch->resultBuf->mem(),
+            &zeroPattern, sizeof(zeroPattern), 0, batchBytes, 0, nullptr, batch->zeroEvent.reset_ptr());
+        if (fillErr != CL_SUCCESS) {
+            return err_cl_to_rgy(fillErr);
+        }
         m_activeUcfNoiseBatch = std::move(batch);
     }
     auto batch = m_activeUcfNoiseBatch;
     const int slot = batch->count;
     std::vector<RGYOpenCLEvent> waits;
-    if (m_ucfNoisePartialEvent() != nullptr) waits.push_back(m_ucfNoisePartialEvent);
+    if (batch->zeroEvent() != nullptr) waits.push_back(batch->zeroEvent);
     if (noise0.event() != nullptr) waits.push_back(noise0.event);
     if (noise1.event() != nullptr) waits.push_back(noise1.event);
     if (noise2.event() != nullptr) waits.push_back(noise2.event);
     if (source0.paddedEvent() != nullptr) waits.push_back(source0.paddedEvent);
     if (source1.paddedEvent() != nullptr) waits.push_back(source1.paddedEvent);
+
+    // 8bit 3プレーン平面形式ではY/U/Vを一括起動し、64bitアトミック直接加算でanalyze_reduceを省略する。
+    if (pairRows && planes == 3) {
+        const auto n0Y = getPlane(&noise0.frame->frame, RGY_PLANE_Y);
+        const auto n1Y = getPlane(&noise1.frame->frame, RGY_PLANE_Y);
+        const auto n2Y = getPlane(&noise2.frame->frame, RGY_PLANE_Y);
+        const auto n0U = getPlane(&noise0.frame->frame, RGY_PLANE_U);
+        const auto n1U = getPlane(&noise1.frame->frame, RGY_PLANE_U);
+        const auto n2U = getPlane(&noise2.frame->frame, RGY_PLANE_U);
+        const auto n0V = getPlane(&noise0.frame->frame, RGY_PLANE_V);
+        const auto n1V = getPlane(&noise1.frame->frame, RGY_PLANE_V);
+        const auto n2V = getPlane(&noise2.frame->frame, RGY_PLANE_V);
+        const auto d0Y = getPlane(&source0.paddedFrame->frame, RGY_PLANE_Y);
+        const auto d1Y = getPlane(&source1.paddedFrame->frame, RGY_PLANE_Y);
+        const auto d0U = getPlane(&source0.paddedFrame->frame, RGY_PLANE_U);
+        const auto d1U = getPlane(&source1.paddedFrame->frame, RGY_PLANE_U);
+        const auto d0V = getPlane(&source0.paddedFrame->frame, RGY_PLANE_V);
+        const auto d1V = getPlane(&source1.paddedFrame->frame, RGY_PLANE_V);
+        const auto chromaFmt = RGY_CSP_CHROMA_FORMAT[source0.paddedFrame->frame.csp];
+        const int vpadY = KFM_SOURCE_VPAD;
+        const int vpadUV = KFM_SOURCE_VPAD >> ((chromaFmt == RGY_CHROMAFMT_YUV420) ? 1 : 0);
+        const int diffHY = d0Y.height - vpadY * 2;
+        const int diffHUV = d0U.height - vpadUV * 2;
+        const int noiseW4Y = ((n0Y.width & 3) == 0) ? (n0Y.width >> 2) : 0;
+        const int diffW4Y = ((d0Y.width & 3) == 0) ? (d0Y.width >> 2) : 0;
+        const int noiseW4UV = ((n0U.width & 3) == 0) ? (n0U.width >> 2) : 0;
+        const int diffW4UV = ((d0U.width & 3) == 0) ? (d0U.width >> 2) : 0;
+        const int w4Y = std::max(noiseW4Y, diffW4Y);
+        const int hY = std::max(n0Y.height, diffHY);
+        const int w4UV = std::max(noiseW4UV, diffW4UV);
+        const int hUV = std::max(n0U.height, diffHUV);
+        if (n0Y.ptr[0] && n1Y.ptr[0] && n2Y.ptr[0] && n0U.ptr[0] && n1U.ptr[0] && n2U.ptr[0] && n0V.ptr[0] && n1V.ptr[0] && n2V.ptr[0]
+            && d0Y.ptr[0] && d1Y.ptr[0] && d0U.ptr[0] && d1U.ptr[0] && d0V.ptr[0] && d1V.ptr[0]
+            && n0U.pitch[0] == n0V.pitch[0] && d0U.pitch[0] == d0V.pitch[0]
+            && n0U.width == n0V.width && n0U.height == n0V.height
+            && d0U.width == d0V.width && d0U.height == d0V.height
+            && w4Y > 0 && hY > 0 && w4UV > 0 && hUV > 0) {
+            const int gxY = divCeil(divCeil(w4Y, 4), localX);
+            const int gyY = divCeil(divCeil(hY, 2), localY);
+            const int cntY = gxY * gyY;
+            const int gxUV = divCeil(divCeil(w4UV, 4), localX);
+            const int gyUV = divCeil(divCeil(hUV, 2), localY);
+            const int cntUV = gxUV * gyUV;
+            const int totalGroups = cntY + cntUV * 2;
+            RGYOpenCLEvent atomicEv;
+            auto sts = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_analyze_420_atomic")
+                .config(queue, RGYWorkSize(localX, localY), RGYWorkSize(totalGroups * localX, localY), waits, &atomicEv)
+                .launch(batch->resultBuf->mem(), slot * 2,
+                    (cl_mem)n0Y.ptr[0], (cl_mem)n1Y.ptr[0], (cl_mem)n2Y.ptr[0],
+                    (cl_mem)n0U.ptr[0], (cl_mem)n1U.ptr[0], (cl_mem)n2U.ptr[0],
+                    (cl_mem)n0V.ptr[0], (cl_mem)n1V.ptr[0], (cl_mem)n2V.ptr[0],
+                    n0Y.pitch[0], n0U.pitch[0],
+                    noiseW4Y, n0Y.height, noiseW4UV, n0U.height,
+                    (cl_mem)d0Y.ptr[0], (cl_mem)d1Y.ptr[0],
+                    (cl_mem)d0U.ptr[0], (cl_mem)d1U.ptr[0],
+                    (cl_mem)d0V.ptr[0], (cl_mem)d1V.ptr[0],
+                    d0Y.pitch[0], d0U.pitch[0],
+                    diffW4Y, diffHY, vpadY,
+                    diffW4UV, diffHUV, vpadUV,
+                    gxY, cntY, gxUV, cntUV);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("UCF一括アトミック集計に失敗: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+            batch->lastReduceEvent = atomicEv;
+            batch->count = slot + 1;
+            pending.batch = std::move(batch);
+            pending.batchSlot = slot;
+            m_pendingUcfNoiseResults.push_back(std::move(pending));
+            return RGY_ERR_NONE;
+        }
+    }
+
+    if (m_ucfNoisePartialEvent() != nullptr) waits.push_back(m_ucfNoisePartialEvent);
     int offset = 0;
     int lumaCount = 0;
     std::vector<RGYOpenCLEvent> events;

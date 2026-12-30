@@ -334,6 +334,8 @@ protected:
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     RGY_ERR runUcfNoisePreprocessFromSource(const RGYFrameInfo *pInputFrame, int fieldIndex, int parity,
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events);
+    RGY_ERR runUcfNoisePreprocessBothFromSource(const RGYFrameInfo *pInputFrame, int sourceIndex,
+        RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, bool *handled);
     RGY_ERR prepareUcfNoiseGaussFrame(RGYFrameInfo **ppGaussFrame, int parity, const RGYFrameInfo *pInputFrame,
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
     RGY_ERR runUcfNoiseLimitStage(const RGYFilterParamKfm& prm, const RGYFrameInfo *pSrcFrame, const RGYFrameInfo *pNoiseFrame,
@@ -455,11 +457,12 @@ protected:
         static constexpr int CAPACITY = 64;
         std::unique_ptr<RGYCLBuf> resultBuf;
         int count;
+        RGYOpenCLEvent zeroEvent;
         RGYOpenCLEvent lastReduceEvent;
         std::vector<RGYKFM::NoiseResult> hostResults;
         bool resolved;
 
-        KfmUcfNoiseResultBatch() : resultBuf(), count(0), lastReduceEvent(), hostResults(), resolved(false) {};
+        KfmUcfNoiseResultBatch() : resultBuf(), count(0), zeroEvent(), lastReduceEvent(), hostResults(), resolved(false) {};
     };
 
     struct KfmPendingUcfNoiseResult {
