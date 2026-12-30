@@ -412,6 +412,39 @@ static inline float16 match_pixels(const __global uchar *row, int pitch, int x, 
     return pixels;
 }
 
+#ifndef BM3D_MATCH_SLM
+#define BM3D_MATCH_SLM 0
+#endif
+
+// 8行の評価順序を3bit反転(0,4,2,6,1,5,3,7)にすることで、ブロック全域のエッジを
+// 最初の2〜4行で早期検出し、厳密同一のSSDのまま早期打ち切り効率を高める。
+static inline int match_row_order(int j) {
+    return ((j & 1) << 2) | (j & 2) | ((j & 4) >> 2);
+}
+
+#if bit_depth == 8 && !BM3D_PACKED_DOT
+// DP4A非対応デバイス(Intel Gen9等)向けのFP32 FMAによる4候補同時1行SSD計算。
+// uint2参照キャッシュ(16レジスタ)でレジスタ圧迫を抑えつつ、Gen9のフルレートFP32 FMAを使う。
+static inline float4 match_ssd_row_f32(uint2 ref_w, uint3 words) {
+    const float4 r0 = convert_float4(as_uchar4(ref_w.x));
+    const float4 r1 = convert_float4(as_uchar4(ref_w.y));
+    const float4 p0 = convert_float4(as_uchar4(words.x));
+    const float4 p1 = convert_float4(as_uchar4(words.y));
+    const float4 p2 = convert_float4(as_uchar4(words.z));
+    float4 sum = (float4)(0.0f);
+    float4 d;
+    d = r0.x - (float4)(p0.x, p0.y, p0.z, p0.w); sum = fma(d, d, sum);
+    d = r0.y - (float4)(p0.y, p0.z, p0.w, p1.x); sum = fma(d, d, sum);
+    d = r0.z - (float4)(p0.z, p0.w, p1.x, p1.y); sum = fma(d, d, sum);
+    d = r0.w - (float4)(p0.w, p1.x, p1.y, p1.z); sum = fma(d, d, sum);
+    d = r1.x - (float4)(p1.x, p1.y, p1.z, p1.w); sum = fma(d, d, sum);
+    d = r1.y - (float4)(p1.y, p1.z, p1.w, p2.x); sum = fma(d, d, sum);
+    d = r1.z - (float4)(p1.z, p1.w, p2.x, p2.y); sum = fma(d, d, sum);
+    d = r1.w - (float4)(p1.w, p2.x, p2.y, p2.z); sum = fma(d, d, sum);
+    return sum;
+}
+#endif
+
 static inline void match_group(
     const __global uchar *src, int srcPitch,
 #if TEMPORAL
@@ -429,27 +462,31 @@ static inline void match_group(
     const int ref_id = rgy * ref_count_x + rgx;
     const int packed = bit_depth == 8 && !guide;
     const int candidates = packed && BM3D_PACKED_DOT ? 8 : 4;
-    // Top-Kを1ワードパックしてレジスタを半減させるため、gcap<=16でも全8行をキャッシュできる。
-    const int cache_rows = (packed || gcap <= 16) ? 8 : 4;
+    // TEMPORALのfloat経路(gcap=16)では8行保持すると512Bスピルするため4行(0,4,2,6)に抑える。
+    const int cache_rows = (packed || gcap <= 8 || (!TEMPORAL && gcap <= 16)) ? 8 : 4;
     float8 ref[8];
-#if BM3D_PACKED_DOT
+#if bit_depth == 8
     uint2 ref_words[8];
+#if BM3D_PACKED_DOT
     uint ref_sq[8];
+#endif
 #endif
     #pragma unroll
     for (int j = 0; j < 8; j++) {
-        if (j < cache_rows) ref[j] = match_reference(src, srcPitch, rx, ry + j, W, H, guide);
-#if BM3D_PACKED_DOT
+        const int rj = match_row_order(j);
         if (packed) {
-            const uint2 v = as_uint2(convert_uchar8(ref[j]));
+#if bit_depth == 8
+            const float8 rv = match_reference(src, srcPitch, rx, ry + rj, W, H, 0);
+            const uint2 v = as_uint2(convert_uchar8(rv));
             ref_words[j] = v;
+#if BM3D_PACKED_DOT
             ref_sq[j] = dot_4x8packed_uu_uint(v.x, v.x) + dot_4x8packed_uu_uint(v.y, v.y);
-        }
 #endif
+#endif
+        } else if (j < cache_rows) {
+            ref[j] = match_reference(src, srcPitch, rx, ry + rj, W, H, guide);
+        }
     }
-    // 全経路で上位15bitに距離、下位17bitに位置を1ワードパックする。
-    // これによりDP4A非対応デバイス(Gen9等)の8bit経路でも最下位距離による早期打ち切りが正しく効き、
-    // さらにfloat配列(distances)を廃してレジスタ消費・スピルを大幅削減する。
     uint positions[GROUP_SIZE];
     #pragma unroll
     for (int i = 0; i < GROUP_SIZE; i++) {
@@ -461,7 +498,6 @@ static inline void match_group(
 #if !TEMPORAL
     const int ring_filled = 0;
 #endif
-    // 8bit原画では先頭を4バイト境界まで戻し、両端の範囲外候補を挿入前に除く。
     const int first = -bm_range - (packed ? ((rx - bm_range) & 3) : 0);
     const int wy_count = 2 * bm_range + 1;
     for (int back = 0; back <= ring_filled; back++) {
@@ -474,46 +510,57 @@ static inline void match_group(
             pitch = ring_pitch;
         }
 #endif
-        // 中心行(wy=0, 自己ブロック近傍)から外向き(0, +1, -1, +2, -2, ...)へ走査し、
-        // 序盤でTop-Kの上限距離を急激に引き締めて以降の早期打ち切り効率を最大化する。
         for (int wy_i = 0; wy_i < wy_count; wy_i++) {
             const int wy = (wy_i & 1) ? ((wy_i + 1) >> 1) : -(wy_i >> 1);
             for (int wx = first; wx <= bm_range; wx += candidates) {
-                // 各行のSSDは非負。全候補が閾値または現在の最下位を超えたら残りを省く。
                 const int x = rx + wx;
                 float8 dist = 0.0f;
                 const uint worst_q = positions[gcap - 1] >> 17;
-#if BM3D_PACKED_DOT
+#if bit_depth == 8
                 if (packed) {
                     const uint limit = min((uint)threshold, worst_q);
+#if BM3D_PACKED_DOT
                     uint8 sum = 0;
                     #pragma unroll
                     for (int j = 0; j < 8; j++) {
-                        const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
+                        const int rj = match_row_order(j);
+                        const __global uchar *row = frame + clamp(ry + wy + rj, 0, H - 1) * pitch;
                         const uint4 words = match_words(row, pitch, x, W);
                         sum += match_ssd_row(ref_words[j], ref_sq[j], words);
                         if ((j == 0 || j == 1 || j == 3 || j == 5) && all(sum > limit)) break;
                     }
                     if (all(sum > limit)) continue;
                     dist = convert_float8(sum);
+#else
+                    float4 sum = (float4)(0.0f);
+                    const float flimit = (float)limit;
+                    #pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        const int rj = match_row_order(j);
+                        const __global uchar *row = frame + clamp(ry + wy + rj, 0, H - 1) * pitch;
+                        const uint4 words = match_words(row, pitch, x, W);
+                        sum += match_ssd_row_f32(ref_words[j], words.xyz);
+                        if (fmin(fmin(sum.x, sum.y), fmin(sum.z, sum.w)) > flimit) break;
+                    }
+                    if (fmin(fmin(sum.x, sum.y), fmin(sum.z, sum.w)) > flimit) continue;
+                    dist.lo = sum;
+#endif
                 } else
 #endif
                 {
-                    const float limit = packed
-                        ? fmin(threshold, (float)worst_q)
-                        : ((worst_q < 32767u) ? ((float)(worst_q + 1u) * thresh_step) : threshold);
+                    const float limit = (worst_q < 32767u) ? ((float)(worst_q + 1u) * thresh_step) : threshold;
                     float nearest = 0.0f;
                     #pragma unroll
                     for (int j = 0; j < 8; j++) {
-                        const __global uchar *row = frame + clamp(ry + wy + j, 0, H - 1) * pitch;
+                        const int rj = match_row_order(j);
+                        const __global uchar *row = frame + clamp(ry + wy + rj, 0, H - 1) * pitch;
                         const float16 pixels = match_pixels(row, pitch, x, W, guide);
-                        const float8 r = j < cache_rows ? ref[j] : match_reference(src, srcPitch, rx, ry + j, W, H, guide);
+                        const float8 r = j < cache_rows ? ref[j] : match_reference(src, srcPitch, rx, ry + rj, W, H, guide);
                         #pragma unroll
                         for (int i = 0; i < 8; i++) {
                             const float4 diff = r[i] - (float4)(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
                             dist.lo = fma(diff, diff, dist.lo);
                         }
-                        // 部分SSDの最小値でも上限を超えたら、4候補の残りの行を読まない。
                         nearest = fmin(fmin(dist.x, dist.y), fmin(dist.z, dist.w));
                         if (nearest > limit) break;
                     }
@@ -523,12 +570,10 @@ static inline void match_group(
                 for (int c = 0; c < candidates; c++) {
                     const float d = dist[c];
                     if (wx + c < -bm_range || wx + c > bm_range || d > threshold) continue;
-                    // 下位17bitは探索順（履歴3bit、縦横各7bit）。同距離は先着優先。
                     const uint pos = (back << 14) | ((wy + 32) << 7) | (wx + c + 32);
                     const uint qd = packed ? (uint)d : min((uint)rint(d * inv_thresh_scale), 32766u);
                     const uint key = (qd << 17) | pos;
                     if (key >= positions[gcap - 1]) continue;
-                    // 挿入後の各順位は、元の隣接2要素の間に新しいキーを収めた値になる。
                     #pragma unroll
                     for (int i = gcap - 1; i > 0; i--) {
                         positions[i] = clamp(key, positions[i - 1], positions[i]);
@@ -552,6 +597,178 @@ static inline void match_group(
         }
     }
 }
+
+#if BM3D_MATCH_SLM && bit_depth == 8
+// 8bitブロック探索(block_step=4/8)向けのSLMタイルキャッシュ版。
+// 1フレームにつき1回だけWG共有SLMへ探索タイルを協調ロードし、
+// 中心優先順・分散行順(0,4,2,6,1,5,3,7)・早期打ち切り・DP4A/mad24をすべて境界分岐ゼロで実行する。
+#define MG_TILE_W      (((7 * BM3D_BLOCK_STEP + 2 * BM3D_RANGE + 18) + 3) & ~3)
+#define MG_TILE_H      (7 * BM3D_BLOCK_STEP + 2 * BM3D_RANGE + 8)
+
+static inline void match_group_slm_u8(
+    const __global uchar *src, int srcPitch,
+#if TEMPORAL
+    const __global uchar *ring, int ring_pitch, int slot_stride,
+    int ring_cursor, int ring_radius, int ring_filled, __global uchar *similar_frame_idx,
+#endif
+    int W, int H, int ref_count_x, int ref_count_y, __global short *similar_coords,
+    __global uchar *block_counts, int gcap, int threshold,
+    __local uchar *tile) {
+
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int bx0 = get_group_id(0) * 8;
+    const int by0 = get_group_id(1) * 8;
+    const int rgx = bx0 + lx;
+    const int rgy = by0 + ly;
+    const int in_bounds = (rgx < ref_count_x && rgy < ref_count_y);
+    const int rx = rgx * BM3D_BLOCK_STEP;
+    const int ry = rgy * BM3D_BLOCK_STEP;
+    // 左端を4バイト境界へ切り下げて整列させることで、全スレッドの4B境界探索先頭が常にSLM上でも4B整列になる。
+    const int ox = (bx0 * BM3D_BLOCK_STEP - BM3D_RANGE) & ~3;
+    const int oy = by0 * BM3D_BLOCK_STEP - BM3D_RANGE;
+
+    // 1. 現在フレームのタイルをSLMへ協調ロード
+    for (int dy = ly; dy < MG_TILE_H; dy += 8) {
+        const int gy = clamp(oy + dy, 0, H - 1);
+        const __global uchar *row = src + gy * srcPitch;
+        __local uchar *dst_row = tile + dy * MG_TILE_W;
+        for (int dx = lx; dx < MG_TILE_W; dx += 8) {
+            dst_row[dx] = row[clamp(ox + dx, 0, W - 1)];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 2. 参照ブロック8行を分散順(0,4,2,6,1,5,3,7)でレジスタへ保存
+    uint2 ref_words[8];
+#if BM3D_PACKED_DOT
+    uint ref_sq[8];
+#endif
+    if (in_bounds) {
+        const int ref_sx = rx - ox;
+        const int ref_sy = ry - oy;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int rj = match_row_order(j);
+            const __local uchar *p = tile + (ref_sy + rj) * MG_TILE_W + ref_sx;
+            const uint v0 = (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24);
+            const uint v1 = (uint)p[4] | ((uint)p[5] << 8) | ((uint)p[6] << 16) | ((uint)p[7] << 24);
+            ref_words[j] = (uint2)(v0, v1);
+#if BM3D_PACKED_DOT
+            ref_sq[j] = dot_4x8packed_uu_uint(v0, v0) + dot_4x8packed_uu_uint(v1, v1);
+#endif
+        }
+    }
+
+    uint positions[GROUP_SIZE];
+    #pragma unroll
+    for (int i = 0; i < GROUP_SIZE; i++) positions[i] = 0xffffffffu;
+    int count = 0;
+#if !TEMPORAL
+    const int ring_filled = 0;
+#endif
+    const int candidates = BM3D_PACKED_DOT ? 8 : 4;
+    const int first = -BM3D_RANGE - ((rx - BM3D_RANGE) & 3);
+    const int wy_count = 2 * BM3D_RANGE + 1;
+    const uint thresh_u = (uint)threshold;
+
+    for (int back = 0; back <= ring_filled; back++) {
+#if TEMPORAL
+        if (back > 0) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            const int slot = (ring_cursor + ring_radius - back) % ring_radius;
+            const __global uchar *frame = ring + slot * slot_stride;
+            for (int dy = ly; dy < MG_TILE_H; dy += 8) {
+                const int gy = clamp(oy + dy, 0, H - 1);
+                const __global uchar *row = frame + gy * ring_pitch;
+                __local uchar *dst_row = tile + dy * MG_TILE_W;
+                for (int dx = lx; dx < MG_TILE_W; dx += 8) {
+                    dst_row[dx] = row[clamp(ox + dx, 0, W - 1)];
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+#endif
+        if (!in_bounds) continue;
+        for (int wy_i = 0; wy_i < wy_count; wy_i++) {
+            const int wy = (wy_i & 1) ? ((wy_i + 1) >> 1) : -(wy_i >> 1);
+            const int sy_base = ry + wy - oy;
+            const uint pos_base = ((uint)back << 14) | ((uint)(wy + 32) << 7);
+            for (int wx = first; wx <= BM3D_RANGE; wx += candidates) {
+                const int sx = rx + wx - ox;
+                const uint limit = min(thresh_u, positions[gcap - 1] >> 17);
+#if BM3D_PACKED_DOT
+                uint8 sum = 0;
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const int rj = match_row_order(j);
+                    const __local uint *up = (const __local uint *)(tile + (sy_base + rj) * MG_TILE_W + sx);
+                    const uint4 words = (uint4)(up[0], up[1], up[2], up[3]);
+                    sum += match_ssd_row(ref_words[j], ref_sq[j], words);
+                    if ((j == 0 || j == 1 || j == 3 || j == 5) && all(sum > limit)) break;
+                }
+                if (all(sum > limit)) continue;
+                #pragma unroll
+                for (int c = 0; c < 8; c++) {
+                    const int wxc = wx + c;
+                    const uint d = sum[c];
+                    if (wxc < -BM3D_RANGE || wxc > BM3D_RANGE || d > thresh_u) continue;
+                    const uint key = (d << 17) | pos_base | (uint)(wxc + 32);
+                    if (key >= positions[gcap - 1]) continue;
+                    #pragma unroll
+                    for (int i = gcap - 1; i > 0; i--) {
+                        positions[i] = clamp(key, positions[i - 1], positions[i]);
+                    }
+                    positions[0] = min(positions[0], key);
+                    count = min(count + 1, gcap);
+                }
+#else
+                float4 sum = (float4)(0.0f);
+                const float flimit = (float)limit;
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const int rj = match_row_order(j);
+                    const __local uint *up = (const __local uint *)(tile + (sy_base + rj) * MG_TILE_W + sx);
+                    const uint3 words = (uint3)(up[0], up[1], up[2]);
+                    sum += match_ssd_row_f32(ref_words[j], words);
+                    if (fmin(fmin(sum.x, sum.y), fmin(sum.z, sum.w)) > flimit) break;
+                }
+                if (fmin(fmin(sum.x, sum.y), fmin(sum.z, sum.w)) > flimit) continue;
+                #pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    const int wxc = wx + c;
+                    const uint d = (uint)sum[c];
+                    if (wxc < -BM3D_RANGE || wxc > BM3D_RANGE || d > thresh_u) continue;
+                    const uint key = (d << 17) | pos_base | (uint)(wxc + 32);
+                    if (key >= positions[gcap - 1]) continue;
+                    #pragma unroll
+                    for (int i = gcap - 1; i > 0; i--) {
+                        positions[i] = clamp(key, positions[i - 1], positions[i]);
+                    }
+                    positions[0] = min(positions[0], key);
+                    count = min(count + 1, gcap);
+                }
+#endif
+            }
+        }
+    }
+
+    if (!in_bounds) return;
+    const int ref_id = rgy * ref_count_x + rgx;
+    block_counts[ref_id] = (uchar)count;
+    #pragma unroll
+    for (int i = 0; i < gcap; i++) {
+        if (i < count) {
+            const uint pos = positions[i];
+            const int idx = ref_id * gcap + i;
+            vstore2((short2)((int)(pos & 127) - 32, (int)((pos >> 7) & 127) - 32), idx, similar_coords);
+#if TEMPORAL
+            similar_frame_idx[idx] = (pos >> 14) & 7;
+#endif
+        }
+    }
+}
+#endif
 
 #if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4
 // block_step=4専用: 8x8ブロックSSDを隣接4つの4x4サブブロックSSDの2x2和へ分解し、
@@ -900,7 +1117,7 @@ static inline void match_group_sub4_f32(
 }
 #endif
 
-#if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && BM3D_PACKED_DOT && !TEMPORAL && BM3D_HAS_INTEL_REQD_SG
+#if BM3D_HAS_INTEL_REQD_SG && ((defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && BM3D_PACKED_DOT && !TEMPORAL) || (BM3D_MATCH_SLM && bit_depth == 8))
 __attribute__((intel_reqd_sub_group_size(8)))
 #endif
 __kernel void kernel_bm3d_match(
@@ -939,6 +1156,13 @@ __kernel void kernel_bm3d_match(
         W, H, ref_count_x, ref_count_y, similar_coords, block_counts, GROUP_SIZE_BASIC, (float)dist_threshold, 0,
         cand_tile, ref_extra, s4);
 #endif
+#elif BM3D_MATCH_SLM && bit_depth == 8
+    __local uchar tile[MG_TILE_H * MG_TILE_W];
+    match_group_slm_u8(src, srcPitch,
+#if TEMPORAL
+        noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride, ring_cursor, ring_radius, ring_filled, similar_frame_idx,
+#endif
+        W, H, ref_count_x, ref_count_y, similar_coords, block_counts, GROUP_SIZE_BASIC, dist_threshold, tile);
 #else
     match_group(src, srcPitch,
 #if TEMPORAL
@@ -949,7 +1173,7 @@ __kernel void kernel_bm3d_match(
 #endif
 }
 
-#if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && BM3D_BASIC_U8 && BM3D_PACKED_DOT && !TEMPORAL && BM3D_HAS_INTEL_REQD_SG
+#if BM3D_HAS_INTEL_REQD_SG && BM3D_BASIC_U8 && ((defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && BM3D_PACKED_DOT && !TEMPORAL) || BM3D_MATCH_SLM)
 __attribute__((intel_reqd_sub_group_size(8)))
 #endif
 __kernel void kernel_bm3d_match_basic(
@@ -986,6 +1210,13 @@ __kernel void kernel_bm3d_match_basic(
     match_group_sub4_u8_wiener(basic, basicPitch,
         W, H, ref_count_x, ref_count_y, similar_coords, block_counts, (int)rint(dist_threshold),
         cand_tile, ref_extra, s4);
+#elif BM3D_MATCH_SLM
+    __local uchar tile[MG_TILE_H * MG_TILE_W];
+    match_group_slm_u8(basic, basicPitch,
+#if TEMPORAL
+        basic_ring, basic_ring_pitch, basic_ring_slot_stride, ring_cursor, ring_radius, ring_filled, similar_frame_idx,
+#endif
+        W, H, ref_count_x, ref_count_y, similar_coords, block_counts, GROUP_SIZE, (int)rint(dist_threshold), tile);
 #else
     match_group(basic, basicPitch,
 #if TEMPORAL

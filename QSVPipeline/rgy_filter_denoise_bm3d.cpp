@@ -734,6 +734,9 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
     // 4x4サブブロック共有は空間探索(radius=0)のblock_step=4で大幅高速化する。
     // 時間探索(radius>0)は候補数が多く行単位の早期打ち切りが支配的なため通常経路を使う。
     const bool useMatchSub4 = (!temporal_build && cur_block_step == 4 && prm->bm3d.bm_range <= 12);
+    const bool useMatchSlm = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8
+        && prm->bm3d.bm_range <= 12
+        && (cur_block_step == 4 || cur_block_step == 8));
     if (!m_bm3d.get()
         || !prmPrev
         || RGY_CSP_BIT_DEPTH[prmPrev->frameOut.csp] != RGY_CSP_BIT_DEPTH[pParam->frameOut.csp]
@@ -750,7 +753,13 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
             options += " -D BM3D_BLOCK_WEIGHTS=1";
         }
         if (useMatchSub4) {
-            options += strsprintf(" -D BM3D_MATCH_SUB4=1 -D BM3D_RANGE=%d", prm->bm3d.bm_range);
+            options += " -D BM3D_MATCH_SUB4=1";
+        }
+        if (useMatchSlm) {
+            options += " -D BM3D_MATCH_SLM=1";
+        }
+        if (useMatchSub4 || useMatchSlm) {
+            options += strsprintf(" -D BM3D_BLOCK_STEP=%d -D BM3D_RANGE=%d", cur_block_step, prm->bm3d.bm_range);
         }
         // float加算と整数ドット積の対応可否はホスト側でも拡張有無を確認する。
         // Intel Gen9 (HD 630等) のOpenCL 3.0 NEOでは拡張非対応でも
