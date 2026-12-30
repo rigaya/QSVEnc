@@ -723,7 +723,6 @@ static inline void match_group(
 #endif
         for (int wy_i = 0; wy_i < wy_count; wy_i++) {
             const int wy = (wy_i & 1) ? ((wy_i + 1) >> 1) : -(wy_i >> 1);
-            if (bm_range >= 5 && abs(wy) >= 3 && (wy & 1)) continue;
             for (int wx = first; wx <= bm_range; wx += candidates) {
                 const int x = rx + wx;
                 float8 dist = 0.0f;
@@ -918,7 +917,6 @@ static inline void match_group_slm_u8(
         if (!in_bounds) continue;
         for (int wy_i = 0; wy_i < wy_count; wy_i++) {
             const int wy = (wy_i & 1) ? ((wy_i + 1) >> 1) : -(wy_i >> 1);
-            if (BM3D_RANGE >= 5 && abs(wy) >= 3 && (wy & 1)) continue;
             const int sy_base = ry + wy - oy;
             const uint pos_base = ((uint)back << 14) | ((uint)(wy + 32) << 7);
             // wxも中心(0)を含むチャンクから外側へ1重ループで交互走査し、序盤から早期打ち切り率を高める。
@@ -1114,7 +1112,6 @@ static inline void FN_NAME( \
     /* wy・wxともに中心優先順の1重ループで走査し、序盤でkeysを詰めて32段挿入ソートの実行回数を大幅削減する。 */ \
     for (int wy_i = 0; wy_i < wy_count; wy_i++) { \
         const int wy = (wy_i & 1) ? ((wy_i + 1) >> 1) : -(wy_i >> 1); \
-        if (BM3D_RANGE >= 5 && abs(wy) >= 3 && (wy & 1)) continue; \
         const int cy_main = ly * 4 + (wy + BM3D_RANGE); \
         const int cy_ext  = ey * 4 + (wy + BM3D_RANGE); \
         for (int wx_i = 0; wx_i < wx_iters; wx_i++) { \
@@ -1286,7 +1283,6 @@ static inline void match_group_sub4_f32(
         }
 #endif
         for (int wy = -BM3D_RANGE; wy <= BM3D_RANGE; wy++) {
-            if (BM3D_RANGE >= 5 && abs(wy) >= 3 && (wy & 1)) continue;
             const int cy_main = ly * 4 + (wy + BM3D_RANGE);
             const int cy_ext  = ey * 4 + (wy + BM3D_RANGE);
             for (int wx = -BM3D_RANGE; wx <= BM3D_RANGE; wx += 4) {
