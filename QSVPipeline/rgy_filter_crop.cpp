@@ -328,15 +328,14 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
                 && planeSrcU.pitch[0] == planeSrcV.pitch[0]
                 && (planeSrcY.pitch[0] & 3) == 0 && (planeSrcU.pitch[0] & 1) == 0;
             if (canFused8Img) {
-                const int widthY4 = planeDstY.width >> 2;
-                RGYWorkSize local(16, 16);
-                RGYWorkSize global(widthY4, planeSrcU.height);
+                RGYWorkSize local(32, 8);
+                RGYWorkSize global(planeDstY.width, planeDstY.height + divCeil(planeSrcU.height, 2));
                 auto err = copyProgram->kernel("kernel_crop_yv12_nv12_all_img").config(queue, local, global, wait_events, event).launch(
                     (cl_mem)planeDstY.ptr[0],
                     (cl_mem)planeDstC.ptr[0],
                     (cl_mem)planeSrcY.ptr[0], planeSrcY.pitch[0],
                     (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0], planeSrcU.pitch[0],
-                    widthY4, planeSrcU.height,
+                    planeDstY.width, planeDstY.height,
                     pCropParam->crop.e.left, pCropParam->crop.e.up);
                 if (err != RGY_ERR_NONE) {
                     AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_yv12_nv12_all_img (convertCspFromYV12(%s -> %s)): %s.\n"),
