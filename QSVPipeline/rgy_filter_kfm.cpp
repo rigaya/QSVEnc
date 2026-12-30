@@ -705,7 +705,10 @@ RGY_ERR RGYFilterKfm::KfmRtgmcLane::feedIntermediatesOnly(int sourceBegin, int s
         if (source->event() != nullptr) {
             waitEvents.push_back(source->event);
         }
-        sts = feed(&source->frame->frame, queue, waitEvents);
+        // source->frameの所有権参照を一時RGYFrameInfoへ添付し、rtgmc.source_cacheのフレームコピーを省略する。
+        RGYFrameInfo srcInfo = source->frame->frame;
+        srcInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(source->frame));
+        sts = feed(&srcInfo, queue, waitEvents);
     }
     m_rtgmc->setAnalysisOnly(false);
     // TR1以降の時間方向の状態が不連続になったので、次にdeint60の出力が必要になったらcoldから作り直させる。
@@ -738,7 +741,10 @@ RGY_ERR RGYFilterKfm::KfmRtgmcLane::feedHot(RGYOpenCLQueue &queue) {
             return RGY_ERR_NONE;
         }
     }
-    auto sts = feed(&source->frame->frame, queue, waitEvents);
+    // source->frameの所有権参照を一時RGYFrameInfoへ添付し、rtgmc.source_cacheのフレームコピーを省略する。
+    RGYFrameInfo srcInfo = source->frame->frame;
+    srcInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(source->frame));
+    auto sts = feed(&srcInfo, queue, waitEvents);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
