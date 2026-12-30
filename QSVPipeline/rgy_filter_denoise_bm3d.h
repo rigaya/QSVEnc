@@ -77,6 +77,9 @@ protected:
     std::unique_ptr<RGYCLBuf> m_bufAccumulator;
     std::unique_ptr<RGYCLBuf> m_bufWeightMap;
     std::unique_ptr<RGYCLBuf> m_bufBasicEstimate;
+    // 8bit時にStep2のブロック探索(match_basic)を8bit DP4A経路で行うための量子化ガイドバッファ。
+    // Wienerフィルタ本体は引き続きフル精度のm_bufBasicEstimateを使用する。
+    std::unique_ptr<RGYCLBuf> m_bufBasicU8;
     // Per-match frame index (uchar per entry, sized to ref_count * group_size_cap).
     // Only allocated when radius > 0. Spatial pipeline doesn't touch it.
     std::unique_ptr<RGYCLBuf> m_bufSimilarFrameIdx;
@@ -85,10 +88,12 @@ protected:
     // plane: layout [slot][H][W] in row-major order.
     std::array<std::unique_ptr<RGYCLBuf>, 3> m_pastNoisyRing;
     std::array<std::unique_ptr<RGYCLBuf>, 3> m_pastBasicRing;
+    std::array<std::unique_ptr<RGYCLBuf>, 3> m_pastBasicU8Ring;
     std::array<int, 3> m_ringW;
     std::array<int, 3> m_ringH;
     std::array<int, 3> m_ringNoisyPitch;
     std::array<int, 3> m_ringBasicPitch;
+    std::array<int, 3> m_ringBasicU8Pitch;
     int m_ringRadius;        // configured radius (0 = spatial-only)
     int m_ringSlotCursor;    // next slot to fill (mod radius)
     int m_ringFilled;        // number of slots populated (0 .. radius)
@@ -99,4 +104,5 @@ protected:
     int m_accPitch;
     int m_wmapPitch;
     int m_basicPitch;
+    int m_basicU8Pitch;
 };

@@ -54,12 +54,17 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     const int group_size = std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_WIENER);
 
     const int weightPad = bm3dWeightPadding(prm->bm3d);
+    const RGYOpenCLDevice device(m_cl->queue().devid());
+    const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
+    const bool needBasicU8 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && (hasPackedDot || group_size > BM3D_MAX_GROUP_SIZE_BASIC);
     const bool sameLayout = block_step == m_scratchBlockStep && group_size == m_scratchGroupSize;
     if (m_bufSimilarCoords && m_bufBlockCounts && m_bufAccumulator && m_bufWeightMap && m_bufBasicEstimate
+        && (!needBasicU8 || m_bufBasicU8)
         && width <= m_scratchW && height <= m_scratchH && sameLayout) {
         m_accPitch = width * (int)sizeof(float);
         m_wmapPitch = (width + weightPad) * (int)sizeof(float);
         m_basicPitch = width * (int)sizeof(float);
+        m_basicU8Pitch = ALIGN(width, 4);
         return RGY_ERR_NONE;
     }
 
@@ -85,7 +90,14 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     m_bufAccumulator   = m_cl->createBuffer(acc_bytes);
     m_bufWeightMap     = m_cl->createBuffer(wmap_bytes);
     m_bufBasicEstimate = m_cl->createBuffer(basic_bytes);
-    if (!m_bufSimilarCoords || !m_bufBlockCounts || !m_bufAccumulator || !m_bufWeightMap || !m_bufBasicEstimate) {
+    if (needBasicU8) {
+        const size_t basic_u8_bytes = (size_t)ALIGN(allocWidth, 4) * (size_t)allocHeight;
+        m_bufBasicU8 = m_cl->createBuffer(basic_u8_bytes);
+    } else {
+        m_bufBasicU8.reset();
+    }
+    if (!m_bufSimilarCoords || !m_bufBlockCounts || !m_bufAccumulator || !m_bufWeightMap || !m_bufBasicEstimate
+        || (needBasicU8 && !m_bufBasicU8)) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate scratch buffers.\n"));
         return RGY_ERR_MEMORY_ALLOC;
     }
@@ -111,6 +123,7 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     m_accPitch = width * (int)sizeof(float);
     m_wmapPitch = (width + weightPad) * (int)sizeof(float);
     m_basicPitch = width * (int)sizeof(float);
+    m_basicU8Pitch = ALIGN(width, 4);
     return RGY_ERR_NONE;
 }
 
@@ -210,16 +223,28 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
         }
     }
 
-    // 1.3 Normalize -> basic estimate (float). Same kernel as spatial.
+    // 1.3 Normalize -> basic estimate (float, 8bitかつ有効時は探索用のucharガイドも同時生成).
+    const bool useBasicU8 = (m_bufBasicU8 != nullptr);
     {
         RGYWorkSize local(32, 8);
         RGYWorkSize global(ALIGN(W, 32), ALIGN(H, 8));
-        auto err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
-            m_bufBasicEstimate->mem(), m_basicPitch,
-            (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
-            W, H,
-            m_bufAccumulator->mem(), m_accPitch,
-            m_bufWeightMap->mem(),   m_wmapPitch);
+        RGY_ERR err;
+        if (useBasicU8) {
+            err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
+                m_bufBasicEstimate->mem(), m_basicPitch,
+                m_bufBasicU8->mem(), m_basicU8Pitch,
+                (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
+                W, H,
+                m_bufAccumulator->mem(), m_accPitch,
+                m_bufWeightMap->mem(),   m_wmapPitch);
+        } else {
+            err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
+                m_bufBasicEstimate->mem(), m_basicPitch,
+                (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
+                W, H,
+                m_bufAccumulator->mem(), m_accPitch,
+                m_bufWeightMap->mem(),   m_wmapPitch);
+        }
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_normalize_f32 (t): %s.\n"), get_err_mes(err));
             return err;
@@ -239,16 +264,32 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
     {
         RGYWorkSize local(8, 8);
         RGYWorkSize global(ALIGN(ref_count_x, 8), ALIGN(ref_count_y, 8));
-        auto err = m_bm3d.get()->kernel("kernel_bm3d_match_basic").config(queue, local, global).launch(
-            m_bufBasicEstimate->mem(), m_basicPitch,
-            m_pastBasicRing[planeIdx]->mem(), basic_pitch, basic_slot_stride,
-            ring_cursor, ring_radius, m_ringFilled,
-            W, H,
-            ref_count_x, ref_count_y,
-            m_bufSimilarCoords->mem(),
-            m_bufSimilarFrameIdx->mem(),
-            m_bufBlockCounts->mem(),
-            block_step, bm_range, dist_threshold_basic);
+        RGY_ERR err;
+        if (useBasicU8) {
+            const int basic_u8_pitch = m_ringBasicU8Pitch[planeIdx];
+            const int basic_u8_slot_stride = basic_u8_pitch * H;
+            err = m_bm3d.get()->kernel("kernel_bm3d_match_basic").config(queue, local, global).launch(
+                m_bufBasicU8->mem(), m_basicU8Pitch,
+                m_pastBasicU8Ring[planeIdx]->mem(), basic_u8_pitch, basic_u8_slot_stride,
+                ring_cursor, ring_radius, m_ringFilled,
+                W, H,
+                ref_count_x, ref_count_y,
+                m_bufSimilarCoords->mem(),
+                m_bufSimilarFrameIdx->mem(),
+                m_bufBlockCounts->mem(),
+                block_step, bm_range, dist_threshold_basic);
+        } else {
+            err = m_bm3d.get()->kernel("kernel_bm3d_match_basic").config(queue, local, global).launch(
+                m_bufBasicEstimate->mem(), m_basicPitch,
+                m_pastBasicRing[planeIdx]->mem(), basic_pitch, basic_slot_stride,
+                ring_cursor, ring_radius, m_ringFilled,
+                W, H,
+                ref_count_x, ref_count_y,
+                m_bufSimilarCoords->mem(),
+                m_bufSimilarFrameIdx->mem(),
+                m_bufBlockCounts->mem(),
+                block_step, bm_range, dist_threshold_basic);
+        }
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_match_basic: %s.\n"), get_err_mes(err));
             return err;
@@ -387,16 +428,28 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
         }
     }
 
-    // Step 1.3: normalize -> basic estimate (float buffer).
+    // Step 1.3: normalize -> basic estimate (float buffer, 8bitかつ有効時は探索用のucharガイドも同時生成).
+    const bool useBasicU8 = (m_bufBasicU8 != nullptr);
     {
         RGYWorkSize local(32, 8);
         RGYWorkSize global(ALIGN(W, 32), ALIGN(H, 8));
-        auto err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
-            m_bufBasicEstimate->mem(), m_basicPitch,
-            (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
-            W, H,
-            m_bufAccumulator->mem(), m_accPitch,
-            m_bufWeightMap->mem(),   m_wmapPitch);
+        RGY_ERR err;
+        if (useBasicU8) {
+            err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
+                m_bufBasicEstimate->mem(), m_basicPitch,
+                m_bufBasicU8->mem(), m_basicU8Pitch,
+                (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
+                W, H,
+                m_bufAccumulator->mem(), m_accPitch,
+                m_bufWeightMap->mem(),   m_wmapPitch);
+        } else {
+            err = m_bm3d.get()->kernel("kernel_bm3d_normalize_f32").config(queue, local, global).launch(
+                m_bufBasicEstimate->mem(), m_basicPitch,
+                (cl_mem)pInputPlane->ptr[0], pInputPlane->pitch[0],
+                W, H,
+                m_bufAccumulator->mem(), m_accPitch,
+                m_bufWeightMap->mem(),   m_wmapPitch);
+        }
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_normalize_f32: %s.\n"), get_err_mes(err));
             return err;
@@ -418,13 +471,24 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
     {
         RGYWorkSize local(8, 8);
         RGYWorkSize global(ALIGN(ref_count_x, 8), ALIGN(ref_count_y, 8));
-        auto err = m_bm3d.get()->kernel("kernel_bm3d_match_basic").config(queue, local, global).launch(
-            m_bufBasicEstimate->mem(), m_basicPitch,
-            W, H,
-            ref_count_x, ref_count_y,
-            m_bufSimilarCoords->mem(),
-            m_bufBlockCounts->mem(),
-            block_step, bm_range, dist_threshold_basic);
+        RGY_ERR err;
+        if (useBasicU8) {
+            err = m_bm3d.get()->kernel("kernel_bm3d_match_basic").config(queue, local, global).launch(
+                m_bufBasicU8->mem(), m_basicU8Pitch,
+                W, H,
+                ref_count_x, ref_count_y,
+                m_bufSimilarCoords->mem(),
+                m_bufBlockCounts->mem(),
+                block_step, bm_range, dist_threshold_basic);
+        } else {
+            err = m_bm3d.get()->kernel("kernel_bm3d_match_basic").config(queue, local, global).launch(
+                m_bufBasicEstimate->mem(), m_basicPitch,
+                W, H,
+                ref_count_x, ref_count_y,
+                m_bufSimilarCoords->mem(),
+                m_bufBlockCounts->mem(),
+                block_step, bm_range, dist_threshold_basic);
+        }
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_bm3d_match_basic: %s.\n"), get_err_mes(err));
             return err;
@@ -474,14 +538,14 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
 RGYFilterDenoiseBm3d::RGYFilterDenoiseBm3d(shared_ptr<RGYOpenCLContext> context) :
     RGYFilter(context), m_bm3d(),
     m_bufSimilarCoords(), m_bufBlockCounts(),
-    m_bufAccumulator(), m_bufWeightMap(), m_bufBasicEstimate(),
-    m_pastNoisyRing(), m_pastBasicRing(),
+    m_bufAccumulator(), m_bufWeightMap(), m_bufBasicEstimate(), m_bufBasicU8(),
+    m_pastNoisyRing(), m_pastBasicRing(), m_pastBasicU8Ring(),
     m_ringW({0, 0, 0}), m_ringH({0, 0, 0}),
-    m_ringNoisyPitch({0, 0, 0}), m_ringBasicPitch({0, 0, 0}),
+    m_ringNoisyPitch({0, 0, 0}), m_ringBasicPitch({0, 0, 0}), m_ringBasicU8Pitch({0, 0, 0}),
     m_ringRadius(0), m_ringSlotCursor(0), m_ringFilled(0),
     m_scratchW(0), m_scratchH(0),
     m_scratchBlockStep(0), m_scratchGroupSize(0),
-    m_accPitch(0), m_wmapPitch(0), m_basicPitch(0) {
+    m_accPitch(0), m_wmapPitch(0), m_basicPitch(0), m_basicU8Pitch(0) {
     m_name = _T("bm3d");
 }
 
@@ -495,11 +559,17 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureRingBuffers(int planeIdx, int width, int hei
     const int bytes_per_sample = (bit_depth > 8) ? 2 : 1;
     const int noisy_pitch = width * bytes_per_sample;
     const int basic_pitch = width * (int)sizeof(float);
+    const int basic_u8_pitch = ALIGN(width, 4);
+    const RGYOpenCLDevice device(m_cl->queue().devid());
+    const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
+    const bool needBasicU8 = (bit_depth == 8) && (hasPackedDot || prm->bm3d.group_size > BM3D_MAX_GROUP_SIZE_BASIC);
 
     if (m_pastNoisyRing[planeIdx] && m_pastBasicRing[planeIdx]
+        && (!needBasicU8 || m_pastBasicU8Ring[planeIdx])
         && m_ringW[planeIdx] == width && m_ringH[planeIdx] == height
         && m_ringNoisyPitch[planeIdx] == noisy_pitch
-        && m_ringBasicPitch[planeIdx] == basic_pitch) {
+        && m_ringBasicPitch[planeIdx] == basic_pitch
+        && (!needBasicU8 || m_ringBasicU8Pitch[planeIdx] == basic_u8_pitch)) {
         return RGY_ERR_NONE;
     }
 
@@ -510,7 +580,13 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureRingBuffers(int planeIdx, int width, int hei
 
     m_pastNoisyRing[planeIdx] = m_cl->createBuffer(noisy_total);
     m_pastBasicRing[planeIdx] = m_cl->createBuffer(basic_total);
-    if (!m_pastNoisyRing[planeIdx] || !m_pastBasicRing[planeIdx]) {
+    if (needBasicU8) {
+        const size_t basic_u8_total = (size_t)basic_u8_pitch * (size_t)height * (size_t)m_ringRadius;
+        m_pastBasicU8Ring[planeIdx] = m_cl->createBuffer(basic_u8_total);
+    } else {
+        m_pastBasicU8Ring[planeIdx].reset();
+    }
+    if (!m_pastNoisyRing[planeIdx] || !m_pastBasicRing[planeIdx] || (needBasicU8 && !m_pastBasicU8Ring[planeIdx])) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate temporal ring buffers (plane %d).\n"), planeIdx);
         return RGY_ERR_MEMORY_ALLOC;
     }
@@ -518,6 +594,7 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureRingBuffers(int planeIdx, int width, int hei
     m_ringH[planeIdx] = height;
     m_ringNoisyPitch[planeIdx] = noisy_pitch;
     m_ringBasicPitch[planeIdx] = basic_pitch;
+    m_ringBasicU8Pitch[planeIdx] = basic_u8_pitch;
     return RGY_ERR_NONE;
 }
 
@@ -553,13 +630,25 @@ RGY_ERR RGYFilterDenoiseBm3d::pushBasicToRing(int planeIdx, RGYOpenCLQueue &queu
     const int slot = m_ringSlotCursor;
     const size_t slot_offset = (size_t)slot * (size_t)m_ringBasicPitch[planeIdx] * (size_t)H;
     const size_t bytes = (size_t)m_ringBasicPitch[planeIdx] * (size_t)H;
-    const cl_int clerr = clEnqueueCopyBuffer(queue.get(),
+    cl_int clerr = clEnqueueCopyBuffer(queue.get(),
         m_bufBasicEstimate->mem(), m_pastBasicRing[planeIdx]->mem(),
         0, slot_offset, bytes,
         0, nullptr, nullptr);
     if (clerr != CL_SUCCESS) {
         AddMessage(RGY_LOG_ERROR, _T("failed to push basic plane %d into ring slot %d: %d.\n"), planeIdx, slot, clerr);
         return err_cl_to_rgy(clerr);
+    }
+    if (m_pastBasicU8Ring[planeIdx] && m_bufBasicU8) {
+        const size_t u8_bytes = (size_t)m_ringBasicU8Pitch[planeIdx] * (size_t)H;
+        const size_t u8_offset = (size_t)slot * u8_bytes;
+        clerr = clEnqueueCopyBuffer(queue.get(),
+            m_bufBasicU8->mem(), m_pastBasicU8Ring[planeIdx]->mem(),
+            0, u8_offset, u8_bytes,
+            0, nullptr, nullptr);
+        if (clerr != CL_SUCCESS) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to push basic u8 plane %d into ring slot %d: %d.\n"), planeIdx, slot, clerr);
+            return err_cl_to_rgy(clerr);
+        }
     }
     return RGY_ERR_NONE;
 }
@@ -630,8 +719,9 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         for (int p = 0; p < 3; p++) {
             m_pastNoisyRing[p].reset();
             m_pastBasicRing[p].reset();
+            m_pastBasicU8Ring[p].reset();
             m_ringW[p] = 0; m_ringH[p] = 0;
-            m_ringNoisyPitch[p] = 0; m_ringBasicPitch[p] = 0;
+            m_ringNoisyPitch[p] = 0; m_ringBasicPitch[p] = 0; m_ringBasicU8Pitch[p] = 0;
         }
         m_ringSlotCursor = 0;
         m_ringFilled = 0;
@@ -668,7 +758,12 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         // バックエンドのdp4a生成でビルド失敗するためホスト側で明示制御する。
         const RGYOpenCLDevice device(m_cl->queue().devid());
         const auto devInfo = device.info();
-        options += strsprintf(" -D BM3D_USE_PACKED_DOT=%d", device.checkExtension("cl_khr_integer_dot_product") ? 1 : 0);
+        const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
+        options += strsprintf(" -D BM3D_USE_PACKED_DOT=%d", hasPackedDot ? 1 : 0);
+        const bool useBasicU8 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8)
+            && (hasPackedDot || prm->bm3d.group_size > BM3D_MAX_GROUP_SIZE_BASIC);
+        options += strsprintf(" -D BM3D_BASIC_U8=%d", useBasicU8 ? 1 : 0);
+        options += strsprintf(" -D BM3D_HAS_INTEL_REQD_SG=%d", device.checkExtension("cl_intel_required_subgroup_size") ? 1 : 0);
         const bool useFp16 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && device.checkExtension("cl_khr_fp16");
         options += strsprintf(" -D BM3D_USE_FP16=%d", useFp16 ? 1 : 0);
         const bool hasFloatAtomics = device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics");
@@ -696,6 +791,7 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         m_bufAccumulator.reset();
         m_bufWeightMap.reset();
         m_bufBasicEstimate.reset();
+        m_bufBasicU8.reset();
         m_bufSimilarFrameIdx.reset();
         m_scratchW = 0;
         m_scratchH = 0;
@@ -821,12 +917,14 @@ void RGYFilterDenoiseBm3d::close() {
     m_bufAccumulator.reset();
     m_bufWeightMap.reset();
     m_bufBasicEstimate.reset();
+    m_bufBasicU8.reset();
     m_bufSimilarFrameIdx.reset();
     for (int p = 0; p < 3; p++) {
         m_pastNoisyRing[p].reset();
         m_pastBasicRing[p].reset();
+        m_pastBasicU8Ring[p].reset();
         m_ringW[p] = 0; m_ringH[p] = 0;
-        m_ringNoisyPitch[p] = 0; m_ringBasicPitch[p] = 0;
+        m_ringNoisyPitch[p] = 0; m_ringBasicPitch[p] = 0; m_ringBasicU8Pitch[p] = 0;
     }
     m_ringRadius = 0;
     m_ringSlotCursor = 0;

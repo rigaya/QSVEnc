@@ -31,6 +31,12 @@
 
 // BM3Dの2段推定。原画からBasicを作り、その推定画像で再探索して
 // Wiener係数を求める。各段は探索、協調フィルタ、正規化の順に実行する。
+#ifndef BM3D_BASIC_U8
+#define BM3D_BASIC_U8 0
+#endif
+#ifndef BM3D_HAS_INTEL_REQD_SG
+#define BM3D_HAS_INTEL_REQD_SG 0
+#endif
 #ifndef BM3D_USE_FP16
 #define BM3D_USE_FP16 0
 #endif
@@ -285,6 +291,9 @@ __kernel void kernel_bm3d_normalize(
 // the cleanest possible reference).
 __kernel void kernel_bm3d_normalize_f32(
     __global float *dst, const int dstPitch,
+#if BM3D_BASIC_U8
+    __global uchar *dst_u8, const int dstU8Pitch,
+#endif
     const __global uchar *src, const int srcPitch,
     const int W, const int H,
     const __global float *accumulator, const int accPitch,
@@ -296,18 +305,23 @@ __kernel void kernel_bm3d_normalize_f32(
 
     __global float *dst_row = (__global float *)((__global char *)dst + y * dstPitch);
     const float w = bm3d_weight(weight_map, wmapPitch, x, y);
+    float val;
     if (w <= 0.0f) {
         const __global Type *src_row = (const __global Type *)(src + y * srcPitch);
-        dst_row[x] = (float)src_row[x];
+        val = (float)src_row[x];
     } else {
 #if BM3D_INT_ATOMIC
         const __global int *acc_row = (const __global int *)((const __global char *)accumulator + y * accPitch);
-        dst_row[x] = ((float)acc_row[x] / w) * BM3D_NORM_SCALE;
+        val = ((float)acc_row[x] / w) * BM3D_NORM_SCALE;
 #else
         const __global float *acc_row = (const __global float *)((const __global char *)accumulator + y * accPitch);
-        dst_row[x] = acc_row[x] / w;
+        val = acc_row[x] / w;
 #endif
     }
+    dst_row[x] = val;
+#if BM3D_BASIC_U8
+    dst_u8[y * dstU8Pitch + x] = (uchar)(clamp(val, 0.0f, 255.0f) + 0.5f);
+#endif
 }
 
 // Helper: read a clamped float pixel from a strided float buffer.
@@ -593,176 +607,122 @@ static inline uint4 sub4_ssd_u8(const uint ref_u[4],
     return sum;
 }
 
-static inline void match_group_sub4_u8(
-    const __global uchar *src, int srcPitch,
-#if TEMPORAL
-    const __global uchar *ring, int ring_pitch, int slot_stride,
-    int ring_cursor, int ring_radius, int ring_filled, __global uchar *similar_frame_idx,
-#endif
-    int W, int H, int ref_count_x, int ref_count_y, __global short *similar_coords,
-    __global uchar *block_counts, int gcap, int threshold,
-    __local uchar *cand_tile, __local uint *ref_extra, __local uint *s4) {
-
-    const int lx = get_local_id(0);
-    const int ly = get_local_id(1);
-    const int tid = ly * 8 + lx;
-    const int bx0 = get_group_id(0) * 8;
-    const int by0 = get_group_id(1) * 8;
-    const int rgx = bx0 + lx;
-    const int rgy = by0 + ly;
-    const int ox = bx0 * 4 - BM3D_RANGE;
-    const int oy = by0 * 4 - BM3D_RANGE;
-
-    // 1. 現在フレームの探索タイルをSLMへ協調ロード
-    for (int dy = ly; dy < SUB4_CAND_H; dy += 8) {
-        const int gy = clamp(oy + dy, 0, H - 1);
-        const __global uchar *row = src + gy * srcPitch;
-        __local uchar *dst_row = cand_tile + dy * SUB4_U8_STRIDE;
-        for (int dx = lx; dx < SUB4_CAND_W; dx += 8) {
-            dst_row[dx] = row[clamp(ox + dx, 0, W - 1)];
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    // 2. 各スレッドのメイン4x4と端17個の4x4参照サブブロックを保存
-    uint ref_main[4];
-#if BM3D_PACKED_DOT
-    uint ref_main_sq[4];
-#endif
-    {
-        const int rx0 = lx * 4 + BM3D_RANGE;
-        const int ry0 = ly * 4 + BM3D_RANGE;
-        #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            const __local uchar *p = cand_tile + (ry0 + j) * SUB4_U8_STRIDE + rx0;
-            const uint v = (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24);
-            ref_main[j] = v;
-#if BM3D_PACKED_DOT
-            ref_main_sq[j] = dot_4x8packed_uu_uint(v, v);
-#endif
-        }
-    }
-    const int has_extra = (tid < 17);
-    const int ex = (tid < 8) ? 8 : (tid - 8);
-    const int ey = (tid < 8) ? tid : 8;
-    if (has_extra) {
-        const int rx0 = ex * 4 + BM3D_RANGE;
-        const int ry0 = ey * 4 + BM3D_RANGE;
-        #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            const __local uchar *p = cand_tile + (ry0 + j) * SUB4_U8_STRIDE + rx0;
-            ref_extra[tid * 4 + j] = (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24);
-        }
-    }
-
-    uint keys[GROUP_SIZE_BASIC];
-    #pragma unroll
-    for (int i = 0; i < GROUP_SIZE_BASIC; i++) keys[i] = 0xffffffffu;
-    int count = 0;
-#if !TEMPORAL
-    const int ring_filled = 0;
-#endif
-    int buf = 0;
-    const uint thresh_u = (uint)threshold;
-
-    for (int back = 0; back <= ring_filled; back++) {
-#if TEMPORAL
-        if (back > 0) {
-            barrier(CLK_LOCAL_MEM_FENCE);
-            const int slot = (ring_cursor + ring_radius - back) % ring_radius;
-            const __global uchar *frame = ring + slot * slot_stride;
-            for (int dy = ly; dy < SUB4_CAND_H; dy += 8) {
-                const int gy = clamp(oy + dy, 0, H - 1);
-                const __global uchar *row = frame + gy * ring_pitch;
-                __local uchar *dst_row = cand_tile + dy * SUB4_U8_STRIDE;
-                for (int dx = lx; dx < SUB4_CAND_W; dx += 8) {
-                    dst_row[dx] = row[clamp(ox + dx, 0, W - 1)];
-                }
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
-        }
-#endif
-        for (int wy = -BM3D_RANGE; wy <= BM3D_RANGE; wy++) {
-            const int cy_main = ly * 4 + (wy + BM3D_RANGE);
-            const int cy_ext  = ey * 4 + (wy + BM3D_RANGE);
-            for (int wx = -BM3D_RANGE; wx <= BM3D_RANGE; wx += 4) {
-                __local uint *s4_cur = s4 + buf * (4 * 81);
-                buf ^= 1;
-                const int cx_main = lx * 4 + (wx + BM3D_RANGE);
-                const uint4 sm = sub4_ssd_u8(ref_main,
-#if BM3D_PACKED_DOT
-                    ref_main_sq,
-#endif
-                    cand_tile, cx_main, cy_main);
-                const int m_idx = ly * 9 + lx;
-                s4_cur[0 * 81 + m_idx] = sm.x;
-                s4_cur[1 * 81 + m_idx] = sm.y;
-                s4_cur[2 * 81 + m_idx] = sm.z;
-                s4_cur[3 * 81 + m_idx] = sm.w;
-
-                if (has_extra) {
-                    uint re[4];
-#if BM3D_PACKED_DOT
-                    uint re_sq[4];
-#endif
-                    #pragma unroll
-                    for (int j = 0; j < 4; j++) {
-                        re[j] = ref_extra[tid * 4 + j];
-#if BM3D_PACKED_DOT
-                        re_sq[j] = dot_4x8packed_uu_uint(re[j], re[j]);
-#endif
-                    }
-                    const int cx_ext = ex * 4 + (wx + BM3D_RANGE);
-                    const uint4 se = sub4_ssd_u8(re,
-#if BM3D_PACKED_DOT
-                        re_sq,
-#endif
-                        cand_tile, cx_ext, cy_ext);
-                    const int e_idx = ey * 9 + ex;
-                    s4_cur[0 * 81 + e_idx] = se.x;
-                    s4_cur[1 * 81 + e_idx] = se.y;
-                    s4_cur[2 * 81 + e_idx] = se.z;
-                    s4_cur[3 * 81 + e_idx] = se.w;
-                }
-                barrier(CLK_LOCAL_MEM_FENCE);
-
-                const int idx00 = ly * 9 + lx;
-                const uint pos_base = ((uint)back << 14) | ((uint)(wy + 32) << 7);
-                #pragma unroll
-                for (int c = 0; c < 4; c++) {
-                    const int wxc = wx + c;
-                    if (wxc > BM3D_RANGE) break;
-                    const int off = c * 81 + idx00;
-                    const uint ssd = s4_cur[off] + s4_cur[off + 1] + s4_cur[off + 9] + s4_cur[off + 10];
-                    if (ssd > thresh_u) continue;
-                    const uint key = (ssd << 17) | pos_base | (uint)(wxc + 32);
-                    if (key >= keys[gcap - 1]) continue;
-                    #pragma unroll
-                    for (int i = gcap - 1; i > 0; i--) {
-                        keys[i] = clamp(key, keys[i - 1], keys[i]);
-                    }
-                    keys[0] = min(keys[0], key);
-                    count = min(count + 1, gcap);
-                }
-            }
-        }
-    }
-
-    if (rgx >= ref_count_x || rgy >= ref_count_y) return;
-    const int ref_id = rgy * ref_count_x + rgx;
-    block_counts[ref_id] = (uchar)count;
-    #pragma unroll
-    for (int i = 0; i < gcap; i++) {
-        if (i < count) {
-            const uint pos = keys[i];
-            const int idx = ref_id * gcap + i;
-            vstore2((short2)((int)(pos & 127) - 32, (int)((pos >> 7) & 127) - 32), idx, similar_coords);
-#if TEMPORAL
-            similar_frame_idx[idx] = (pos >> 14) & 7;
-#endif
-        }
-    }
+// gcap(16 vs 32)ごとにTop-K配列サイズを厳密に分けることで、
+// コンパイラのSIMD16選択に伴うprivate memory退避(priv=2048B)を防ぐ。
+#define DEFINE_MATCH_SUB4_U8(FN_NAME, GCAP_N) \
+static inline void FN_NAME( \
+    const __global uchar *src, int srcPitch, \
+    int W, int H, int ref_count_x, int ref_count_y, __global short *similar_coords, \
+    __global uchar *block_counts, int threshold, \
+    __local uchar *cand_tile, __local uint *ref_extra, __local uint *s4) { \
+    const int lx = get_local_id(0); \
+    const int ly = get_local_id(1); \
+    const int tid = ly * 8 + lx; \
+    const int bx0 = get_group_id(0) * 8; \
+    const int by0 = get_group_id(1) * 8; \
+    const int rgx = bx0 + lx; \
+    const int rgy = by0 + ly; \
+    const int ox = bx0 * 4 - BM3D_RANGE; \
+    const int oy = by0 * 4 - BM3D_RANGE; \
+    for (int dy = ly; dy < SUB4_CAND_H; dy += 8) { \
+        const int gy = clamp(oy + dy, 0, H - 1); \
+        const __global uchar *row = src + gy * srcPitch; \
+        __local uchar *dst_row = cand_tile + dy * SUB4_U8_STRIDE; \
+        for (int dx = lx; dx < SUB4_CAND_W; dx += 8) { \
+            dst_row[dx] = row[clamp(ox + dx, 0, W - 1)]; \
+        } \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    uint ref_main[4]; \
+    uint ref_main_sq[4]; \
+    { \
+        const int rx0 = lx * 4 + BM3D_RANGE; \
+        const int ry0 = ly * 4 + BM3D_RANGE; \
+        for (int j = 0; j < 4; j++) { \
+            const __local uchar *p = cand_tile + (ry0 + j) * SUB4_U8_STRIDE + rx0; \
+            const uint v = (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24); \
+            ref_main[j] = v; \
+            ref_main_sq[j] = dot_4x8packed_uu_uint(v, v); \
+        } \
+    } \
+    const int has_extra = (tid < 17); \
+    const int ex = (tid < 8) ? 8 : (tid - 8); \
+    const int ey = (tid < 8) ? tid : 8; \
+    if (has_extra) { \
+        const int rx0 = ex * 4 + BM3D_RANGE; \
+        const int ry0 = ey * 4 + BM3D_RANGE; \
+        for (int j = 0; j < 4; j++) { \
+            const __local uchar *p = cand_tile + (ry0 + j) * SUB4_U8_STRIDE + rx0; \
+            ref_extra[tid * 4 + j] = (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24); \
+        } \
+    } \
+    uint keys[GCAP_N]; \
+    for (int i = 0; i < GCAP_N; i++) keys[i] = 0xffffffffu; \
+    int count = 0; \
+    int buf = 0; \
+    const uint thresh_u = (uint)threshold; \
+    for (int wy = -BM3D_RANGE; wy <= BM3D_RANGE; wy++) { \
+        const int cy_main = ly * 4 + (wy + BM3D_RANGE); \
+        const int cy_ext  = ey * 4 + (wy + BM3D_RANGE); \
+        for (int wx = -BM3D_RANGE; wx <= BM3D_RANGE; wx += 4) { \
+            __local uint *s4_cur = s4 + buf * (4 * 81); \
+            buf ^= 1; \
+            const int cx_main = lx * 4 + (wx + BM3D_RANGE); \
+            const uint4 sm = sub4_ssd_u8(ref_main, ref_main_sq, cand_tile, cx_main, cy_main); \
+            const int m_idx = ly * 9 + lx; \
+            s4_cur[0 * 81 + m_idx] = sm.x; \
+            s4_cur[1 * 81 + m_idx] = sm.y; \
+            s4_cur[2 * 81 + m_idx] = sm.z; \
+            s4_cur[3 * 81 + m_idx] = sm.w; \
+            if (has_extra) { \
+                uint re[4], re_sq[4]; \
+                for (int j = 0; j < 4; j++) { \
+                    re[j] = ref_extra[tid * 4 + j]; \
+                    re_sq[j] = dot_4x8packed_uu_uint(re[j], re[j]); \
+                } \
+                const int cx_ext = ex * 4 + (wx + BM3D_RANGE); \
+                const uint4 se = sub4_ssd_u8(re, re_sq, cand_tile, cx_ext, cy_ext); \
+                const int e_idx = ey * 9 + ex; \
+                s4_cur[0 * 81 + e_idx] = se.x; \
+                s4_cur[1 * 81 + e_idx] = se.y; \
+                s4_cur[2 * 81 + e_idx] = se.z; \
+                s4_cur[3 * 81 + e_idx] = se.w; \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            const int idx00 = ly * 9 + lx; \
+            const uint pos_base = ((uint)(wy + 32) << 7); \
+            for (int c = 0; c < 4; c++) { \
+                const int wxc = wx + c; \
+                if (wxc > BM3D_RANGE) break; \
+                const int off = c * 81 + idx00; \
+                const uint ssd = s4_cur[off] + s4_cur[off + 1] + s4_cur[off + 9] + s4_cur[off + 10]; \
+                if (ssd > thresh_u) continue; \
+                const uint key = (ssd << 17) | pos_base | (uint)(wxc + 32); \
+                if (key >= keys[GCAP_N - 1]) continue; \
+                for (int i = GCAP_N - 1; i > 0; i--) { \
+                    keys[i] = clamp(key, keys[i - 1], keys[i]); \
+                } \
+                keys[0] = min(keys[0], key); \
+                count = min(count + 1, GCAP_N); \
+            } \
+        } \
+    } \
+    if (rgx >= ref_count_x || rgy >= ref_count_y) return; \
+    const int ref_id = rgy * ref_count_x + rgx; \
+    block_counts[ref_id] = (uchar)count; \
+    for (int i = 0; i < GCAP_N; i++) { \
+        if (i < count) { \
+            const uint pos = keys[i]; \
+            const int idx = ref_id * GCAP_N + i; \
+            vstore2((short2)((int)(pos & 127) - 32, (int)((pos >> 7) & 127) - 32), idx, similar_coords); \
+        } \
+    } \
 }
+
+#if BM3D_PACKED_DOT && !TEMPORAL
+DEFINE_MATCH_SUB4_U8(match_group_sub4_u8_basic, GROUP_SIZE_BASIC)
+DEFINE_MATCH_SUB4_U8(match_group_sub4_u8_wiener, GROUP_SIZE)
+#endif
 #endif
 
 static inline float4 sub4_ssd_f32(const float4 ref_f[4], const __local float *cand_tile, int cx, int cy) {
@@ -940,6 +900,9 @@ static inline void match_group_sub4_f32(
 }
 #endif
 
+#if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && BM3D_PACKED_DOT && !TEMPORAL && BM3D_HAS_INTEL_REQD_SG
+__attribute__((intel_reqd_sub_group_size(8)))
+#endif
 __kernel void kernel_bm3d_match(
     const __global uchar *src, const int srcPitch,
 #if TEMPORAL
@@ -957,16 +920,13 @@ __kernel void kernel_bm3d_match(
     const int block_step, const int bm_range,
     const int dist_threshold) {
 
-#if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && (bit_depth > 8 || BM3D_PACKED_DOT)
+#if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && (bit_depth > 8 || (BM3D_PACKED_DOT && !TEMPORAL))
 #if bit_depth == 8
     __local uchar cand_tile[SUB4_CAND_H * SUB4_U8_STRIDE];
     __local uint  ref_extra[17 * 4];
     __local uint  s4[2 * 4 * 81];
-    match_group_sub4_u8(src, srcPitch,
-#if TEMPORAL
-        noisy_ring, noisy_ring_pitch, noisy_ring_slot_stride, ring_cursor, ring_radius, ring_filled, similar_frame_idx,
-#endif
-        W, H, ref_count_x, ref_count_y, similar_coords, block_counts, GROUP_SIZE_BASIC, dist_threshold,
+    match_group_sub4_u8_basic(src, srcPitch,
+        W, H, ref_count_x, ref_count_y, similar_coords, block_counts, dist_threshold,
         cand_tile, ref_extra, s4);
 #else
     __local float cand_tile[SUB4_CAND_H * SUB4_CAND_W];
@@ -989,12 +949,24 @@ __kernel void kernel_bm3d_match(
 #endif
 }
 
+#if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && BM3D_BASIC_U8 && BM3D_PACKED_DOT && !TEMPORAL && BM3D_HAS_INTEL_REQD_SG
+__attribute__((intel_reqd_sub_group_size(8)))
+#endif
 __kernel void kernel_bm3d_match_basic(
+#if BM3D_BASIC_U8
+    const __global uchar *basic, const int basicPitch,
+#if TEMPORAL
+    const __global uchar *basic_ring, const int basic_ring_pitch,
+    const int basic_ring_slot_stride,
+    const int ring_cursor, const int ring_radius, const int ring_filled,
+#endif
+#else
     const __global float *basic, const int basicPitch,
 #if TEMPORAL
     const __global float *basic_ring, const int basic_ring_pitch,
     const int basic_ring_slot_stride,
     const int ring_cursor, const int ring_radius, const int ring_filled,
+#endif
 #endif
     const int W, const int H,
     const int ref_count_x, const int ref_count_y,
@@ -1006,6 +978,23 @@ __kernel void kernel_bm3d_match_basic(
     const int block_step, const int bm_range,
     const float dist_threshold) {
 
+#if BM3D_BASIC_U8
+#if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4 && BM3D_PACKED_DOT && !TEMPORAL
+    __local uchar cand_tile[SUB4_CAND_H * SUB4_U8_STRIDE];
+    __local uint  ref_extra[17 * 4];
+    __local uint  s4[2 * 4 * 81];
+    match_group_sub4_u8_wiener(basic, basicPitch,
+        W, H, ref_count_x, ref_count_y, similar_coords, block_counts, (int)rint(dist_threshold),
+        cand_tile, ref_extra, s4);
+#else
+    match_group(basic, basicPitch,
+#if TEMPORAL
+        basic_ring, basic_ring_pitch, basic_ring_slot_stride, ring_cursor, ring_radius, ring_filled, similar_frame_idx,
+#endif
+        W, H, ref_count_x, ref_count_y, similar_coords, block_counts, block_step, bm_range,
+        GROUP_SIZE, rint(dist_threshold), 0);
+#endif
+#else
 #if defined(BM3D_MATCH_SUB4) && BM3D_MATCH_SUB4
     __local float cand_tile[SUB4_CAND_H * SUB4_CAND_W];
     __local float ref_extra[17 * 16];
@@ -1023,6 +1012,7 @@ __kernel void kernel_bm3d_match_basic(
 #endif
         W, H, ref_count_x, ref_count_y, similar_coords, block_counts, block_step, bm_range,
         GROUP_SIZE, dist_threshold, 1);
+#endif
 #endif
 }
 
