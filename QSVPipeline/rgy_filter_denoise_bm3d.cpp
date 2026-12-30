@@ -653,8 +653,12 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         if (bm3dWeightPadding(prm->bm3d)) {
             options += " -D BM3D_BLOCK_WEIGHTS=1";
         }
-        // float加算の対応可否はカーネル側の機能マクロで判定し、未対応ならCASを使う。
+        // float加算と整数ドット積の対応可否はホスト側でも拡張有無を確認する。
+        // Intel Gen9 (HD 630等) のOpenCL 3.0 NEOでは拡張非対応でも
+        // __opencl_c_integer_dot_product_input_4x8bit_packed が定義され、
+        // バックエンドのdp4a生成でビルド失敗するためホスト側で明示制御する。
         const RGYOpenCLDevice device(m_cl->queue().devid());
+        options += strsprintf(" -D BM3D_USE_PACKED_DOT=%d", device.checkExtension("cl_khr_integer_dot_product") ? 1 : 0);
         if (device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics")) {
             options += " -cl-std=CL2.0";
         }

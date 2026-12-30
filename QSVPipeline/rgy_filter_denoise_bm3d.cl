@@ -260,7 +260,10 @@ static inline float read_pixel_f32(const __global float *src, int srcPitch, int 
 }
 
 // 右シフトで隣接候補の先頭バイトを取り出す内積経路はリトルエンディアン専用。
-#if bit_depth == 8 && defined(__ENDIAN_LITTLE__) && defined(__opencl_c_integer_dot_product_input_4x8bit_packed)
+#ifndef BM3D_USE_PACKED_DOT
+#define BM3D_USE_PACKED_DOT 1
+#endif
+#if bit_depth == 8 && defined(__ENDIAN_LITTLE__) && BM3D_USE_PACKED_DOT && defined(__opencl_c_integer_dot_product_input_4x8bit_packed)
 #define BM3D_PACKED_DOT 1
 #else
 #define BM3D_PACKED_DOT 0
