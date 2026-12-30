@@ -923,7 +923,8 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
     // allocated in temporal mode, and ensureScratch's early-return path
     // doesn't re-check radius transitions.
     if (prmPrev
-        && (prmPrev->bm3d.block_step != prm->bm3d.block_step
+        && (RGY_CSP_BIT_DEPTH[prmPrev->frameOut.csp] != RGY_CSP_BIT_DEPTH[prm->frameOut.csp]
+         || prmPrev->bm3d.block_step != prm->bm3d.block_step
          || prmPrev->bm3d.group_size != prm->bm3d.group_size
          || prmPrev->bm3d.radius     != prm->bm3d.radius)) {
         m_bufSimilarCoords.reset();
