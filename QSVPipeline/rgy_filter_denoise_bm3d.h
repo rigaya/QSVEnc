@@ -72,6 +72,10 @@ protected:
     RGY_ERR pushBasicToRing(int planeIdx, RGYOpenCLQueue &queue);
 
     RGYOpenCLProgramAsync m_bm3d;
+    // カーネルのビルドとバッファ確保、起動条件で共通の設定を使う。
+    int m_weightPad = 0;
+    bool m_useFp16 = false;
+    bool m_useBasicU8 = false;
     std::unique_ptr<RGYCLBuf> m_bufSimilarCoords;
     std::unique_ptr<RGYCLBuf> m_bufBlockCounts;
     std::unique_ptr<RGYCLBuf> m_bufAccumulator;

@@ -66,11 +66,9 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
     // so the second pass can overwrite without resizing.
     const int group_size = std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_WIENER);
 
-    const RGYOpenCLDevice device(m_cl->queue().devid());
-    const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(device));
-    const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
-    const bool needBasicU8 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && (hasPackedDot || group_size > BM3D_MAX_GROUP_SIZE_BASIC);
-    const bool useBasicFp16 = needBasicU8 && device.checkExtension("cl_khr_fp16");
+    const int weightPad = m_weightPad;
+    const bool needBasicU8 = m_useBasicU8;
+    const bool useBasicFp16 = m_useBasicU8 && m_useFp16;
     const int basicPitch = useBasicFp16 ? (ALIGN(width, 2) * (int)sizeof(uint16_t)) : (width * (int)sizeof(float));
     const bool sameLayout = block_step == m_scratchBlockStep && group_size == m_scratchGroupSize;
     if (m_bufSimilarCoords && m_bufBlockCounts && m_bufAccumulator && m_bufWeightMap
@@ -226,7 +224,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
         return RGY_ERR_NONE;
     };
 
-    const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid())));
+    const int weightPad = m_weightPad;
     const size_t weightBytes = (size_t)m_wmapPitch * (size_t)(H + weightPad);
     const bool useWmapPingPong = (weightPad > 0 && W >= 8 && H >= 8);
 
@@ -266,8 +264,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
     }
 
     // 1.2 Temporal basic collaborative filter.
-    const bool useFp16Filter = (bit_depth == 8) && RGYOpenCLDevice(m_cl->queue().devid()).checkExtension("cl_khr_fp16");
-    const int filter_ly = useFp16Filter ? 4 : BM3D_BLOCK_SIZE;
+    const int filter_ly = m_useFp16 ? 4 : BM3D_BLOCK_SIZE;
     {
         RGYWorkSize local(BM3D_BLOCK_SIZE, filter_ly);
         RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * filter_ly);
@@ -289,7 +286,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
     }
 
     // 1.3 Normalize -> basic estimate (float, 8bitかつ有効時は探索用のucharガイドも同時生成).
-    const bool useBasicU8 = (m_bufBasicU8 != nullptr);
+    const bool useBasicU8 = m_useBasicU8;
     {
         RGYWorkSize local(32, 8);
         RGYWorkSize global(ALIGN(W, 32), ALIGN(H, 8));
@@ -479,7 +476,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
         return RGY_ERR_NONE;
     };
 
-    const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid())));
+    const int weightPad = m_weightPad;
     const size_t weightBytes = (size_t)m_wmapPitch * (H + weightPad);
     const bool useWmapPingPong = (weightPad > 0 && W >= 8 && H >= 8);
 
@@ -514,8 +511,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
     }
 
     // Step 1.2: hard-threshold collaborative filter + scatter.
-    const bool useFp16Filter = (bit_depth == 8) && RGYOpenCLDevice(m_cl->queue().devid()).checkExtension("cl_khr_fp16");
-    const int filter_ly = useFp16Filter ? 4 : BM3D_BLOCK_SIZE;
+    const int filter_ly = m_useFp16 ? 4 : BM3D_BLOCK_SIZE;
     {
         RGYWorkSize local(BM3D_BLOCK_SIZE, filter_ly);
         RGYWorkSize global(ref_count_x * BM3D_BLOCK_SIZE, ref_count_y * filter_ly);
@@ -533,7 +529,7 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
     }
 
     // Step 1.3: normalize -> basic estimate (float buffer, 8bitかつ有効時は探索用のucharガイドも同時生成).
-    const bool useBasicU8 = (m_bufBasicU8 != nullptr);
+    const bool useBasicU8 = m_useBasicU8;
     {
         RGYWorkSize local(32, 8);
         RGYWorkSize global(ALIGN(W, 32), ALIGN(H, 8));
@@ -692,10 +688,8 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureRingBuffers(int planeIdx, int width, int hei
     const int bytes_per_sample = (bit_depth > 8) ? 2 : 1;
     const int noisy_pitch = width * bytes_per_sample;
     const int basic_u8_pitch = ALIGN(width, 4);
-    const RGYOpenCLDevice device(m_cl->queue().devid());
-    const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
-    const bool needBasicU8 = (bit_depth == 8) && (hasPackedDot || prm->bm3d.group_size > BM3D_MAX_GROUP_SIZE_BASIC);
-    const bool useBasicFp16 = needBasicU8 && device.checkExtension("cl_khr_fp16");
+    const bool needBasicU8 = m_useBasicU8;
+    const bool useBasicFp16 = m_useBasicU8 && m_useFp16;
     const int basic_pitch = useBasicFp16 ? (ALIGN(width, 2) * (int)sizeof(uint16_t)) : (width * (int)sizeof(float));
 
     if (m_pastNoisyRing[planeIdx] && m_pastBasicRing[planeIdx]
@@ -873,19 +867,24 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         && (cur_block_step == 4 || cur_block_step == 8));
     const RGYOpenCLDevice device(m_cl->queue().devid());
     const bool useIntAtomic = bm3dUseIntAtomic(device);
+    m_weightPad = bm3dWeightPadding(prm->bm3d, useIntAtomic);
+    const bool is8bit = RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8;
+    const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
+    m_useBasicU8 = is8bit && (hasPackedDot || prm->bm3d.group_size > BM3D_MAX_GROUP_SIZE_BASIC);
+    m_useFp16 = is8bit && device.checkExtension("cl_khr_fp16");
     if (!m_bm3d.get()
         || !prmPrev
         || RGY_CSP_BIT_DEPTH[prmPrev->frameOut.csp] != RGY_CSP_BIT_DEPTH[pParam->frameOut.csp]
         || prmPrev->bm3d.group_size != prm->bm3d.group_size
         || prmPrev->bm3d.block_step != prm->bm3d.block_step
         || prmPrev->bm3d.bm_range != prm->bm3d.bm_range
-        || bm3dWeightPadding(prmPrev->bm3d, useIntAtomic) != bm3dWeightPadding(prm->bm3d, useIntAtomic)
+        || bm3dWeightPadding(prmPrev->bm3d, useIntAtomic) != m_weightPad
         || (prmPrev->bm3d.radius > 0) != temporal_build) {
         std::string options = strsprintf("-D Type=%s -D bit_depth=%d -D TEMPORAL=%d -D GROUP_SIZE=%d -D GROUP_SIZE_BASIC=%d",
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp] > 8 ? "ushort" : "uchar",
             RGY_CSP_BIT_DEPTH[prm->frameOut.csp], temporal_build ? 1 : 0,
             prm->bm3d.group_size, std::min(prm->bm3d.group_size, BM3D_MAX_GROUP_SIZE_BASIC));
-        if (bm3dWeightPadding(prm->bm3d, useIntAtomic)) {
+        if (m_weightPad) {
             options += " -D BM3D_BLOCK_WEIGHTS=1";
         }
         if (useMatchSub4) {
@@ -901,15 +900,11 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         // Intel Gen9 (HD 630等) のOpenCL 3.0 NEOでは拡張非対応でも
         // __opencl_c_integer_dot_product_input_4x8bit_packed が定義され、
         // バックエンドのdp4a生成でビルド失敗するためホスト側で明示制御する。
-        const bool hasPackedDot = device.checkExtension("cl_khr_integer_dot_product");
         options += strsprintf(" -D BM3D_USE_PACKED_DOT=%d", hasPackedDot ? 1 : 0);
-        const bool useBasicU8 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8)
-            && (hasPackedDot || prm->bm3d.group_size > BM3D_MAX_GROUP_SIZE_BASIC);
-        options += strsprintf(" -D BM3D_BASIC_U8=%d", useBasicU8 ? 1 : 0);
+        options += strsprintf(" -D BM3D_BASIC_U8=%d", m_useBasicU8 ? 1 : 0);
         options += strsprintf(" -D BM3D_HAS_INTEL_REQD_SG=%d", device.checkExtension("cl_intel_required_subgroup_size") ? 1 : 0);
-        const bool useFp16 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && device.checkExtension("cl_khr_fp16");
-        options += strsprintf(" -D BM3D_USE_FP16=%d", useFp16 ? 1 : 0);
-        options += strsprintf(" -D BM3D_BASIC_FP16=%d", (useFp16 && useBasicU8) ? 1 : 0);
+        options += strsprintf(" -D BM3D_USE_FP16=%d", m_useFp16 ? 1 : 0);
+        options += strsprintf(" -D BM3D_BASIC_FP16=%d", (m_useFp16 && m_useBasicU8) ? 1 : 0);
         const bool hasFloatAtomics = device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics");
         options += strsprintf(" -D BM3D_INT_ATOMIC=%d", useIntAtomic ? 1 : 0);
         if (hasFloatAtomics) {
