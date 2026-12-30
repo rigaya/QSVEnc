@@ -669,6 +669,8 @@ RGY_ERR RGYFilterDenoiseBm3d::init(shared_ptr<RGYFilterParam> pParam, shared_ptr
         const RGYOpenCLDevice device(m_cl->queue().devid());
         const auto devInfo = device.info();
         options += strsprintf(" -D BM3D_USE_PACKED_DOT=%d", device.checkExtension("cl_khr_integer_dot_product") ? 1 : 0);
+        const bool useFp16 = (RGY_CSP_BIT_DEPTH[prm->frameOut.csp] == 8) && device.checkExtension("cl_khr_fp16");
+        options += strsprintf(" -D BM3D_USE_FP16=%d", useFp16 ? 1 : 0);
         const bool hasFloatAtomics = device.checkVersion(2, 0) && device.checkExtension("cl_ext_float_atomics");
         // Intel Gen9/Gen11 (IP < 12) ではcl_ext_float_atomicsがCASループへ展開されて極端に重いため、
         // 固定小数点int32のHW atomic_addを使用する。

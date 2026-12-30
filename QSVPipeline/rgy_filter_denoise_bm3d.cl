@@ -31,6 +31,26 @@
 
 // BM3Dの2段推定。原画からBasicを作り、その推定画像で再探索して
 // Wiener係数を求める。各段は探索、協調フィルタ、正規化の順に実行する。
+#ifndef BM3D_USE_FP16
+#define BM3D_USE_FP16 0
+#endif
+#if BM3D_USE_FP16
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+typedef half  FType;
+typedef half8 FType8;
+#define FCONST(x) ((half)(x))
+#define FSCALE_IN  ((half)0.125f)
+#define FSCALE_OUT 8.0f
+#define FSCALE_IN_F 0.125f
+#else
+typedef float  FType;
+typedef float8 FType8;
+#define FCONST(x) (x)
+#define FSCALE_IN  1.0f
+#define FSCALE_OUT 1.0f
+#define FSCALE_IN_F 1.0f
+#endif
+
 // DCTとHaarは常に8点。探索と変換で同じグループ上限を使い、
 // 端数のある場合もローカルメモリは8枚単位で確保する。
 #define BLOCK_SIZE_SQ 64
@@ -102,60 +122,60 @@ static inline void atomic_add_global_float(volatile __global float *addr, float 
 }
 
 // 8-point DCT-II (in-place via temporaries). Normalised at the end.
-static inline void dct8_row(float v[8]) {
-    float s[8], t[2], tmp;
+static inline void dct8_row(FType v[8]) {
+    FType s[8], t[2], tmp;
     s[0] = v[0] + v[7]; s[1] = v[1] + v[6]; s[2] = v[2] + v[5]; s[3] = v[3] + v[4];
     s[4] = v[3] - v[4]; s[5] = v[2] - v[5]; s[6] = v[1] - v[6]; s[7] = v[0] - v[7];
-    float u0 = s[0] + s[3];
-    float u1 = s[1] + s[2];
-    float u2 = s[1] - s[2];
-    float u3 = s[0] - s[3];
-    tmp = DCT_C3A * (s[4] + s[7]);
-    float u4 = tmp + (DCT_C3B - DCT_C3A) * s[7];
-    float u7 = tmp - (DCT_C3A + DCT_C3B) * s[4];
-    tmp = DCT_C1A * (s[5] + s[6]);
-    float u5 = tmp + (DCT_C1B - DCT_C1A) * s[6];
-    float u6 = tmp - (DCT_C1A + DCT_C1B) * s[5];
+    FType u0 = s[0] + s[3];
+    FType u1 = s[1] + s[2];
+    FType u2 = s[1] - s[2];
+    FType u3 = s[0] - s[3];
+    tmp = FCONST(DCT_C3A) * (s[4] + s[7]);
+    FType u4 = tmp + FCONST(DCT_C3B - DCT_C3A) * s[7];
+    FType u7 = tmp - FCONST(DCT_C3A + DCT_C3B) * s[4];
+    tmp = FCONST(DCT_C1A) * (s[5] + s[6]);
+    FType u5 = tmp + FCONST(DCT_C1B - DCT_C1A) * s[6];
+    FType u6 = tmp - FCONST(DCT_C1A + DCT_C1B) * s[5];
     v[0] = u0 + u1;
     v[4] = u0 - u1;
-    tmp = DCT_S2C3A * (u2 + u3);
-    v[2] = tmp + (DCT_S2C3B - DCT_S2C3A) * u3;
-    v[6] = tmp - (DCT_S2C3A + DCT_S2C3B) * u2;
+    tmp = FCONST(DCT_S2C3A) * (u2 + u3);
+    v[2] = tmp + FCONST(DCT_S2C3B - DCT_S2C3A) * u3;
+    v[6] = tmp - FCONST(DCT_S2C3A + DCT_S2C3B) * u2;
     t[0] = u4 + u6;
     t[1] = u5 + u7;
-    v[3] = (u7 - u5) * DCT_SQRT2;
-    v[5] = (u4 - u6) * DCT_SQRT2;
+    v[3] = (u7 - u5) * FCONST(DCT_SQRT2);
+    v[5] = (u4 - u6) * FCONST(DCT_SQRT2);
     v[1] = t[0] + t[1];
     v[7] = t[1] - t[0];
 }
 
 // 8-point IDCT-II (in-place via temporaries). Normalised at the end.
-static inline void idct8_row(float v[8]) {
-    float r[8], s4[2], tmp;
+static inline void idct8_row(FType v[8]) {
+    FType r[8], s4[2], tmp;
     s4[0] = v[1] - v[7];
-    float st5 = v[3] * DCT_SQRT2;
-    float st6 = v[5] * DCT_SQRT2;
+    FType st5 = v[3] * FCONST(DCT_SQRT2);
+    FType st6 = v[5] * FCONST(DCT_SQRT2);
     s4[1] = v[1] + v[7];
     r[0] = v[0] + v[4];
     r[1] = v[0] - v[4];
-    tmp = DCT_S2C3A * (v[2] + v[6]);
-    r[2] = tmp - (DCT_S2C3A + DCT_S2C3B) * v[6];
-    r[3] = tmp + (DCT_S2C3B - DCT_S2C3A) * v[2];
+    tmp = FCONST(DCT_S2C3A) * (v[2] + v[6]);
+    r[2] = tmp - FCONST(DCT_S2C3A + DCT_S2C3B) * v[6];
+    r[3] = tmp + FCONST(DCT_S2C3B - DCT_S2C3A) * v[2];
     r[4] = s4[0] + st6;
     r[5] = s4[1] - st5;
     r[6] = s4[0] - st6;
     r[7] = st5 + s4[1];
-    float w[8];
+    FType w[8];
     w[0] = r[0] + r[3];
     w[1] = r[1] + r[2];
     w[2] = r[1] - r[2];
     w[3] = r[0] - r[3];
-    tmp = DCT_C3A * (r[4] + r[7]);
-    w[4] = tmp - (DCT_C3A + DCT_C3B) * r[7];
-    w[7] = tmp + (DCT_C3B - DCT_C3A) * r[4];
-    tmp = DCT_C1A * (r[5] + r[6]);
-    w[5] = tmp - (DCT_C1A + DCT_C1B) * r[6];
-    w[6] = tmp + (DCT_C1B - DCT_C1A) * r[5];
+    tmp = FCONST(DCT_C3A) * (r[4] + r[7]);
+    w[4] = tmp - FCONST(DCT_C3A + DCT_C3B) * r[7];
+    w[7] = tmp + FCONST(DCT_C3B - DCT_C3A) * r[4];
+    tmp = FCONST(DCT_C1A) * (r[5] + r[6]);
+    w[5] = tmp - FCONST(DCT_C1A + DCT_C1B) * r[6];
+    w[6] = tmp + FCONST(DCT_C1B - DCT_C1A) * r[5];
     v[0] = w[0] + w[7];
     v[1] = w[1] + w[6];
     v[2] = w[2] + w[5];
@@ -167,7 +187,7 @@ static inline void idct8_row(float v[8]) {
 }
 
 // 8-point Haar transform (in/out separate, Sampas-style).
-static inline void haar8(float x[8], float y[8]) {
+static inline void haar8(FType x[8], FType y[8]) {
     int k = 8;
     for (int j = 0; j < 3; j++) {
         int k2 = k;
@@ -175,21 +195,21 @@ static inline void haar8(float x[8], float y[8]) {
         for (int i = 0; i < k; i++) {
             int i2 = i << 1;
             int i21 = i2 + 1;
-            y[i]     = (x[i2] + x[i21]) * HAAR_INV_SQRT2;
-            y[i + k] = (x[i2] - x[i21]) * HAAR_INV_SQRT2;
+            y[i]     = (x[i2] + x[i21]) * FCONST(HAAR_INV_SQRT2);
+            y[i + k] = (x[i2] - x[i21]) * FCONST(HAAR_INV_SQRT2);
         }
         for (int i = 0; i < k2; i++) x[i] = y[i];
     }
 }
 
-static inline void ihaar8(float x[8], float y[8]) {
+static inline void ihaar8(FType x[8], FType y[8]) {
     int k = 1;
     for (int j = 0; j < 3; j++) {
         for (int i = 0; i < k; i++) {
             int i2 = i << 1;
             int ik = i + k;
-            y[i2]     = (x[i] + x[ik]) * HAAR_INV_SQRT2;
-            y[i2 + 1] = (x[i] - x[ik]) * HAAR_INV_SQRT2;
+            y[i2]     = (x[i] + x[ik]) * FCONST(HAAR_INV_SQRT2);
+            y[i2 + 1] = (x[i] - x[ik]) * FCONST(HAAR_INV_SQRT2);
         }
         k <<= 1;
         for (int i = 0; i < k; i++) x[i] = y[i];
@@ -1012,7 +1032,7 @@ static inline int tile_index(int n, int y, int x) {
 }
 
 // 行を変換して列に持ち替える。逆変換でも元の行→列の順を保つ。
-static inline void transform_tile(__local float *tile, float v[8], int n, int line, int inverse, int valid) {
+static inline void transform_tile(__local FType *tile, FType v[8], int n, int line, int inverse, int valid) {
     // 同じブロックの8スレッドでvalidは共通。無効なブロックも同期には参加する。
     if (valid) {
         if (inverse) idct8_row(v);
@@ -1027,7 +1047,7 @@ static inline void transform_tile(__local float *tile, float v[8], int n, int li
         if (inverse) idct8_row(v);
         else dct8_row(v);
         #pragma unroll
-        for (int i = 0; i < 8; i++) v[i] *= DCT_NORM_2D;
+        for (int i = 0; i < 8; i++) v[i] *= FCONST(DCT_NORM_2D);
     }
     if (!inverse) {
         // 未使用のブロックもHaarの入力になるため、呼び出し側で初期化したゼロを書き込む。
@@ -1050,7 +1070,7 @@ static inline void filter_group(
     const __global uchar *block_counts, __global float *accumulator, int accPitch,
     __global float *weight_map, int wmapPitch, int block_step, int group_size,
     float sigma_scaled, float tau_1d, int wiener,
-    __local float *stack, __local float *restore_tile, __local float *weights) {
+    __local FType *stack, __local FType *restore_tile, __local float *weights) {
 
     const int rx = get_group_id(0) * block_step;
     const int ry = get_group_id(1) * block_step;
@@ -1061,16 +1081,18 @@ static inline void filter_group(
     const int line = get_local_id(0);
     const int n = get_local_id(1);
     const float sigma_sq = sigma_scaled * sigma_scaled;
+    const float sigma_sq_scaled = sigma_sq * (FSCALE_IN_F * FSCALE_IN_F);
+    const FType tau_scaled = FCONST(tau_1d * FSCALE_IN_F);
     float sum = 0.0f;
 
     // 8枚ずつ2組のタイルを交互に使う。再利用までに別の組の変換で必ず同期する。
     // 17枚以上のWienerで上書きされる組だけ、逆変換まで各スレッドで保持する。
-    float8 first, second;
+    FType8 first, second;
     // Haarは8枚単位。最後の組の不足分はゼロで埋め、全員が同期に参加する。
     for (int offset = 0; offset < count; offset += 8) {
-        __local float *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
-        float noise[8] = { 0 };
-        float clean[8] = { 0 };
+        __local FType *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
+        FType noise[8] = { FCONST(0.0f) };
+        FType clean[8] = { FCONST(0.0f) };
         const int valid = offset + n < count;
         if (valid) {
             const int idx = base + offset + n;
@@ -1093,25 +1115,32 @@ static inline void filter_group(
 #endif
 #if bit_depth == 8 && defined(__ENDIAN_LITTLE__)
             // 読み出し位置を4バイト境界まで戻し、3ワードからDCT用の8画素を取り出す。
-            // 空間方向のみのWienerでは大きいグループで遅くなるため、従来の読み出しを使う。
             const int left = x & ~3;
-            if ((!wiener || TEMPORAL) && (pitch & 3) == 0 && left >= 0 && left + 11 < W) {
+            if ((BM3D_USE_FP16 || !wiener || TEMPORAL) && (pitch & 3) == 0 && left >= 0 && left + 11 < W) {
                 const int py = clamp(y, 0, H - 1);
                 const uint3 p = vload3(0, (const __global uint *)(input + py * pitch + left));
                 const int bits = 8 * (x & 3);
                 const uint2 data = bits ? (p.xy >> bits) | (p.yz << (32 - bits)) : p.xy;
+#if BM3D_USE_FP16
+                vstore8(convert_half8(as_uchar8(data)) * FSCALE_IN, 0, noise);
+                if (wiener) {
+                    const __global uchar *row = (const __global uchar *)guide + py * guidePitch;
+                    vstore8(convert_half8(vload8(0, (const __global float *)row + x) * FSCALE_IN_F), 0, clean);
+                }
+#else
                 vstore8(convert_float8(as_uchar8(data)), 0, noise);
                 if (wiener) {
                     const __global uchar *row = (const __global uchar *)guide + py * guidePitch;
                     vstore8(vload8(0, (const __global float *)row + x), 0, clean);
                 }
+#endif
             } else
 #endif
             {
                 #pragma unroll
                 for (int i = 0; i < 8; i++) {
-                    noise[i] = read_pixel(input, pitch, x + i, y, W, H);
-                    if (wiener) clean[i] = read_pixel_f32(guide, guidePitch, x + i, y, W, H);
+                    noise[i] = FCONST(read_pixel(input, pitch, x + i, y, W, H) * FSCALE_IN_F);
+                    if (wiener) clean[i] = FCONST(read_pixel_f32(guide, guidePitch, x + i, y, W, H) * FSCALE_IN_F);
                 }
             }
         }
@@ -1126,18 +1155,19 @@ static inline void filter_group(
             #pragma unroll
             for (int i = 0; i < 8; i++) clean[i] = tile[tile_index(i, n, line)];
         }
-        float coeff[8], guide_coeff[8];
+        FType coeff[8], guide_coeff[8];
         haar8(noise, coeff);
         if (wiener) haar8(clean, guide_coeff);
         #pragma unroll
         for (int i = 0; i < 8; i++) {
             if (wiener) {
-                const float b2 = guide_coeff[i] * guide_coeff[i];
-                const float w = b2 * (1.0f / (b2 + sigma_sq));
+                const float g = (float)guide_coeff[i];
+                const float b2 = g * g;
+                const float w = b2 * (1.0f / (b2 + sigma_sq_scaled));
                 sum += w * w;
-                coeff[i] *= w;
-            } else if (fabs(coeff[i]) <= tau_1d) {
-                coeff[i] = 0.0f;
+                coeff[i] = FCONST((float)coeff[i] * w);
+            } else if (fabs(coeff[i]) <= tau_scaled) {
+                coeff[i] = FCONST(0.0f);
             } else {
                 sum += 1.0f;
             }
@@ -1168,7 +1198,7 @@ static inline void filter_group(
     // 分子・分母で共通の1/sigma_sqを約分し、固定小数点int32のatomic_addで加算する。
     // total<=1e-12f時は元実装のwx=1.0fに相当するsigma_sqを用いる。
     const float wx = (total > 1e-12f) ? fmin(1.0f / total, 32.0f) : fmin(sigma_sq, 32.0f);
-    const float4 window_acc = (wx * BM3D_ACC_SCALE) * c_kaiser[min(line, 7 - line)];
+    const float4 window_acc = (wx * BM3D_ACC_SCALE * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
 #if !BM3D_BLOCK_WEIGHTS
     const float4 window_wmap = (wx * BM3D_WMAP_SCALE) * c_kaiser[min(line, 7 - line)];
 #else
@@ -1177,15 +1207,18 @@ static inline void filter_group(
 #else
     const float wx = (total > 1e-12f) ? 1.0f / (sigma_sq * total) : 1.0f;
     // Kaiser窓は上下左右と転置で対称。列ごとの重みは4個で足りる。
-    const float4 window = wx * c_kaiser[min(line, 7 - line)];
+    const float4 window = (wx * FSCALE_OUT) * c_kaiser[min(line, 7 - line)];
+#if !BM3D_BLOCK_WEIGHTS
+    const float4 window_w = wx * c_kaiser[min(line, 7 - line)];
+#endif
 #endif
 
     for (int offset = 0; offset < count; offset += 8) {
-        __local float *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
+        __local FType *tile = stack + (offset % 16) * BLOCK_SIZE_SQ;
         if (group_size > 16 && offset + 16 < count) {
             // 保存分を専用タイルで逆変換する。2組目は前の列読み出し完了を待つ。
             tile = restore_tile;
-            const float8 saved = (offset == 0) ? first : second;
+            const FType8 saved = (offset == 0) ? first : second;
             if (offset != 0) barrier(CLK_LOCAL_MEM_FENCE);
             #pragma unroll
             for (int i = 0; i < 8; i++) tile[tile_index(i, n, line)] = saved[i];
@@ -1197,7 +1230,7 @@ static inline void filter_group(
         // 過去のブロックは係数と重みにだけ寄与し、現在フレームへの散布には使わない。
         active = active && similar_frame_idx[idx] == 0;
 #endif
-        float v[8];
+        FType v[8];
         if (active) {
             #pragma unroll
             for (int i = 0; i < 8; i++) v[i] = tile[tile_index(n, line, i)];
@@ -1227,18 +1260,18 @@ static inline void filter_group(
 #if BM3D_INT_ATOMIC
             __global int *acc_row = (__global int *)((__global uchar *)accumulator + py * accPitch);
             const int ii = min(i, 7 - i);
-            atomic_add((volatile __global int *)&acc_row[x], (int)rint(v[i] * window_acc[ii]));
+            atomic_add((volatile __global int *)&acc_row[x], (int)rint((float)v[i] * window_acc[ii]));
 #if !BM3D_BLOCK_WEIGHTS
             __global int *wmap_row = (__global int *)((__global uchar *)weight_map + py * wmapPitch);
             atomic_add((volatile __global int *)&wmap_row[x], (int)rint(window_wmap[ii]));
 #endif
 #else
             __global float *acc_row = (__global float *)((__global uchar *)accumulator + py * accPitch);
-            const float pix_w = window[min(i, 7 - i)];
-            atomic_add_global_float(&acc_row[x], v[i] * pix_w);
+            const int ii = min(i, 7 - i);
+            atomic_add_global_float(&acc_row[x], (float)v[i] * window[ii]);
 #if !BM3D_BLOCK_WEIGHTS
             __global float *wmap_row = (__global float *)((__global uchar *)weight_map + py * wmapPitch);
-            atomic_add_global_float(&wmap_row[x], pix_w);
+            atomic_add_global_float(&wmap_row[x], window_w[ii]);
 #endif
 #endif
         }
@@ -1263,7 +1296,7 @@ __kernel void kernel_bm3d_basic(
     const int block_step,
     const float sigma_scaled, const float tau_1d) {
 
-    __local float stack[STACK_SIZE(GROUP_SIZE_BASIC)];
+    __local FType stack[STACK_SIZE(GROUP_SIZE_BASIC)];
     __local float weights[64];
     filter_group(src, srcPitch, 0, 0,
 #if TEMPORAL
@@ -1298,8 +1331,8 @@ __kernel void kernel_bm3d_wiener(
     const int block_step,
     const float sigma_scaled) {
 
-    __local float stack[STACK_SIZE((GROUP_SIZE > 16 ? 16 : GROUP_SIZE))];
-    __local float restore_tile[STACK_SIZE(8)];
+    __local FType stack[STACK_SIZE((GROUP_SIZE > 16 ? 16 : GROUP_SIZE))];
+    __local FType restore_tile[STACK_SIZE(8)];
     __local float weights[64];
     filter_group(src, srcPitch, basic, basicPitch,
 #if TEMPORAL
