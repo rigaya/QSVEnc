@@ -129,6 +129,26 @@ RGY_ERR RGYFilterDenoiseBm3d::ensureScratch(int width, int height) {
         m_bufSimilarFrameIdx.reset();
     }
 
+    // accumulatorはnormalize内で毎回0クリアするため、初回確保時のみゼロ初期化する。
+    // weightPad==0のときもweight_mapは1対1参照のためnormalize内で0クリアする。
+    {
+        const float zero = 0.0f;
+        cl_int clerr = clEnqueueFillBuffer(m_cl->queue().get(), m_bufAccumulator->mem(),
+            &zero, sizeof(float), 0, acc_bytes, 0, nullptr, nullptr);
+        if (clerr != CL_SUCCESS) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to zero initial accumulator: %d.\n"), clerr);
+            return err_cl_to_rgy(clerr);
+        }
+        if (weightPad == 0) {
+            clerr = clEnqueueFillBuffer(m_cl->queue().get(), m_bufWeightMap->mem(),
+                &zero, sizeof(float), 0, wmap_bytes, 0, nullptr, nullptr);
+            if (clerr != CL_SUCCESS) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to zero initial weight_map: %d.\n"), clerr);
+                return err_cl_to_rgy(clerr);
+            }
+        }
+    }
+
     m_scratchW = allocWidth;
     m_scratchH = allocHeight;
     m_scratchBlockStep = block_step;
@@ -188,14 +208,16 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
         return RGY_ERR_NONE;
     };
 
-    const size_t weightBytes = (size_t)m_wmapPitch * (size_t)(H + bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid()))));
+    const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid())));
+    const size_t weightBytes = (size_t)m_wmapPitch * (size_t)(H + weightPad);
 
     // === Step 1: Basic estimate (temporal hard-threshold). ===
 
-    sts = zeroFloatBuffer(m_bufAccumulator.get(), (size_t)m_accPitch  * (size_t)H, _T("accumulator (basic t)"));
-    if (sts != RGY_ERR_NONE) return sts;
-    sts = zeroFloatBuffer(m_bufWeightMap.get(),   weightBytes, _T("weight_map (basic t)"));
-    if (sts != RGY_ERR_NONE) return sts;
+    // accumulator(およびweightPad==0時のweight_map)はnormalizeカーネル内で0クリア済み。
+    if (weightPad > 0) {
+        sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (basic t)"));
+        if (sts != RGY_ERR_NONE) return sts;
+    }
 
     // 1.1 Temporal block-match (noisy current + noisy ring).
     {
@@ -270,10 +292,10 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlaneTemporal(int planeIdx, RGYFrameInfo *pOut
 
     // === Step 2: Final estimate (temporal Wiener). ===
 
-    sts = zeroFloatBuffer(m_bufAccumulator.get(), (size_t)m_accPitch  * (size_t)H, _T("accumulator (wiener t)"));
-    if (sts != RGY_ERR_NONE) return sts;
-    sts = zeroFloatBuffer(m_bufWeightMap.get(),   weightBytes, _T("weight_map (wiener t)"));
-    if (sts != RGY_ERR_NONE) return sts;
+    if (weightPad > 0) {
+        sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (wiener t)"));
+        if (sts != RGY_ERR_NONE) return sts;
+    }
 
     const float dist_threshold_basic = (float)dist_threshold / 6.25f;
 
@@ -403,14 +425,16 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
         return RGY_ERR_NONE;
     };
 
-    const size_t weightBytes = (size_t)m_wmapPitch * (H + bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid()))));
+    const int weightPad = bm3dWeightPadding(prm->bm3d, bm3dUseIntAtomic(RGYOpenCLDevice(m_cl->queue().devid())));
+    const size_t weightBytes = (size_t)m_wmapPitch * (H + weightPad);
 
     // === Step 1: Basic estimate (hard-threshold collaborative filter). ===
 
-    sts = zeroFloatBuffer(m_bufAccumulator.get(), (size_t)m_accPitch  * (size_t)H, _T("accumulator (basic)"));
-    if (sts != RGY_ERR_NONE) return sts;
-    sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (basic)"));
-    if (sts != RGY_ERR_NONE) return sts;
+    // accumulator(およびweightPad==0時のweight_map)はnormalizeカーネル内で0クリア済み。
+    if (weightPad > 0) {
+        sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (basic)"));
+        if (sts != RGY_ERR_NONE) return sts;
+    }
 
     // Step 1.1: ノイズを含む入力に対するブロックマッチング。
     {
@@ -477,10 +501,10 @@ RGY_ERR RGYFilterDenoiseBm3d::procPlane(RGYFrameInfo *pOutputPlane, const RGYFra
 
     // === Step 2: Final estimate (Wiener). ===
 
-    sts = zeroFloatBuffer(m_bufAccumulator.get(), (size_t)m_accPitch  * (size_t)H, _T("accumulator (final)"));
-    if (sts != RGY_ERR_NONE) return sts;
-    sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (final)"));
-    if (sts != RGY_ERR_NONE) return sts;
+    if (weightPad > 0) {
+        sts = zeroFloatBuffer(m_bufWeightMap.get(), weightBytes, _T("weight_map (final)"));
+        if (sts != RGY_ERR_NONE) return sts;
+    }
 
     // Step 2.1: re-match using the basic estimate as the reference clip.
     // The basic-estimate distance threshold is tighter (the basic is

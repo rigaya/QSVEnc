@@ -88,6 +88,8 @@ __constant float4 c_kaiser[4] = {
     (float4)(0.3846f, 0.5974f, 0.7688f, 0.8644f),
     (float4)(0.4325f, 0.6717f, 0.8644f, 0.9718f)
 };
+// 2D Kaiser窓の1D分離成分(k[i]*k[j] == c_kaiser[i][j])。normalizeのSLM分離畳み込みに使用。
+__constant float4 c_kaiser1d = (float4)(0.43863424f, 0.68132224f, 0.87681241f, 0.98579917f);
 
 static inline float read_pixel(const __global uchar *src, int srcPitch, int x, int y, int W, int H) {
     x = clamp(x, 0, W - 1);
@@ -318,30 +320,53 @@ static inline void ihaar8(FType x[8], FType y[8]) {
     }
 }
 
-static inline float bm3d_weight(const __global float *map, int pitch, int x, int y) {
+// BM3D_BLOCK_WEIGHTS=1時は2D Kaiser窓の分離可能性を使い、WG(32x8)のSLMで
+// 水平8タップ(最大2行/スレッド)→barrier→垂直8タップ畳み込みを行うことで
+// グローバル読込を1/4、FMAを3/8へ削減する。
+static inline float bm3d_weight_slm(
+    __global float *map, int pitch, int W, int H, int x, int y,
+    __local float *hsum) {
 #if BM3D_BLOCK_WEIGHTS
-    // ブロック左上の座標に7を足して保存しているので、画素(x,y)に寄与する
-    // 8×8個の重みは(x,y)から連続して読める。Kaiser窓の対称な位置を先に足す。
-    float w = 0.0f;
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int by0 = get_group_id(1) * 8;
+    const float4 k1 = c_kaiser1d;
     #pragma unroll
-    for (int i = 0; i < 4; i++) {
+    for (int dy = ly; dy < 15; dy += 8) {
+        const int gy = by0 + dy;
+        float h = 0.0f;
+        if (x < W && gy < H + 7) {
 #if BM3D_INT_ATOMIC
-        const __global int *a = (const __global int *)((const __global uchar *)map + (y + i) * pitch);
-        const __global int *b = (const __global int *)((const __global uchar *)map + (y + 7 - i) * pitch);
-        const float8 v = convert_float8(vload8(0, a + x) + vload8(0, b + x));
+            const __global int *row = (const __global int *)((const __global uchar *)map + gy * pitch);
+            const float8 v = convert_float8(vload8(0, row + x));
 #else
-        const __global float *a = (const __global float *)((const __global uchar *)map + (y + i) * pitch);
-        const __global float *b = (const __global float *)((const __global uchar *)map + (y + 7 - i) * pitch);
-        const float8 v = vload8(0, a + x) + vload8(0, b + x);
+            const __global float *row = (const __global float *)((const __global uchar *)map + gy * pitch);
+            const float8 v = vload8(0, row + x);
 #endif
-        w += dot(c_kaiser[i], v.lo + v.hi.wzyx);
+            h = dot(k1, v.lo + v.hi.wzyx);
+        }
+        hsum[dy * 32 + lx] = h;
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (x >= W || y >= H) return 0.0f;
+    const float4 v0 = (float4)(
+        hsum[(ly + 0) * 32 + lx] + hsum[(ly + 7) * 32 + lx],
+        hsum[(ly + 1) * 32 + lx] + hsum[(ly + 6) * 32 + lx],
+        hsum[(ly + 2) * 32 + lx] + hsum[(ly + 5) * 32 + lx],
+        hsum[(ly + 3) * 32 + lx] + hsum[(ly + 4) * 32 + lx]);
+    return dot(k1, v0);
+#else
+    if (x >= W || y >= H) return 0.0f;
+#if BM3D_INT_ATOMIC
+    __global int *p = (__global int *)((__global uchar *)map + y * pitch) + x;
+    const float w = (float)(*p);
+    *p = 0;
     return w;
 #else
-#if BM3D_INT_ATOMIC
-    return (float)((const __global int *)((const __global uchar *)map + y * pitch))[x];
-#else
-    return ((const __global float *)((const __global uchar *)map + y * pitch))[x];
+    __global float *p = (__global float *)((__global uchar *)map + y * pitch) + x;
+    const float w = *p;
+    *p = 0.0f;
+    return w;
 #endif
 #endif
 }
@@ -350,19 +375,34 @@ static inline float bm3d_weight(const __global float *map, int pitch, int x, int
 // weight_map is exactly zero (a pixel no reference patch contributed
 // to - only possible at extreme image edges with tight bm_range), the
 // source pixel passes through.
+// 読み終えたaccumulatorをその場で0クリアすることで次段のclEnqueueFillBufferを削減する。
 __kernel void kernel_bm3d_normalize(
     __global uchar *dst, const int dstPitch,
     const __global uchar *src, const int srcPitch,
     const int W, const int H,
-    const __global float *accumulator, const int accPitch,
-    const __global float *weight_map,  const int wmapPitch,
+    __global float *accumulator, const int accPitch,
+    __global float *weight_map,  const int wmapPitch,
     const float pixel_max) {
 
     const int x = get_global_id(0);
     const int y = get_global_id(1);
+#if BM3D_BLOCK_WEIGHTS
+    __local float hsum[15 * 32];
+    const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, hsum);
+#else
+    const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, 0);
+#endif
     if (x >= W || y >= H) return;
 
-    const float w = bm3d_weight(weight_map, wmapPitch, x, y);
+#if BM3D_INT_ATOMIC
+    __global int *acc_row = (__global int *)((__global char *)accumulator + y * accPitch);
+    const int acc_val = acc_row[x];
+    acc_row[x] = 0;
+#else
+    __global float *acc_row = (__global float *)((__global char *)accumulator + y * accPitch);
+    const float acc_val = acc_row[x];
+    acc_row[x] = 0.0f;
+#endif
 
     __global Type *dst_row = (__global Type *)(dst + y * dstPitch);
     if (w <= 0.0f) {
@@ -370,11 +410,9 @@ __kernel void kernel_bm3d_normalize(
         dst_row[x] = src_row[x];
     } else {
 #if BM3D_INT_ATOMIC
-        const __global int *acc_row = (const __global int *)((const __global char *)accumulator + y * accPitch);
-        const float v = ((float)acc_row[x] / w) * BM3D_NORM_SCALE;
+        const float v = ((float)acc_val / w) * BM3D_NORM_SCALE;
 #else
-        const __global float *acc_row = (const __global float *)((const __global char *)accumulator + y * accPitch);
-        const float v = acc_row[x] / w;
+        const float v = acc_val / w;
 #endif
         const float vc = clamp(v, 0.0f, pixel_max);
         dst_row[x] = (Type)(vc + 0.5f);
@@ -392,26 +430,39 @@ __kernel void kernel_bm3d_normalize_f32(
 #endif
     const __global uchar *src, const int srcPitch,
     const int W, const int H,
-    const __global float *accumulator, const int accPitch,
-    const __global float *weight_map,  const int wmapPitch) {
+    __global float *accumulator, const int accPitch,
+    __global float *weight_map,  const int wmapPitch) {
 
     const int x = get_global_id(0);
     const int y = get_global_id(1);
+#if BM3D_BLOCK_WEIGHTS
+    __local float hsum[15 * 32];
+    const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, hsum);
+#else
+    const float w = bm3d_weight_slm(weight_map, wmapPitch, W, H, x, y, 0);
+#endif
     if (x >= W || y >= H) return;
 
+#if BM3D_INT_ATOMIC
+    __global int *acc_row = (__global int *)((__global char *)accumulator + y * accPitch);
+    const int acc_val = acc_row[x];
+    acc_row[x] = 0;
+#else
+    __global float *acc_row = (__global float *)((__global char *)accumulator + y * accPitch);
+    const float acc_val = acc_row[x];
+    acc_row[x] = 0.0f;
+#endif
+
     __global float *dst_row = (__global float *)((__global char *)dst + y * dstPitch);
-    const float w = bm3d_weight(weight_map, wmapPitch, x, y);
     float val;
     if (w <= 0.0f) {
         const __global Type *src_row = (const __global Type *)(src + y * srcPitch);
         val = (float)src_row[x];
     } else {
 #if BM3D_INT_ATOMIC
-        const __global int *acc_row = (const __global int *)((const __global char *)accumulator + y * accPitch);
-        val = ((float)acc_row[x] / w) * BM3D_NORM_SCALE;
+        val = ((float)acc_val / w) * BM3D_NORM_SCALE;
 #else
-        const __global float *acc_row = (const __global float *)((const __global char *)accumulator + y * accPitch);
-        val = acc_row[x] / w;
+        val = acc_val / w;
 #endif
     }
     dst_row[x] = val;
