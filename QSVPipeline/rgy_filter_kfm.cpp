@@ -9315,17 +9315,33 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                 if (source->event() != nullptr) {
                     deintWaitEvents.push_back(source->event);
                 }
-                auto deint30 = nextWorkFrame();
-                out = nextWorkFrame();
-                if (!deint30 || !out) {
-                    return RGY_ERR_INVALID_CALL;
-                }
+                const bool canZeroCopy30 = !m_nrFilter && !m_frameBuf.empty();
+                RGYFrameInfo *deint30 = nullptr;
+                out = nullptr;
+                bool deint30InfoDumped = false;
+                auto dumpDeint30Info = [&]() {
+                    if (deint30InfoDumped) { return; }
+                    deint30InfoDumped = true;
+                    if (!m_fpFrameInfo) { return; }
+                    RGYFrameInfo dumpInfo = source->frame->frame;
+                    dumpInfo.picstruct = RGY_PICSTRUCT_FRAME;
+                    dumpInfo.flags = RGY_FRAME_FLAG_NONE;
+                    attachSwitchFrameData(&dumpInfo, outputTiming, switchResult);
+                    writeFrameInfoDump("deint30", &dumpInfo, switchResult);
+                };
 
                 RGYOpenCLEvent deintEvent;
-                // super/countは元のsourceから計算する。画像コピーだけをmap後へ遅らせる。
-                // super不足のfallbackも同じ処理を呼び、重複投入しない。
+                // canZeroCopy30でない場合(NR有効時等)のみ作業枠へコピーする。
+                // 通常VFR出力ではm_outputSharedSlots経由でsource/UCFキャッシュを直接出力し、
+                // patchCombe30もsourceを直接参照することで不要なGPUコピーを排除する。
                 auto queueDeint30Copy = [&]() -> RGY_ERR {
                     if (deintEvent() != nullptr) { return RGY_ERR_NONE; }
+                    if (!deint30) {
+                        deint30 = nextWorkFrame();
+                        if (!deint30) {
+                            return RGY_ERR_INVALID_CALL;
+                        }
+                    }
                     auto copySts = m_cl->copyFrame(deint30, &source->frame->frame, nullptr, queue, deintWaitEvents, &deintEvent, RGYFrameCopyMode::FRAME, "kfm.vfr.deint30_source");
                     if (copySts != RGY_ERR_NONE) {
                         AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR deint30 frame: %s.\n"), get_err_mes(copySts));
@@ -9336,6 +9352,7 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                     deint30->flags = RGY_FRAME_FLAG_NONE;
                     attachSwitchFrameData(deint30, outputTiming, switchResult);
                     writeFrameInfoDump("deint30", deint30, switchResult);
+                    deint30InfoDumped = true;
                     return RGY_ERR_NONE;
                 };
 
@@ -9447,30 +9464,41 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                     if (fullCombeMaskGenerated && maskEvent() != nullptr) {
                         copyWaitEvents.push_back(maskEvent);
                     }
-                    sts = queueDeint30Copy();
-                    if (sts != RGY_ERR_NONE) {
-                        resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
-                        return sts;
-                    }
-                    if (deintEvent() != nullptr) {
-                        copyWaitEvents.push_back(deintEvent);
-                    }
-                    // UCF無効時のbase copyは、判定readbackを待たずにmain queueへ投入できる。
-                    if (!prm->kfm.ucf) {
-                        sts = m_cl->copyFrame(out, deint30, nullptr, queue, copyWaitEvents, &outputEvent, RGYFrameCopyMode::FRAME, "kfm.vfr.deint30_output");
-                        if (sts != RGY_ERR_NONE) {
-                            AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR deint30 output frame: %s.\n"), get_err_mes(sts));
-                            resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
-                            return sts;
-                        }
-                        copyFramePropWithoutRes(out, deint30);
-                        baseCopyQueued30 = true;
-                        // 判定readback待ち中にも、先行投入したbase copyを確実に進める。
-                        sts = queue.flush();
+                    if (!canZeroCopy30) {
+                        sts = queueDeint30Copy();
                         if (sts != RGY_ERR_NONE) {
                             resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
                             return sts;
                         }
+                        if (deintEvent() != nullptr) {
+                            copyWaitEvents.push_back(deintEvent);
+                        }
+                        // UCF無効時のbase copyは、判定readbackを待たずにmain queueへ投入できる。
+                        if (!prm->kfm.ucf) {
+                            if (!out) {
+                                out = nextWorkFrame();
+                                if (!out) {
+                                    resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                                    return RGY_ERR_INVALID_CALL;
+                                }
+                            }
+                            sts = m_cl->copyFrame(out, deint30, nullptr, queue, copyWaitEvents, &outputEvent, RGYFrameCopyMode::FRAME, "kfm.vfr.deint30_output");
+                            if (sts != RGY_ERR_NONE) {
+                                AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR deint30 output frame: %s.\n"), get_err_mes(sts));
+                                resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                                return sts;
+                            }
+                            copyFramePropWithoutRes(out, deint30);
+                            baseCopyQueued30 = true;
+                            // 判定readback待ち中にも、先行投入したbase copyを確実に進める。
+                            sts = queue.flush();
+                            if (sts != RGY_ERR_NONE) {
+                                resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                                return sts;
+                            }
+                        }
+                    } else {
+                        dumpDeint30Info();
                     }
                     if (prefetched30) {
                         if (!prefetched30->resolved) {
@@ -9493,6 +9521,9 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                     }
                     if (patchCombe30Enabled && containsCombeCount > 0) {
                         std::vector<RGYOpenCLEvent> patchWaitEvents = copyWaitEvents;
+                        if (canZeroCopy30) {
+                            patchWaitEvents.insert(patchWaitEvents.end(), deintWaitEvents.begin(), deintWaitEvents.end());
+                        }
                         if (outputEvent() != nullptr) {
                             patchWaitEvents.push_back(outputEvent);
                         }
@@ -9521,11 +9552,18 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                                 patchWaitEvents.push_back(fullMaskEvent);
                             }
                         }
-                        sts = patchCombe(out, deint30, deint60, combeMask, outputTiming.sourceIndex, "patch-combe30", queue, patchWaitEvents, &outputEvent);
+                        if (!out) {
+                            out = nextWorkFrame();
+                            if (!out) {
+                                return RGY_ERR_INVALID_CALL;
+                            }
+                        }
+                        const RGYFrameInfo *patchBase = deint30 ? deint30 : &source->frame->frame;
+                        sts = patchCombe(out, patchBase, deint60, combeMask, outputTiming.sourceIndex, "patch-combe30", queue, patchWaitEvents, &outputEvent);
                         if (sts != RGY_ERR_NONE) {
                             return sts;
                         }
-                        copyFramePropWithoutRes(out, deint30);
+                        copyFramePropWithoutRes(out, patchBase);
                         patched30 = true;
                     }
                     if (!fullCombeMaskGenerated) {
@@ -9533,30 +9571,71 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                     }
                 }
                 if (!patched30) {
-                    if (deintEvent() == nullptr) {
-                        sts = queueDeint30Copy();
-                        if (sts != RGY_ERR_NONE) { return sts; }
-                        if (deintEvent() != nullptr) { copyWaitEvents.push_back(deintEvent); }
-                    }
-                    const RGYFrameInfo *ucf30 = deint30;
-                    if (prm->kfm.ucf) {
-                        sts = resolveUcfNoiseResults(outputTiming.sourceIndex, queue);
-                        if (sts != RGY_ERR_NONE) {
-                            return sts;
+                    if (canZeroCopy30) {
+                        dumpDeint30Info();
+                        std::shared_ptr<RGYCLFrame> owner = source->frame;
+                        RGYOpenCLEvent readyEv = source->event;
+                        if (prm->kfm.ucf) {
+                            sts = resolveUcfNoiseResults(outputTiming.sourceIndex, queue);
+                            if (sts != RGY_ERR_NONE) {
+                                return sts;
+                            }
+                            const auto selection = planUcfDecomb30Frame(outputTiming.sourceIndex);
+                            const KfmRtgmcLane *lane = nullptr;
+                            if (selection.lane == KFM_UCF_LANE_BEFORE) {
+                                lane = &m_before60Lane;
+                            } else if (selection.lane == KFM_UCF_LANE_AFTER) {
+                                lane = &m_after60Lane;
+                            }
+                            if (selection.type == KFM_UCF24_SELECT_FRAME && lane && selection.n60 >= 0) {
+                                const auto *entry = findCachedDeint60Frame(*lane, selection.n60, nullptr);
+                                if (entry && entry->frame && entry->frame->frame.ptr[0]) {
+                                    owner = entry->frame;
+                                    readyEv = entry->event;
+                                }
+                            }
                         }
-                        ucf30 = selectUcfDecomb30Frame(outputTiming.sourceIndex, deint30, &copyWaitEvents);
-                    }
-                    if (!baseCopyQueued30 && ucf30 == deint30) {
-                        // 完成済みの同じwork画像はコピーせず、既存のpending/output枠へ移管する。
-                        out = deint30;
-                        outputEvent = deintEvent;
-                    } else if (!baseCopyQueued30) {
-                        sts = m_cl->copyFrame(out, ucf30, nullptr, queue, copyWaitEvents, &outputEvent, RGYFrameCopyMode::FRAME, "kfm.vfr.deint30_output");
-                        if (sts != RGY_ERR_NONE) {
-                            AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR deint30 output frame: %s.\n"), get_err_mes(sts));
-                            return sts;
+                        // キャッシュ済みsource/UCFフレームのshared_ptr参照を出力リングへ保持してGPUコピーを省く。
+                        if (m_outputSharedSlots.size() != m_frameBuf.size()) {
+                            m_outputSharedSlots.resize(m_frameBuf.size());
                         }
-                        copyFramePropWithoutRes(out, ucf30);
+                        const int slotIdx = m_outputBufferIndex;
+                        m_outputSharedSlots[slotIdx].owner = owner;
+                        m_outputSharedSlots[slotIdx].info = owner->frame;
+                        out = &m_outputSharedSlots[slotIdx].info;
+                        outputEvent = readyEv;
+                    } else {
+                        if (deintEvent() == nullptr) {
+                            sts = queueDeint30Copy();
+                            if (sts != RGY_ERR_NONE) { return sts; }
+                            if (deintEvent() != nullptr) { copyWaitEvents.push_back(deintEvent); }
+                        }
+                        const RGYFrameInfo *ucf30 = deint30;
+                        if (prm->kfm.ucf) {
+                            sts = resolveUcfNoiseResults(outputTiming.sourceIndex, queue);
+                            if (sts != RGY_ERR_NONE) {
+                                return sts;
+                            }
+                            ucf30 = selectUcfDecomb30Frame(outputTiming.sourceIndex, deint30, &copyWaitEvents);
+                        }
+                        if (!baseCopyQueued30 && ucf30 == deint30) {
+                            // 完成済みの同じwork画像はコピーせず、既存のpending/output枠へ移管する。
+                            out = deint30;
+                            outputEvent = deintEvent;
+                        } else if (!baseCopyQueued30) {
+                            if (!out) {
+                                out = nextWorkFrame();
+                                if (!out) {
+                                    return RGY_ERR_INVALID_CALL;
+                                }
+                            }
+                            sts = m_cl->copyFrame(out, ucf30, nullptr, queue, copyWaitEvents, &outputEvent, RGYFrameCopyMode::FRAME, "kfm.vfr.deint30_output");
+                            if (sts != RGY_ERR_NONE) {
+                                AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR deint30 output frame: %s.\n"), get_err_mes(sts));
+                                return sts;
+                            }
+                            copyFramePropWithoutRes(out, ucf30);
+                        }
                     }
                 }
             } else {
