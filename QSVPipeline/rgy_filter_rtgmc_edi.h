@@ -65,6 +65,9 @@ public:
     RGY_ERR run_filter(const RGYFrameInfo *pBobInputFrame, const RGYFrameInfo *pEdiInputFrame, const RGYFrameInfo *pSourceInputFrame,
         RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
         RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event);
+    // NNEDI3が1フレームから同時生成する2フィールド目の直接出力枠を予約する。
+    void setNextDirectOutputFrame(RGYFrameInfo *pFrame) { m_directOutputNext = pFrame; m_directOutputNextUsed = false; }
+    bool consumeNextDirectOutputUsed() { const bool used = m_directOutputNextUsed; m_directOutputNextUsed = false; m_directOutputNext = nullptr; return used; }
 
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
@@ -164,6 +167,8 @@ protected:
     FrameSource m_inputSource;
     std::array<NnediAdapterState, 2> m_nnediStates;
     RGYOpenCLEvent m_nnediAdapterCopyEvent;
+    RGYFrameInfo *m_directOutputNext;
+    bool m_directOutputNextUsed;
     int m_nFrame;
     int m_lastInputFrameId;
     int m_pairFrameIndex;

@@ -430,6 +430,8 @@ RGYFilterRtgmcEdi::RGYFilterRtgmcEdi(shared_ptr<RGYOpenCLContext> context) :
     m_inputSource(),
     m_nnediStates(),
     m_nnediAdapterCopyEvent(),
+    m_directOutputNext(nullptr),
+    m_directOutputNextUsed(false),
     m_nFrame(0),
     m_lastInputFrameId(-1),
     m_pairFrameIndex(0),
@@ -706,10 +708,15 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, const 
         if (m_nnediAdapterCopyEvent() != nullptr) {
             nnediWaitEvents.push_back(m_nnediAdapterCopyEvent);
         }
-        // CSP変換不要かつ外部出力枠がある1フィールド目は、スロット0のYを直接出力枠へ書き出しYコピーを省く。
+        // CSP変換不要かつ外部出力枠がある場合、スロット0・1のYを直接出力枠へ書き出し両フィールドのYコピーを省く。
         RGYFrameInfo *directSlot0 = (!chroma && !state.outputCsp && pDirectOutputFrame && pDirectOutputFrame->ptr[0])
             ? pDirectOutputFrame : nullptr;
-        state.filter->setDirectOutputFrames(directSlot0, nullptr);
+        RGYFrameInfo *directSlot1 = (!chroma && !state.outputCsp && m_directOutputNext && m_directOutputNext->ptr[0]
+            && m_directOutputNext != directSlot0
+            && !cmpFrameInfoCspResolution(m_directOutputNext, pBobInputFrame)
+            && m_directOutputNext->bitdepth == pBobInputFrame->bitdepth)
+            ? m_directOutputNext : nullptr;
+        state.filter->setDirectOutputFrames(directSlot0, directSlot1);
         auto sts = state.filter->filter(const_cast<RGYFrameInfo *>(pNnediSourceFrame), nnediOut, &nnediOutNum, queue, nnediWaitEvents, &nnediEvent);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -718,6 +725,9 @@ RGY_ERR RGYFilterRtgmcEdi::runNnediAdapterState(NnediAdapterState &state, const 
             AddMessage(RGY_LOG_ERROR, _T("rtgmc-edi %s NNEDI adapter expected 2 output frames, got %d.\n"),
                 chroma ? _T("chroma") : _T("main"), nnediOutNum);
             return RGY_ERR_INVALID_CALL;
+        }
+        if (directSlot1 && nnediOut[1] == directSlot1) {
+            m_directOutputNextUsed = true;
         }
         state.cachedFrames = { nnediOut[0], nnediOut[1] };
         state.cachedKey = sourceKey;
@@ -1143,6 +1153,8 @@ void RGYFilterRtgmcEdi::resetTemporalState() {
         state.cacheValid = false;
     }
     m_nnediAdapterCopyEvent.reset();
+    m_directOutputNext = nullptr;
+    m_directOutputNextUsed = false;
     m_nFrame = 0;
     m_lastInputFrameId = -1;
     m_pairFrameIndex = 0;
@@ -1162,6 +1174,8 @@ void RGYFilterRtgmcEdi::close() {
         state.clear();
     }
     m_nnediAdapterCopyEvent.reset();
+    m_directOutputNext = nullptr;
+    m_directOutputNextUsed = false;
     m_frameBuf.clear();
     m_nFrame = 0;
     m_lastInputFrameId = -1;

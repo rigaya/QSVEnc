@@ -232,6 +232,7 @@ RGYFilterRtgmc::RGYFilterRtgmc(shared_ptr<RGYOpenCLContext> context) :
     m_sourceCache(),
     m_sharedFramePool(std::make_shared<RGYCLSharedFramePool>(context)),
     m_ediSideDataFramePool(std::make_shared<RGYCLSharedFramePool>(context)),
+    m_ediDirectNextBuf(),
     m_borderFrame(),
     m_borderCopy(),
     m_noiseDiffFilter(),
@@ -2252,10 +2253,31 @@ RGY_ERR RGYFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame, 
         && (storePending || *pOutputFrameNum < RGY_RTGMC_MAX_OUT_FRAMES)
         ? &m_frameBuf[m_outputBufferIndex]->frame : nullptr;
     std::shared_ptr<RGYCLFrame> ediDirectBuf;
+    std::shared_ptr<RGYCLFrame> ediDirectNextBuf;
+    RGYFilterRtgmcEdi *ediFilterForDirect = nullptr;
     if (filterIdx == RTGMC_FILTER_EDI && pInputFrame && pInputFrame->ptr[0] && m_ediSideDataFramePool) {
-        ediDirectBuf = m_ediSideDataFramePool->acquire(pInputFrame);
-        if (ediDirectBuf) {
-            resetRtgmcFrameState(ediDirectBuf->frame);
+        if (m_ediDirectNextBuf
+            && !cmpFrameInfoCspResolution(&m_ediDirectNextBuf->frame, pInputFrame)
+            && m_ediDirectNextBuf->frame.bitdepth == pInputFrame->bitdepth) {
+            // 前回のNNEDI3実行でスロット1のYを直接書き出し済みの枠を引き継ぐ(timestamp等は維持する)。
+            ediDirectBuf = std::move(m_ediDirectNextBuf);
+            ediDirectBuf->frame.dataList.clear();
+        } else {
+            m_ediDirectNextBuf.reset();
+            ediDirectBuf = m_ediSideDataFramePool->acquire(pInputFrame);
+            if (ediDirectBuf) {
+                resetRtgmcFrameState(ediDirectBuf->frame);
+            }
+        }
+        ediFilterForDirect = dynamic_cast<RGYFilterRtgmcEdi *>(m_filters[filterIdx].get());
+        if (ediFilterForDirect) {
+            ediDirectNextBuf = m_ediSideDataFramePool->acquire(pInputFrame);
+            if (ediDirectNextBuf) {
+                resetRtgmcFrameState(ediDirectNextBuf->frame);
+                ediFilterForDirect->setNextDirectOutputFrame(&ediDirectNextBuf->frame);
+            } else {
+                ediFilterForDirect->setNextDirectOutputFrame(nullptr);
+            }
         }
     }
     int childOutFrameNum = 0;
@@ -2263,6 +2285,9 @@ RGY_ERR RGYFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame, 
     childOutFrames[0] = directOutput ? directOutput : (ediDirectBuf ? &ediDirectBuf->frame : nullptr);
     RGYOpenCLEvent childEvent;
     auto sts = runNestedFilter(filterIdx, pInputFrame, childOutFrames, &childOutFrameNum, queue, wait_events, &childEvent);
+    if (ediFilterForDirect && ediFilterForDirect->consumeNextDirectOutputUsed() && ediDirectNextBuf) {
+        m_ediDirectNextBuf = std::move(ediDirectNextBuf);
+    }
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -2708,6 +2733,7 @@ void RGYFilterRtgmc::resetTemporalState() {
     m_pendingNoiseRefs.clear();
     m_pendingOutputFrames.clear();
     m_pendingSourceMatchFrameProps.clear();
+    m_ediDirectNextBuf.reset();
     if (m_ediSideDataFramePool) {
         const auto prm = std::dynamic_pointer_cast<RGYFilterParamRtgmc>(m_param);
         if (prm && prm->ediPoolResetRetainFrames > 0) {
@@ -2752,6 +2778,7 @@ void RGYFilterRtgmc::close() {
     if (m_sharedFramePool) {
         m_sharedFramePool->clear();
     }
+    m_ediDirectNextBuf.reset();
     if (m_ediSideDataFramePool) {
         m_ediSideDataFramePool->clear();
     }
