@@ -1541,8 +1541,29 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
 
     // ZERO/GLOBALアンカー初期化はそれぞれlevel1のseed_zero_vectors、level0のexpand_coarse_vectorsへ
     // 融合済みのため、frameAverageMVのFillBufferとseed_anchor_vectors x2を省略する。
-    RGYOpenCLEvent previousEvent;
-    for (int dir = 0; dir < refs; dir++) {
+    const int level1SpatialRefineCount = spatialRefineCount(1);
+    const int level0SpatialRefineCount = spatialRefineCount(0);
+    const bool skipLevel1Seed = (sgblockL1 > 0)
+        && (prm->degrain.pel <= 1)
+        && (RGY_CSP_BIT_DEPTH[planeCur.csp] <= 8)
+        && (m_analysis.layoutLevel1.blockSize == 32)
+        && (ws.buildOptionsLevel1.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG=16") != std::string::npos);
+    const bool useSplitSearchL1 = (sgblockL1 > 0)
+        && (ws.buildOptionsLevel1.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1") != std::string::npos)
+        && (prm->degrain.searchParam >= 2)
+        && (prm->degrain.pel <= 1)
+        && (m_analysis.layoutLevel1.blockSize == 32);
+    const bool useSplitSearchL0 = (sgblockL0 > 0)
+        && (ws.buildOptionsLevel0.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1") != std::string::npos)
+        && (prm->degrain.searchParam >= 2)
+        && (prm->degrain.pel <= 1)
+        && (m_analysis.layout.blockSize == 32);
+    // level0でspatial refineも2分割refine8も行わない場合、level0.vectorsPrevは後続で参照されない。
+    const bool needLevel0VectorsPrev = (level0SpatialRefineCount > 0) || useSplitSearchL0;
+    const bool level0ExportDirectFromVectors = (level0SpatialRefineCount <= 0) && !useSplitSearchL0;
+    const bool batchMultiDir = !useSubpelPlanes && !profileEnabled && (refs > 1);
+
+    auto launchLevel1Dir = [&](const int dir, const RGYOpenCLEvent &prevDirEvent, RGYOpenCLEvent *outReadyEvent) -> RGY_ERR {
         const int planeBase1 = levelPlaneBase(dir, planeStride1);
         const int blockBase1 = blockPlaneBase(dir, blockCount1);
 
@@ -1575,28 +1596,22 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
             }
         }
 
-        const bool skipLevel1Seed = (sgblockL1 > 0)
-            && (prm->degrain.pel <= 1)
-            && (RGY_CSP_BIT_DEPTH[planeCur.csp] <= 8)
-            && (m_analysis.layoutLevel1.blockSize == 32)
-            && (ws.buildOptionsLevel1.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG=16") != std::string::npos);
-
         std::vector<RGYOpenCLEvent> searchLevel1Wait = { downsampleEvents[0], downsampleEvents[dir + 1] };
         if (skipLevel1Seed) {
             // REG_SRC経路ではlevel1の初期シード(0,0)をカーネル内で直接定数生成するためseed_zero_vectors起動を省略する。
-            if (dir == 0) {
+            if (dir == 0 || batchMultiDir) {
                 searchLevel1Wait.insert(searchLevel1Wait.end(), wait_events.begin(), wait_events.end());
             }
-            if (previousEvent() != nullptr) {
-                searchLevel1Wait.push_back(previousEvent);
+            if (prevDirEvent() != nullptr) {
+                searchLevel1Wait.push_back(prevDirEvent);
             }
         } else {
             std::vector<RGYOpenCLEvent> seedLevel1Wait;
-            if (dir == 0) {
+            if (dir == 0 || batchMultiDir) {
                 seedLevel1Wait = wait_events;
             }
-            if (previousEvent() != nullptr) {
-                seedLevel1Wait.push_back(previousEvent);
+            if (prevDirEvent() != nullptr) {
+                seedLevel1Wait.push_back(prevDirEvent);
             }
             RGYOpenCLEvent seedLevel1Event;
             auto profileStepStartSeed = profileNow();
@@ -1622,12 +1637,6 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         RGYOpenCLEvent searchLevel1Event;
         auto profileStepStart = profileNow();
         RGY_ERR err = RGY_ERR_NONE;
-        const int level1SpatialRefineCount = spatialRefineCount(1);
-        const bool useSplitSearchL1 = (sgblockL1 > 0)
-            && (ws.buildOptionsLevel1.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1") != std::string::npos)
-            && (prm->degrain.searchParam >= 2)
-            && (prm->degrain.pel <= 1)
-            && (m_analysis.layoutLevel1.blockSize == 32);
         bool level1WroteFinal = false;
         if (useSplitSearchL1) {
             RGYOpenCLEvent initHex6Event;
@@ -1751,52 +1760,21 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         if (err != RGY_ERR_NONE) {
             return err;
         }
+        *outReadyEvent = level1VectorReadyEvent;
+        return RGY_ERR_NONE;
+    };
 
-        // level1.sadsは後続で参照されず、vectorsFinalのscore_primary正規化とGLOBALアンカー計算は
-        // expand_coarse_vectors側で一括実施するため、level1 export_sadとseed_global_from_coarseを省略する。
+    auto launchLevel0Dir = [&](const int dir, const RGYOpenCLEvent &waitExpandEvent, RGYOpenCLEvent *outReadyEvent) -> RGY_ERR {
         const int planeBase0 = levelPlaneBase(dir, planeStride0);
         const int blockBase0 = blockPlaneBase(dir, blockCount0);
-        RGYOpenCLEvent interpolateEvent;
-        profileStepStart = profileNow();
-        const RGYWorkSize expandLocal(256);
-        err = programL0->kernel("kernel_degrain_mv_expand_coarse_vectors").config(
-            queue, expandLocal, RGYWorkSize(blockCount0).ceilGlobal(expandLocal), { level1VectorReadyEvent }, &interpolateEvent).launch(
-                ws.level1.vectorsFinal->mem(),
-                ws.level0.vectors->mem(),
-                ws.level0.vectorsPrev->mem(),
-                (cl_mem)nullptr,
-                blockBase1,
-                planeBase0,
-                blockBase0,
-                blockCount1,
-                blockCount0,
-                m_analysis.layoutLevel1.blocksX,
-                m_analysis.layoutLevel1.blocksY,
-                m_analysis.layout.blocksX,
-                prm->degrain.globalMotion ? 1 : 0);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to interpolate degrain motion search predictor: %s.\n"), get_err_mes(err));
-            return err;
-        }
-        err = profileFinishStep(_T("interpolate"), profileInterpolateMs, profileStepStart, dir);
-        if (err != RGY_ERR_NONE) {
-            return err;
-        }
-
         RGYOpenCLEvent searchLevel0Event;
-        profileStepStart = profileNow();
-        const int level0SpatialRefineCount = spatialRefineCount(0);
-        const bool useSplitSearchL0 = (sgblockL0 > 0)
-            && (ws.buildOptionsLevel0.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1") != std::string::npos)
-            && (prm->degrain.searchParam >= 2)
-            && (prm->degrain.pel <= 1)
-            && (m_analysis.layout.blockSize == 32);
-        bool level0WroteFinal = false;
+        auto profileStepStart = profileNow();
+        RGY_ERR err = RGY_ERR_NONE;
         if (useSplitSearchL0) {
             RGYOpenCLEvent initHex6Event;
             err = programL0->kernel("kernel_degrain_mv_search_init_hex6_sgblock").config(
                 queue, sgblockLocalL0, sgblockGlobal(blockCount0, sgblockL0, sgblockLocalSizeL0),
-                { interpolateEvent }, &initHex6Event).launch(
+                { waitExpandEvent }, &initHex6Event).launch(
                     planeMem(planeCur),
                     planeMem(refPlanes[dir]),
                     useSubpelPlanes ? ws.subpelLevel0->mem() : planeMem(refPlanes[dir]),
@@ -1839,11 +1817,10 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
                 AddMessage(RGY_LOG_ERROR, _T("failed to run degrain motion search level0 refine8: %s.\n"), get_err_mes(err));
                 return err;
             }
-            level0WroteFinal = (writeToFinal0 != 0);
         } else {
             err = programL0->kernel(sgblockL0 > 0 ? "kernel_degrain_mv_search_sgblock" : "kernel_degrain_mv_search_parallel").config(
                 queue, sgblockL0 > 0 ? sgblockLocalL0 : searchLocal0, sgblockL0 > 0 ? sgblockGlobal(blockCount0, sgblockL0, sgblockLocalSizeL0) : searchGlobal0,
-                { interpolateEvent }, &searchLevel0Event).launch(
+                { waitExpandEvent }, &searchLevel0Event).launch(
                     planeMem(planeCur),
                     planeMem(refPlanes[dir]),
                     useSubpelPlanes ? ws.subpelLevel0->mem() : planeMem(refPlanes[dir]),
@@ -1863,8 +1840,6 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
             }
         }
         RGYOpenCLEvent level0VectorReadyEvent = searchLevel0Event;
-        // level0でspatial refineを行わない場合はvectorsFinalへのコピーを省略し、export_sadがvectorsを直接参照する。
-        const bool level0ExportDirectFromVectors = (level0SpatialRefineCount <= 0 && !level0WroteFinal);
         for (int refine = 0; refine < level0SpatialRefineCount; refine++) {
             RGYOpenCLEvent refineEvent;
             err = programL0->kernel(sgblockL0 > 0 ? "kernel_degrain_mv_spatial_refine_sgblock" : "kernel_degrain_mv_spatial_refine").config(
@@ -1906,30 +1881,152 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
         if (err != RGY_ERR_NONE) {
             return err;
         }
+        *outReadyEvent = level0VectorReadyEvent;
+        return RGY_ERR_NONE;
+    };
+
+    RGYOpenCLEvent previousEvent;
+    if (batchMultiDir) {
+        // サブペル共有バッファを使わない通常経路では各参照方向が独立しているため、
+        // L1全方向 -> 2D expand_coarse_vectors(1起動) -> L0全方向 -> 2D export_sad(1起動) へ統合し、
+        // 起動回数とWG数不足によるGPU遊休を削減する。
+        std::vector<RGYOpenCLEvent> level1ReadyEvents;
+        level1ReadyEvents.reserve(refs);
+        for (int dir = 0; dir < refs; dir++) {
+            RGYOpenCLEvent readyEv;
+            auto err = launchLevel1Dir(dir, RGYOpenCLEvent(), &readyEv);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+            level1ReadyEvents.push_back(readyEv);
+        }
+
+        RGYOpenCLEvent interpolateEvent;
+        const RGYWorkSize expandLocal(256, 1);
+        const RGYWorkSize expandGlobal = RGYWorkSize(blockCount0, refs).ceilGlobal(expandLocal);
+        auto err = programL0->kernel("kernel_degrain_mv_expand_coarse_vectors").config(
+            queue, expandLocal, expandGlobal, level1ReadyEvents, &interpolateEvent).launch(
+                ws.level1.vectorsFinal->mem(),
+                ws.level0.vectors->mem(),
+                needLevel0VectorsPrev ? ws.level0.vectorsPrev->mem() : (cl_mem)nullptr,
+                (cl_mem)nullptr,
+                0,
+                0,
+                0,
+                blockCount1,
+                blockCount0,
+                m_analysis.layoutLevel1.blocksX,
+                m_analysis.layoutLevel1.blocksY,
+                m_analysis.layout.blocksX,
+                prm->degrain.globalMotion ? 1 : 0);
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to interpolate degrain motion search predictor: %s.\n"), get_err_mes(err));
+            return err;
+        }
+
+        std::vector<RGYOpenCLEvent> level0ReadyEvents;
+        level0ReadyEvents.reserve(refs);
+        for (int dir = 0; dir < refs; dir++) {
+            RGYOpenCLEvent readyEv;
+            err = launchLevel0Dir(dir, interpolateEvent, &readyEv);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+            level0ReadyEvents.push_back(readyEv);
+        }
 
         RGYOpenCLEvent exportLevel0Event;
-        profileStepStart = profileNow();
-        const RGYWorkSize exportLocal0(DEGRAIN_MV_EXPORT_SAD_LOCAL_SIZE);
+        const RGYWorkSize exportLocal0(DEGRAIN_MV_EXPORT_SAD_LOCAL_SIZE, 1);
+        const RGYWorkSize exportGlobal0 = RGYWorkSize(blockCount0, refs).ceilGlobal(exportLocal0);
         err = programL0->kernel("kernel_degrain_mv_export_sad").config(
-            queue, exportLocal0, RGYWorkSize(blockCount0).ceilGlobal(exportLocal0), { level0VectorReadyEvent }, &exportLevel0Event).launch(
+            queue, exportLocal0, exportGlobal0, level0ReadyEvents, &exportLevel0Event).launch(
                 level0ExportDirectFromVectors ? ws.level0.vectors->mem() : ws.level0.vectorsFinal->mem(),
                 (cl_mem)nullptr,
                 m_analysis.mv->mem(),
                 m_analysis.sad->mem(),
-                level0ExportDirectFromVectors ? (planeBase0 + vectorSentinelCount) : blockBase0,
-                blockBase0,
+                level0ExportDirectFromVectors ? vectorSentinelCount : 0,
+                level0ExportDirectFromVectors ? planeStride0 : blockCount0,
+                0,
                 blockCount0,
                 0,
-                dir);
+                0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to export degrain motion search level0 SAD: %s.\n"), get_err_mes(err));
             return err;
         }
-        err = profileFinishStep(_T("level0 export_sad"), profileLevel0ExportSadMs, profileStepStart, dir);
-        if (err != RGY_ERR_NONE) {
-            return err;
-        }
         previousEvent = exportLevel0Event;
+    } else {
+        for (int dir = 0; dir < refs; dir++) {
+            const int blockBase1 = blockPlaneBase(dir, blockCount1);
+            const int planeBase0 = levelPlaneBase(dir, planeStride0);
+            const int blockBase0 = blockPlaneBase(dir, blockCount0);
+
+            RGYOpenCLEvent level1VectorReadyEvent;
+            auto err = launchLevel1Dir(dir, previousEvent, &level1VectorReadyEvent);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+
+            // level1.sadsは後続で参照されず、vectorsFinalのscore_primary正規化とGLOBALアンカー計算は
+            // expand_coarse_vectors側で一括実施するため、level1 export_sadとseed_global_from_coarseを省略する。
+            RGYOpenCLEvent interpolateEvent;
+            auto profileStepStart = profileNow();
+            const RGYWorkSize expandLocal(256, 1);
+            err = programL0->kernel("kernel_degrain_mv_expand_coarse_vectors").config(
+                queue, expandLocal, RGYWorkSize(blockCount0, 1).ceilGlobal(expandLocal), { level1VectorReadyEvent }, &interpolateEvent).launch(
+                    ws.level1.vectorsFinal->mem(),
+                    ws.level0.vectors->mem(),
+                    needLevel0VectorsPrev ? ws.level0.vectorsPrev->mem() : (cl_mem)nullptr,
+                    (cl_mem)nullptr,
+                    blockBase1,
+                    planeBase0,
+                    blockBase0,
+                    blockCount1,
+                    blockCount0,
+                    m_analysis.layoutLevel1.blocksX,
+                    m_analysis.layoutLevel1.blocksY,
+                    m_analysis.layout.blocksX,
+                    prm->degrain.globalMotion ? 1 : 0);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to interpolate degrain motion search predictor: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            err = profileFinishStep(_T("interpolate"), profileInterpolateMs, profileStepStart, dir);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+
+            RGYOpenCLEvent level0VectorReadyEvent;
+            err = launchLevel0Dir(dir, interpolateEvent, &level0VectorReadyEvent);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+
+            RGYOpenCLEvent exportLevel0Event;
+            profileStepStart = profileNow();
+            const RGYWorkSize exportLocal0(DEGRAIN_MV_EXPORT_SAD_LOCAL_SIZE, 1);
+            err = programL0->kernel("kernel_degrain_mv_export_sad").config(
+                queue, exportLocal0, RGYWorkSize(blockCount0, 1).ceilGlobal(exportLocal0), { level0VectorReadyEvent }, &exportLevel0Event).launch(
+                    level0ExportDirectFromVectors ? ws.level0.vectors->mem() : ws.level0.vectorsFinal->mem(),
+                    (cl_mem)nullptr,
+                    m_analysis.mv->mem(),
+                    m_analysis.sad->mem(),
+                    level0ExportDirectFromVectors ? (planeBase0 + vectorSentinelCount) : blockBase0,
+                    level0ExportDirectFromVectors ? planeStride0 : blockCount0,
+                    blockBase0,
+                    blockCount0,
+                    0,
+                    dir);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to export degrain motion search level0 SAD: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            err = profileFinishStep(_T("level0 export_sad"), profileLevel0ExportSadMs, profileStepStart, dir);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+            previousEvent = exportLevel0Event;
+        }
     }
 
     if (previousEvent() == nullptr) {

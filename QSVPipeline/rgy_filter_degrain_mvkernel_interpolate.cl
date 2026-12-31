@@ -61,8 +61,9 @@ __kernel void kernel_degrain_mv_build_subpel_planes(
 #endif
 }
 
-// level1(coarse)ベクトルをlevel0(fine)へ展開しつつ、WG0でZERO/GLOBALアンカーの初期化も
+// level1(coarse)ベクトルをlevel0(fine)へ展開しつつ、各方向(group_id(1))のWG0でZERO/GLOBALアンカー初期化も
 // 同時に完了させる(seed_anchor_vectors / level1 export_sad / seed_global_from_coarse を1回へ融合)。
+// 2次元起動(global_y = refs)により複数参照方向を1回のカーネル起動でまとめて処理できる。
 __attribute__((reqd_work_group_size(DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE, 1, 1)))
 __kernel void kernel_degrain_mv_expand_coarse_vectors(
     __global const degrain_mv_internal_t *srcVectorsFinal,
@@ -85,6 +86,10 @@ __kernel void kernel_degrain_mv_expand_coarse_vectors(
     __local long sumX[DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE];
     __local long sumY[DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE];
 #endif
+    const int dir = (int)get_group_id(1);
+    const int dirSrcFinalBase = srcFinalBase + dir * srcBlockCount;
+    const int dirDstPlaneBase = dstPlaneBase + dir * (2 + dstBlockCount);
+    const int dirDstSadBase = dstSadBase + dir * dstBlockCount;
     const int block = (int)get_global_id(0);
     if (block < dstBlockCount) {
         const int dstX = block % dstBlocksX;
@@ -92,27 +97,29 @@ __kernel void kernel_degrain_mv_expand_coarse_vectors(
         const int srcX = min(dstX >> 1, srcBlocksX - 1);
         const int srcY = min(dstY >> 1, srcBlocksY - 1);
         const int srcBlock = srcY * srcBlocksX + srcX;
-        degrain_mv_internal_t vec = srcVectorsFinal[degrain_motion_search_vec_final_index(srcFinalBase, srcBlockCount, srcBlock)];
+        degrain_mv_internal_t vec = srcVectorsFinal[degrain_motion_search_vec_final_index(dirSrcFinalBase, srcBlockCount, srcBlock)];
         vec.pos_x <<= 1;
         vec.pos_y <<= 1;
         // level1 export_sad省略時もFLAT_FLAG等が残らないようscore_primaryを正規化する。
         vec.score_primary = vec.sad_metric;
-        dstVectors[degrain_motion_search_vec_current_index(dstPlaneBase, dstBlockCount, block)] = vec;
-        dstVectorsPrev[degrain_motion_search_vec_prev_index(dstPlaneBase, dstBlockCount, block)] = vec;
+        dstVectors[degrain_motion_search_vec_current_index(dirDstPlaneBase, dstBlockCount, block)] = vec;
+        if (dstVectorsPrev) {
+            dstVectorsPrev[degrain_motion_search_vec_prev_index(dirDstPlaneBase, dstBlockCount, block)] = vec;
+        }
         if (dstSads) {
-            dstSads[dstSadBase + block] = vec.sad_metric;
+            dstSads[dirDstSadBase + block] = vec.sad_metric;
         }
     }
 
     if (get_group_id(0) == 0) {
         const int tid = (int)get_local_id(0);
         if (tid == 0) {
-            dstVectors[degrain_motion_search_vec_zero_index(dstPlaneBase)] = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+            dstVectors[degrain_motion_search_vec_zero_index(dirDstPlaneBase)] = degrain_motion_search_make_vector(0, 0, 0u, 0u);
         }
         if (seedGlobal && srcBlockCount > 0) {
             long sx = 0, sy = 0;
             for (int i = tid; i < srcBlockCount; i += DEGRAIN_MOTION_SEARCH_GLOBAL_REDUCE_SIZE) {
-                const degrain_mv_internal_t vec = srcVectorsFinal[degrain_motion_search_vec_final_index(srcFinalBase, srcBlockCount, i)];
+                const degrain_mv_internal_t vec = srcVectorsFinal[degrain_motion_search_vec_final_index(dirSrcFinalBase, srcBlockCount, i)];
                 sx += vec.pos_x;
                 sy += vec.pos_y;
             }
@@ -139,7 +146,7 @@ __kernel void kernel_degrain_mv_expand_coarse_vectors(
                 const long avgY = (scaledSumY >= 0) ? (scaledSumY + roundHalf) / srcBlockCount : -((-scaledSumY + roundHalf) / srcBlockCount);
                 const int globalX = (int)clamp(avgX, (long)-32768, (long)32767);
                 const int globalY = (int)clamp(avgY, (long)-32768, (long)32767);
-                dstVectors[degrain_motion_search_vec_global_index(dstPlaneBase)] = degrain_motion_search_make_vector(
+                dstVectors[degrain_motion_search_vec_global_index(dirDstPlaneBase)] = degrain_motion_search_make_vector(
                     globalX, globalY, 0u, 0u);
             }
 #else
@@ -161,12 +168,12 @@ __kernel void kernel_degrain_mv_expand_coarse_vectors(
                 const long avgY = (scaledSumY >= 0) ? (scaledSumY + roundHalf) / srcBlockCount : -((-scaledSumY + roundHalf) / srcBlockCount);
                 const int globalX = (int)clamp(avgX, (long)-32768, (long)32767);
                 const int globalY = (int)clamp(avgY, (long)-32768, (long)32767);
-                dstVectors[degrain_motion_search_vec_global_index(dstPlaneBase)] = degrain_motion_search_make_vector(
+                dstVectors[degrain_motion_search_vec_global_index(dirDstPlaneBase)] = degrain_motion_search_make_vector(
                     globalX, globalY, 0u, 0u);
             }
 #endif
         } else if (tid == 0) {
-            dstVectors[degrain_motion_search_vec_global_index(dstPlaneBase)] = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+            dstVectors[degrain_motion_search_vec_global_index(dirDstPlaneBase)] = degrain_motion_search_make_vector(0, 0, 0u, 0u);
         }
     }
 }

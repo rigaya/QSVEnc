@@ -35,31 +35,36 @@ __kernel void kernel_degrain_mv_export_sad(
     __global degrain_mv_t *outputMotion,
     __global degrain_sad_t *outputSad,
     const int finalBase,
+    const int finalStride,
     const int sadBase,
     const int blockCount,
     const int outOffset,
     const int referenceDirection) {
-    const int block = get_global_id(0);
+    const int block = (int)get_global_id(0);
     if (block >= blockCount) {
         return;
     }
+    const int dir = (int)get_group_id(1);
+    const int dirFinalBase = finalBase + dir * finalStride;
+    const int dirSadBase = sadBase + dir * blockCount;
+    const int dirRef = referenceDirection + dir;
 
-    degrain_mv_internal_t finalVector = vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)];
+    degrain_mv_internal_t finalVector = vectorsFinal[degrain_motion_search_vec_final_index(dirFinalBase, blockCount, block)];
     const uint finalSad = finalVector.sad_metric;
     if (sadsInternal) {
         finalVector.sad_metric = finalSad;
         finalVector.score_primary = finalSad;
-        vectorsFinal[degrain_motion_search_vec_final_index(finalBase, blockCount, block)] = finalVector;
-        sadsInternal[sadBase + block] = finalSad;
+        vectorsFinal[degrain_motion_search_vec_final_index(dirFinalBase, blockCount, block)] = finalVector;
+        sadsInternal[dirSadBase + block] = finalSad;
     }
 
-    const int outputIndex = outOffset + degrain_ref_index(block, referenceDirection);
+    const int outputIndex = outOffset + degrain_ref_index(block, dirRef);
     if (outputMotion) {
         degrain_mv_t exportedMotion;
         exportedMotion.dx = finalVector.pos_x;
         exportedMotion.dy = finalVector.pos_y;
         exportedMotion.sad = degrain_clamp_u16(finalSad);
-        exportedMotion.refdir = (ushort)referenceDirection;
+        exportedMotion.refdir = (ushort)dirRef;
         exportedMotion.flags = 0u;
         exportedMotion.reserved = finalSad;
         outputMotion[outputIndex] = exportedMotion;
