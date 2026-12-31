@@ -144,9 +144,10 @@ RGY_ERR RGYFilterRtgmcShimmerRepair::buildKernels(const std::shared_ptr<RGYFilte
     const int pixelMax = (bitdepth >= 16) ? ((1 << 16) - 1) : ((1 << bitdepth) - 1);
     const int rangeHalf = 1 << (bitdepth - 1);
     const auto profile = prm->repairProfile;
+    const bool useCl20 = RGYOpenCLDevice(m_cl->queue().devid()).checkVersion(2, 0);
     m_buildOptions = strsprintf(
         "-D Type=%s -D bit_depth=%d -D max_val=%d -D range_half=%d -D rtgmc_shimmer_repair_block_x=%d -D rtgmc_shimmer_repair_block_y=%d"
-        " -D RTGMC_SHIMMER_REPAIR_THIN_LEVEL=%d -D RTGMC_SHIMMER_REPAIR_PAD_LEVEL=%d",
+        " -D RTGMC_SHIMMER_REPAIR_THIN_LEVEL=%d -D RTGMC_SHIMMER_REPAIR_PAD_LEVEL=%d%s",
         bitdepth > 8 ? "ushort" : "uchar",
         bitdepth,
         pixelMax,
@@ -154,7 +155,8 @@ RGY_ERR RGYFilterRtgmcShimmerRepair::buildKernels(const std::shared_ptr<RGYFilte
         RTGMC_SHIMMER_REPAIR_BLOCK_X,
         RTGMC_SHIMMER_REPAIR_BLOCK_Y,
         profile.thinRejectLevel,
-        profile.restorePaddingLevel);
+        profile.restorePaddingLevel,
+        useCl20 ? " -cl-std=CL2.0" : "");
     m_shimmerRepair.set(m_cl->buildResourceAsync(_T("RGY_FILTER_RTGMC_SHIMMER_REPAIR_CL"), _T("EXE_DATA"), m_buildOptions.c_str()));
     return RGY_ERR_NONE;
 }

@@ -1268,34 +1268,14 @@ __kernel void kernel_rtgmc_shimmer_repair_apply(
 }
 
 #if bit_depth <= 8
-// 8bit色差プレーン(U/V)向け4画素並列・2プレーン融合版。
-// 色差は入力と参照が一致する画素が多いため、4バイト単位の比較で早期スキップし、
-// 起動回数とメモリ帯域を同時に削減する。
-__attribute__((reqd_work_group_size(rtgmc_shimmer_repair_block_x, rtgmc_shimmer_repair_block_y, 1)))
-__kernel void kernel_rtgmc_shimmer_repair_apply_uv_u8x4(
-    __global uchar *restrict pDstU, const int dstPitchU,
-    __global uchar *restrict pDstV, const int dstPitchV,
-    const __global uchar *pInputU, const int inputPitchU,
-    const __global uchar *pInputV, const int inputPitchV,
-    const __global uchar *pRefU, const int refPitchU,
-    const __global uchar *pRefV, const int refPitchV,
-    const int width,
-    const int height
+// 実行時ポインタ選択によるstateless(a64)化とSIMD8落ちを防ぐため、U/V各プレーンを静的ポインタで直接アクセスするヘルパ。
+static inline void rtgmc_shimmer_repair_apply_plane_u8x4(
+    __global uchar *restrict dst, const int dstPitch,
+    const __global uchar *input, const int inputPitch,
+    const __global uchar *reference, const int referencePitch,
+    const int x0, const int iy,
+    const int width, const int height
 ) {
-    const int gx = get_global_id(0);
-    const int gy = get_global_id(1);
-    const int x0 = gx * 4;
-    if (x0 >= width || gy >= height * 2) return;
-
-    const bool isV = (gy >= height);
-    const int iy = isV ? (gy - height) : gy;
-    __global uchar *dst = isV ? pDstV : pDstU;
-    const int dstPitch = isV ? dstPitchV : dstPitchU;
-    const __global uchar *input = isV ? pInputV : pInputU;
-    const int inputPitch = isV ? inputPitchV : inputPitchU;
-    const __global uchar *reference = isV ? pRefV : pRefU;
-    const int referencePitch = isV ? refPitchV : refPitchU;
-
     if (x0 + 3 < width) {
         const uint in4 = *(const __global uint *)(input + iy * inputPitch + x0);
         const uint ref4 = *(const __global uint *)(reference + iy * referencePitch + x0);
@@ -1304,7 +1284,9 @@ __kernel void kernel_rtgmc_shimmer_repair_apply_uv_u8x4(
             return;
         }
         uint out4 = in4;
-        #pragma unroll
+#if __OPENCL_C_VERSION__ >= 200
+        __attribute__((opencl_unroll_hint(1)))
+#endif
         for (int i = 0; i < 4; i++) {
             const int inVal = (int)((in4 >> (i * 8)) & 0xffu);
             const int refVal = (int)((ref4 >> (i * 8)) & 0xffu);
@@ -1326,6 +1308,34 @@ __kernel void kernel_rtgmc_shimmer_repair_apply_uv_u8x4(
                 dst[iy * dstPitch + ix] = (uchar)clamp(inVal + mergedDiff - range_half, 0, max_val);
             }
         }
+    }
+}
+
+// 8bit色差プレーン(U/V)向け4画素並列・2プレーン融合版。
+// 色差は入力と参照が一致する画素が多いため、4バイト単位の比較で早期スキップし、
+// 起動回数とメモリ帯域を同時に削減する。
+__attribute__((reqd_work_group_size(rtgmc_shimmer_repair_block_x, rtgmc_shimmer_repair_block_y, 1)))
+__kernel void kernel_rtgmc_shimmer_repair_apply_uv_u8x4(
+    __global uchar *restrict pDstU, const int dstPitchU,
+    __global uchar *restrict pDstV, const int dstPitchV,
+    const __global uchar *pInputU, const int inputPitchU,
+    const __global uchar *pInputV, const int inputPitchV,
+    const __global uchar *pRefU, const int refPitchU,
+    const __global uchar *pRefV, const int refPitchV,
+    const int width,
+    const int height
+) {
+    const int gx = get_global_id(0);
+    const int gy = get_global_id(1);
+    const int x0 = gx * 4;
+    if (x0 >= width || gy >= height * 2) return;
+
+    const bool isV = (gy >= height);
+    const int iy = isV ? (gy - height) : gy;
+    if (!isV) {
+        rtgmc_shimmer_repair_apply_plane_u8x4(pDstU, dstPitchU, pInputU, inputPitchU, pRefU, refPitchU, x0, iy, width, height);
+    } else {
+        rtgmc_shimmer_repair_apply_plane_u8x4(pDstV, dstPitchV, pInputV, inputPitchV, pRefV, refPitchV, x0, iy, width, height);
     }
 }
 #endif
