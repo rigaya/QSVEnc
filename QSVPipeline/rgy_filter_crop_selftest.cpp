@@ -544,10 +544,17 @@ public:
         // 未対応の組み合わせはフィルタがエラーを出力するので、分類結果と重複しないようverbose時だけ表示する。
         m_filterLog(std::make_shared<RGYLog>(nullptr, prm.verbose ? RGY_LOG_WARN : RGY_LOG_QUIET)), m_cl() {};
 
-    // パイプラインのinteropなし経路と同じ手順でIntel GPUのcontextを作る。
+    // 各エンコーダの通常パイプラインのinteropなし経路と同じplatformを選んでcontextを作る。
     bool initOpenCL() {
         RGYOpenCL cl(m_log);
-        for (auto& platform : cl.getPlatforms("Intel")) {
+#if ENCODER_QSV
+        auto platforms = cl.getPlatforms("Intel");
+#elif ENCODER_VCEENC
+        auto platforms = cl.getPlatforms("AMD");
+#else
+        auto platforms = cl.getPlatforms(); // rkmppencはベンダを絞らない。
+#endif
+        for (auto& platform : platforms) {
             if (platform->createDeviceList(CL_DEVICE_TYPE_GPU) != CL_SUCCESS || platform->devs().size() == 0) continue;
             platform->setDev(platform->devs()[0]);
             auto context = std::make_shared<RGYOpenCLContext>(platform, 0, m_log);
@@ -1091,7 +1098,7 @@ static int run(const tstring& options) {
 
     CropCspSelftest test(prm);
     if (!test.initOpenCL()) {
-        _ftprintf(stderr, _T("Intel GPUのOpenCL初期化に失敗しました。\n"));
+        _ftprintf(stderr, _T("GPUのOpenCL初期化に失敗しました。\n"));
         return -1;
     }
 
