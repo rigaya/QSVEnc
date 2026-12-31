@@ -109,12 +109,7 @@ inline int conv_bit_depth(const int c, const int bit_depth_in, const int bit_dep
 
 #define BIT_DEPTH_CONV_AVG(a, b) CONV_BIT_DEPTH_OUT((a)+(b), 1)
 
-#define BIT_DEPTH_CONV_3x1_AVG(a, b) CONV_BIT_DEPTH_OUT(((a)<<1)+(a)+(b), 2)
-
-#define BIT_DEPTH_CONV_7x1_AVG(a, b) CONV_BIT_DEPTH_OUT(((a)<<3)-(a)+(b), 3)
-
 #define AVG3x1(a, b) ((((a)<<1)+(a)+(b)+2)>>2)
-#define AVG7x1(a, b) ((((a)<<3)-(a)+(b)+4)>>3)
 
 #if in_bit_depth < 32
 #define YUV_SAMPLE_MAX_IN ((float)((1u << in_bit_depth) - 1u))
@@ -217,6 +212,8 @@ inline TypeOut encode_yuv_sample(const float value) {
 #define STORE_NV12_UV STORE_BUF_NV12_UV
 #endif
 
+// 420の色差を444へ拡張する。CPU側(convert_csp)と同じく、縦は3:1(上の行は前の色差行、下の行は次の色差行)で
+// 補間して出力ビット深度へ丸めた後に、横の中間位置を2点平均する。平均を先に行うと丸め結果がCPUとずれる。
 void conv_c_yuv420_yuv444_internal(
     int *pixDst11, int *pixDst12,
     int *pixDst21, int *pixDst22,
@@ -224,15 +221,17 @@ void conv_c_yuv420_yuv444_internal(
     int pixSrc11, int pixSrc12,
     int pixSrc21, int pixSrc22
 ) {
-    pixSrc02 = (pixSrc01 + pixSrc02 + 1) >> 1;
-    pixSrc12 = (pixSrc11 + pixSrc12 + 1) >> 1;
-    pixSrc22 = (pixSrc21 + pixSrc22 + 1) >> 1;
+    const int v11 = conv_bit_depth(pixSrc11 * 3 + pixSrc01, in_bit_depth, out_bit_depth - out_shift, 2);
+    const int v12 = conv_bit_depth(pixSrc12 * 3 + pixSrc02, in_bit_depth, out_bit_depth - out_shift, 2);
+    const int v21 = conv_bit_depth(pixSrc11 * 3 + pixSrc21, in_bit_depth, out_bit_depth - out_shift, 2);
+    const int v22 = conv_bit_depth(pixSrc12 * 3 + pixSrc22, in_bit_depth, out_bit_depth - out_shift, 2);
 
-    *pixDst11 = BIT_DEPTH_CONV_3x1_AVG(pixSrc11, pixSrc01);
-    *pixDst12 = BIT_DEPTH_CONV_3x1_AVG(pixSrc12, pixSrc02);
-    *pixDst21 = BIT_DEPTH_CONV_7x1_AVG(pixSrc11, pixSrc21);
-    *pixDst22 = BIT_DEPTH_CONV_7x1_AVG(pixSrc12, pixSrc22);
+    *pixDst11 = v11 << out_shift;
+    *pixDst12 = ((v11 + v12 + 1) >> 1) << out_shift;
+    *pixDst21 = v21 << out_shift;
+    *pixDst22 = ((v21 + v22 + 1) >> 1) << out_shift;
 }
+// 入力ビット深度のまま拡張する版。補間の順序は上と同じ。
 void yuv420_yuv444_no_bitdepth_change(
     int *pixDst11, int *pixDst12,
     int *pixDst21, int *pixDst22,
@@ -240,14 +239,15 @@ void yuv420_yuv444_no_bitdepth_change(
     int pixSrc11, int pixSrc12,
     int pixSrc21, int pixSrc22
 ) {
-    pixSrc02 = (pixSrc01 + pixSrc02 + 1) >> 1;
-    pixSrc12 = (pixSrc11 + pixSrc12 + 1) >> 1;
-    pixSrc22 = (pixSrc21 + pixSrc22 + 1) >> 1;
+    const int v11 = AVG3x1(pixSrc11, pixSrc01);
+    const int v12 = AVG3x1(pixSrc12, pixSrc02);
+    const int v21 = AVG3x1(pixSrc11, pixSrc21);
+    const int v22 = AVG3x1(pixSrc12, pixSrc22);
 
-    *pixDst11 = AVG3x1(pixSrc11, pixSrc01);
-    *pixDst12 = AVG3x1(pixSrc12, pixSrc02);
-    *pixDst21 = AVG7x1(pixSrc11, pixSrc21);
-    *pixDst22 = AVG7x1(pixSrc12, pixSrc22);
+    *pixDst11 = v11;
+    *pixDst12 = (v11 + v12 + 1) >> 1;
+    *pixDst21 = v21;
+    *pixDst22 = (v21 + v22 + 1) >> 1;
 }
 
 void conv_c_yuv420_yuv444(
@@ -575,15 +575,19 @@ __kernel void kernel_crop_nv12_yuv444(
         const int loadx = src_x + (cropX>>1);
         const int loady = src_y + (cropY>>1);
 
+        // 補間の参照範囲はcrop後の色差領域に限る(CPU側のcrop後の端の複製と同じ)。
+        const int cyMin = cropY >> 1;
+        const int cxMax = min((cropX >> 1) + ((dstWidth  + 1) >> 1), srcWidth) - 1;
+        const int cyMax = min((cropY >> 1) + ((dstHeight + 1) >> 1), srcHeight) - 1;
         TypeIn pixSrcU01, pixSrcV01, pixSrcU02, pixSrcV02;
         TypeIn pixSrcU11, pixSrcV11, pixSrcU12, pixSrcV12;
         TypeIn pixSrcU21, pixSrcV21, pixSrcU22, pixSrcV22;
-        LOAD_NV12_UV(src, pixSrcU01, pixSrcV01,     loadx,                max(loady-1, 0),           0, 0);
-        LOAD_NV12_UV(src, pixSrcU02, pixSrcV02, min(loadx+1, srcWidth-1), max(loady-1, 0),           0, 0);
+        LOAD_NV12_UV(src, pixSrcU01, pixSrcV01,     loadx,                max(loady-1, cyMin),           0, 0);
+        LOAD_NV12_UV(src, pixSrcU02, pixSrcV02, min(loadx+1, cxMax), max(loady-1, cyMin),           0, 0);
         LOAD_NV12_UV(src, pixSrcU11, pixSrcV11,     loadx,                    loady,                 0, 0);
-        LOAD_NV12_UV(src, pixSrcU12, pixSrcV12, min(loadx+1, srcWidth-1),     loady,                 0, 0);
-        LOAD_NV12_UV(src, pixSrcU21, pixSrcV21,     loadx,                min(loady+1, srcHeight-1), 0, 0);
-        LOAD_NV12_UV(src, pixSrcU22, pixSrcV22, min(loadx+1, srcWidth-1), min(loady+1, srcHeight-1), 0, 0);
+        LOAD_NV12_UV(src, pixSrcU12, pixSrcV12, min(loadx+1, cxMax),     loady,                 0, 0);
+        LOAD_NV12_UV(src, pixSrcU21, pixSrcV21,     loadx,                min(loady+1, cyMax), 0, 0);
+        LOAD_NV12_UV(src, pixSrcU22, pixSrcV22, min(loadx+1, cxMax), min(loady+1, cyMax), 0, 0);
 
         conv_c_yuv420_yuv444(dstU, dstPitch, dst_x, dst_y, pixSrcU01, pixSrcU02, pixSrcU11, pixSrcU12, pixSrcU21, pixSrcU22);
         conv_c_yuv420_yuv444(dstV, dstPitch, dst_x, dst_y, pixSrcV01, pixSrcV02, pixSrcV11, pixSrcV12, pixSrcV21, pixSrcV22);
@@ -610,27 +614,26 @@ __kernel void kernel_crop_nv12_yuv444_f32(
     const int x = get_global_id(0);
     const int y = get_global_id(1);
     if (x < dstWidth && y < dstHeight) {
-        const float srcX = ((float)(x + cropX) + 0.5f) * 0.5f - 0.5f;
-        const float srcY = ((float)(y + cropY) + 0.5f) * 0.5f - 0.5f;
-        const int x0 = (int)floor(srcX);
-        const int y0 = (int)floor(srcY);
-        const float fx = srcX - (float)x0;
-        const float fy = srcY - (float)y0;
-        const int sx0 = clamp(x0, 0, srcWidth - 1);
-        const int sx1 = clamp(x0 + 1, 0, srcWidth - 1);
-        const int sy0 = clamp(y0, 0, srcHeight - 1);
-        const int sy1 = clamp(y0 + 1, 0, srcHeight - 1);
+        // 整数版と同じく、横は偶数位置が色差そのもので奇数位置が2点平均、縦は3:1で補間する。
+        const int lumaX = x + cropX;
+        const int lumaY = y + cropY;
+        const int sx0 = min(lumaX >> 1, srcWidth - 1);
+        const int sx1 = (lumaX & 1) ? min(sx0 + 1, min((cropX + dstWidth - 1) >> 1, srcWidth - 1)) : sx0;
+        const int sy0 = min(lumaY >> 1, srcHeight - 1);
+        const int sy1 = (lumaY & 1)
+            ? min(sy0 + 1, min((cropY + dstHeight - 1) >> 1, srcHeight - 1))
+            : max(sy0 - 1, cropY >> 1);
         TypeIn u00, v00, u01, v01, u10, v10, u11, v11;
         LOAD_NV12_UV(src, u00, v00, sx0, sy0, 0, 0);
         LOAD_NV12_UV(src, u01, v01, sx1, sy0, 0, 0);
         LOAD_NV12_UV(src, u10, v10, sx0, sy1, 0, 0);
         LOAD_NV12_UV(src, u11, v11, sx1, sy1, 0, 0);
-        const float topU = mix(convert_float(u00), convert_float(u01), fx);
-        const float topV = mix(convert_float(v00), convert_float(v01), fx);
-        const float botU = mix(convert_float(u10), convert_float(u11), fx);
-        const float botV = mix(convert_float(v10), convert_float(v11), fx);
-        *(__global float *)(&dstU[y * dstPitch + x * sizeof(float)]) = mix(topU, botU, fy) / YUV_SAMPLE_MAX_IN;
-        *(__global float *)(&dstV[y * dstPitch + x * sizeof(float)]) = mix(topV, botV, fy) / YUV_SAMPLE_MAX_IN;
+        const float u0 = mix(convert_float(u00), convert_float(u10), 0.25f);
+        const float u1 = mix(convert_float(u01), convert_float(u11), 0.25f);
+        const float v0 = mix(convert_float(v00), convert_float(v10), 0.25f);
+        const float v1 = mix(convert_float(v01), convert_float(v11), 0.25f);
+        *(__global float *)(&dstU[y * dstPitch + x * sizeof(float)]) = mix(u0, u1, 0.5f) / YUV_SAMPLE_MAX_IN;
+        *(__global float *)(&dstV[y * dstPitch + x * sizeof(float)]) = mix(v0, v1, 0.5f) / YUV_SAMPLE_MAX_IN;
     }
 }
 
@@ -871,12 +874,16 @@ __kernel void kernel_crop_c_yv12_yuv444(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = src_x + (cropX>>1);
         const int loady = src_y + (cropY>>1);
-        const int pixSrc01 = LOAD(src,     loadx,                max(loady-1, 0)          );
-        const int pixSrc02 = LOAD(src, min(loadx+1, srcWidth-1), max(loady-1, 0)          );
+        // 補間の参照範囲はcrop後の色差領域に限る(CPU側のcrop後の端の複製と同じ)。
+        const int cyMin = cropY >> 1;
+        const int cxMax = min((cropX >> 1) + ((dstWidth  + 1) >> 1), srcWidth) - 1;
+        const int cyMax = min((cropY >> 1) + ((dstHeight + 1) >> 1), srcHeight) - 1;
+        const int pixSrc01 = LOAD(src,     loadx,                max(loady-1, cyMin)          );
+        const int pixSrc02 = LOAD(src, min(loadx+1, cxMax), max(loady-1, cyMin)          );
         const int pixSrc11 = LOAD(src,     loadx,                    loady                );
-        const int pixSrc12 = LOAD(src, min(loadx+1, srcWidth-1),     loady                );
-        const int pixSrc21 = LOAD(src,     loadx,                min(loady+1, srcHeight-1));
-        const int pixSrc22 = LOAD(src, min(loadx+1, srcWidth-1), min(loady+1, srcHeight-1));
+        const int pixSrc12 = LOAD(src, min(loadx+1, cxMax),     loady                );
+        const int pixSrc21 = LOAD(src,     loadx,                min(loady+1, cyMax));
+        const int pixSrc22 = LOAD(src, min(loadx+1, cxMax), min(loady+1, cyMax));
 
         conv_c_yuv420_yuv444(dst, dstPitch, dst_x, dst_y, pixSrc01, pixSrc02, pixSrc11, pixSrc12, pixSrc21, pixSrc22);
     }
@@ -901,22 +908,18 @@ __kernel void kernel_crop_c_yv12_yuv444_f32(
     const int x = get_global_id(0);
     const int y = get_global_id(1);
     if (x < dstWidth && y < dstHeight) {
-        const float srcX = ((float)(x + cropX) + 0.5f) * 0.5f - 0.5f;
-        const float srcY = ((float)(y + cropY) + 0.5f) * 0.5f - 0.5f;
-        const int x0 = (int)floor(srcX);
-        const int y0 = (int)floor(srcY);
-        const float fx = srcX - (float)x0;
-        const float fy = srcY - (float)y0;
-        const int sx0 = clamp(x0, 0, srcWidth - 1);
-        const int sx1 = clamp(x0 + 1, 0, srcWidth - 1);
-        const int sy0 = clamp(y0, 0, srcHeight - 1);
-        const int sy1 = clamp(y0 + 1, 0, srcHeight - 1);
-        const float v00 = convert_float(LOAD(src, sx0, sy0));
-        const float v01 = convert_float(LOAD(src, sx1, sy0));
-        const float v10 = convert_float(LOAD(src, sx0, sy1));
-        const float v11 = convert_float(LOAD(src, sx1, sy1));
-        const float value = mix(mix(v00, v01, fx), mix(v10, v11, fx), fy) / YUV_SAMPLE_MAX_IN;
-        *(__global float *)(&dst[y * dstPitch + x * sizeof(float)]) = value;
+        // 整数版と同じく、横は偶数位置が色差そのもので奇数位置が2点平均、縦は3:1で補間する。
+        const int lumaX = x + cropX;
+        const int lumaY = y + cropY;
+        const int sx0 = min(lumaX >> 1, srcWidth - 1);
+        const int sx1 = (lumaX & 1) ? min(sx0 + 1, min((cropX + dstWidth - 1) >> 1, srcWidth - 1)) : sx0;
+        const int sy0 = min(lumaY >> 1, srcHeight - 1);
+        const int sy1 = (lumaY & 1)
+            ? min(sy0 + 1, min((cropY + dstHeight - 1) >> 1, srcHeight - 1))
+            : max(sy0 - 1, cropY >> 1);
+        const float v0 = mix(convert_float(LOAD(src, sx0, sy0)), convert_float(LOAD(src, sx0, sy1)), 0.25f);
+        const float v1 = mix(convert_float(LOAD(src, sx1, sy0)), convert_float(LOAD(src, sx1, sy1)), 0.25f);
+        *(__global float *)(&dst[y * dstPitch + x * sizeof(float)]) = mix(v0, v1, 0.5f) / YUV_SAMPLE_MAX_IN;
     }
 }
 
@@ -2796,7 +2799,9 @@ __kernel void kernel_crop_yv12_ayuv(
     __global uchar *srcU,
     __global uchar *srcV,
 #endif
-    int srcPitch,
+    int srcPitchY,
+    int srcPitchU,
+    int srcPitchV,
     int srcWidth,
     int srcHeight,
     int cropX,
@@ -2813,19 +2818,26 @@ __kernel void kernel_crop_yv12_ayuv(
         const int srcWidthUV  = srcWidth  >> 1;
         const int srcHeightUV = srcHeight >> 1;
 
-        const int pixSrcU01 = LOAD(srcU,     load_C_x,                  max(load_C_y-1, 0)            );
-        const int pixSrcU02 = LOAD(srcU, min(load_C_x+1, srcWidthUV-1), max(load_C_y-1, 0)            );
+        // 補間の参照範囲はcrop後の色差領域に限る(CPU側のcrop後の端の複製と同じ)。
+        const int cyMin = cropY >> 1;
+        const int cxMax = min((cropX >> 1) + ((dstWidth  + 1) >> 1), srcWidthUV) - 1;
+        const int cyMax = min((cropY >> 1) + ((dstHeight + 1) >> 1), srcHeightUV) - 1;
+        // LOADマクロはsrcPitchを参照するので、面ごとに切り替える。
+        int srcPitch = srcPitchU;
+        const int pixSrcU01 = LOAD(srcU,     load_C_x,                  max(load_C_y-1, cyMin)            );
+        const int pixSrcU02 = LOAD(srcU, min(load_C_x+1, cxMax), max(load_C_y-1, cyMin)            );
         const int pixSrcU11 = LOAD(srcU,     load_C_x,                      load_C_y                  );
-        const int pixSrcU12 = LOAD(srcU, min(load_C_x+1, srcWidthUV-1),     load_C_y                  );
-        const int pixSrcU21 = LOAD(srcU,     load_C_x,                  min(load_C_y+1, srcHeightUV-1));
-        const int pixSrcU22 = LOAD(srcU, min(load_C_x+1, srcWidthUV-1), min(load_C_y+1, srcHeightUV-1));
+        const int pixSrcU12 = LOAD(srcU, min(load_C_x+1, cxMax),     load_C_y                  );
+        const int pixSrcU21 = LOAD(srcU,     load_C_x,                  min(load_C_y+1, cyMax));
+        const int pixSrcU22 = LOAD(srcU, min(load_C_x+1, cxMax), min(load_C_y+1, cyMax));
 
-        const int pixSrcV01 = LOAD(srcV,     load_C_x,                  max(load_C_y-1, 0)            );
-        const int pixSrcV02 = LOAD(srcV, min(load_C_x+1, srcWidthUV-1), max(load_C_y-1, 0)            );
+        srcPitch = srcPitchV;
+        const int pixSrcV01 = LOAD(srcV,     load_C_x,                  max(load_C_y-1, cyMin)            );
+        const int pixSrcV02 = LOAD(srcV, min(load_C_x+1, cxMax), max(load_C_y-1, cyMin)            );
         const int pixSrcV11 = LOAD(srcV,     load_C_x,                      load_C_y                  );
-        const int pixSrcV12 = LOAD(srcV, min(load_C_x+1, srcWidthUV-1),     load_C_y                  );
-        const int pixSrcV21 = LOAD(srcV,     load_C_x,                  min(load_C_y+1, srcHeightUV-1));
-        const int pixSrcV22 = LOAD(srcV, min(load_C_x+1, srcWidthUV-1), min(load_C_y+1, srcHeightUV-1));
+        const int pixSrcV12 = LOAD(srcV, min(load_C_x+1, cxMax),     load_C_y                  );
+        const int pixSrcV21 = LOAD(srcV,     load_C_x,                  min(load_C_y+1, cyMax));
+        const int pixSrcV22 = LOAD(srcV, min(load_C_x+1, cxMax), min(load_C_y+1, cyMax));
 
         int pixDstU11, pixDstU12, pixDstU21, pixDstU22;
         conv_c_yuv420_yuv444_internal(&pixDstU11, &pixDstU12, &pixDstU21, &pixDstU22, pixSrcU01, pixSrcU02, pixSrcU11, pixSrcU12, pixSrcU21, pixSrcU22);
@@ -2836,6 +2848,7 @@ __kernel void kernel_crop_yv12_ayuv(
         const int load_Y_x = load_C_x << 1;
         const int load_Y_y = load_C_y << 1;
 
+        srcPitch = srcPitchY;
         const int pixSrcY11 = LOAD(srcY, load_Y_x+0, load_Y_y+0);
         const int pixSrcY12 = LOAD(srcY, load_Y_x+1, load_Y_y+0);
         const int pixSrcY21 = LOAD(srcY, load_Y_x+0, load_Y_y+1);

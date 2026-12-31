@@ -272,7 +272,7 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
             (cl_mem)pOutputFrame->ptr[0],
             pOutputFrame->pitch[0], pOutputFrame->width, pOutputFrame->height,
             (cl_mem)planeSrcY.ptr[0], (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0],
-            pInputFrame->pitch[0], pInputFrame->width, pInputFrame->height,
+            planeSrcY.pitch[0], planeSrcU.pitch[0], planeSrcV.pitch[0], pInputFrame->width, pInputFrame->height,
             pCropParam->crop.e.left, pCropParam->crop.e.up);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromYV12(%s -> %s)): %s.\n"),

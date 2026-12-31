@@ -188,9 +188,7 @@ struct HostFrame {
             info.pitch[i] = ALIGN(layout.rowBytes[i] + 64, 64);
             size += (size_t)info.pitch[i] * layout.height[i];
         }
-        // 末尾にも同じ大きさの余白を置く。NV24→YUV444のようにpitchの解釈を誤って面の外を参照する関数があっても、
-        // 診断を止めずに不一致として検出する。
-        size = size * 2 + 256;
+        size += 256;
         buf.reset((uint8_t *)_aligned_malloc(size, 64));
         if (!buf) return false;
         memset(buf.get(), fill, size);
@@ -510,10 +508,7 @@ private:
             cpuOut.info.pitch[0], getPlane(&cpuOut.info, RGY_PLANE_C).pitch[0],
             c.size.height, outHeight, 0, 1, crop);
 
-        // 入力の各面は高さ方向に余分に確保する(pitchは変わらない)。色差面をY面のpitchで読むカーネル
-        // (kernel_crop_yv12_ayuv)がバッファ外を参照するとGPUが応答しなくなり、診断全体が止まるため。
-        // 誤った読み出し位置は比較結果の不一致として残る。
-        auto dev = m_cl->createFrameBuffer(c.size.width, c.size.height * 4, c.from, RGY_CSP_BIT_DEPTH[c.from]);
+        auto dev = m_cl->createFrameBuffer(c.size.width, c.size.height, c.from, RGY_CSP_BIT_DEPTH[c.from]);
         auto dstCheck = m_cl->createFrameBuffer(outWidth, outHeight, c.to, RGY_CSP_BIT_DEPTH[c.to]);
         if (!dev || !dstCheck) {
             mes = _T(" GPUバッファの確保に失敗");
@@ -532,7 +527,6 @@ private:
                 return Result::UNSUP_GPU;
             }
         }
-        dev->frame.height = c.size.height;
         dev->frame.picstruct = RGY_PICSTRUCT_FRAME;
         auto err = transferFrame(m_cl->queue(), dev->frame, input, true);
         if (err != RGY_ERR_NONE) {
