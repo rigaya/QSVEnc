@@ -355,11 +355,18 @@ struct Size {
     int width, height;
 };
 
+// GPU側の入力と出力のメモリ種別。imageはQSVのinteropと同じ正規化image。
+enum class MemMode { BUF_BUF, IMG_BUF, BUF_IMG, IMG_IMG, COUNT };
+static const TCHAR *MEM_NAMES[] = { _T("buf>buf"), _T("img>buf"), _T("buf>img"), _T("img>img") };
+static bool imageInput(const MemMode mem) { return mem == MemMode::IMG_BUF || mem == MemMode::IMG_IMG; }
+static bool imageOutput(const MemMode mem) { return mem == MemMode::BUF_IMG || mem == MemMode::IMG_IMG; }
+
 struct ConvCase {
     RGY_CSP from, to;
     Size size;
     sInputCrop crop;
     int interlace;
+    MemMode mem;
 };
 
 struct Options {
@@ -367,8 +374,8 @@ struct Options {
     Size size = { 0, 0 };
     bool useCrop = false;
     sInputCrop crop = initCrop();
-    tstring mem = _T("buffer");
-    tstring interlace = _T("0");
+    tstring mem;       // 未指定の場合はlevelごとの組み合わせを使う
+    tstring interlace; // 同上
     bool unevenPitch = false; // GPU側の面ごとにpitchを変える
     RGY_SIMD simd = RGY_SIMD::SIMD_ALL;
     bool full = false; // 全解像度×全cropを回す
@@ -440,10 +447,10 @@ static bool parseOptions(const tstring& options, Options& prm) {
     return true;
 }
 
-// 420/422の面は偶数サイズのみ扱う。
-static bool sizeValid(const RGY_CSP csp, const Size& size) {
+// 420/422の面は偶数サイズのみ扱う。インタレの420は各フィールドの色差行が必要なので高さは4の倍数とする。
+static bool sizeValid(const RGY_CSP csp, const Size& size, const int interlace = 0) {
     const auto chroma = RGY_CSP_CHROMA_FORMAT[csp];
-    if (chroma == RGY_CHROMAFMT_YUV420) return (size.width & 1) == 0 && (size.height & 1) == 0;
+    if (chroma == RGY_CHROMAFMT_YUV420) return (size.width & 1) == 0 && size.height % (interlace ? 4 : 2) == 0;
     if (chroma == RGY_CHROMAFMT_YUV422) return (size.width & 1) == 0;
     return true;
 }
@@ -499,6 +506,38 @@ static bool makePitchUneven(const RGYOpenCLContext& cl, RGYCLFrame& frame) {
     return true;
 }
 
+// imageで比較できる形式。NV12/P010以外のUV interleaved形式は、copyFrameがimageの色差面を扱えないため対象外。
+static bool imageSupported(const RGY_CSP csp) {
+    if (isPacked(csp) || csp == RGY_CSP_YUY2 || csp == RGY_CSP_UYVY || csp == RGY_CSP_Y210 || csp == RGY_CSP_Y216) return false;
+    return !isSemiPlanar(csp) || csp == RGY_CSP_NV12 || csp == RGY_CSP_P010;
+}
+
+// bufferと同じ構成の正規化imageを作る(bufferとは別のメモリ)。
+// NV12/P010の色差面は、interop(D3D11/VAのsurface)と同じ「UVの2ch・幅半分」とする。
+static std::unique_ptr<RGYCLFrame> createImage(RGYOpenCLContext& cl, const RGYFrameInfo& buffer) {
+    RGYFrameInfo image = buffer;
+    image.mem_type = RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
+    for (int i = 0; i < RGY_MAX_PLANES; i++) image.ptr[i] = nullptr;
+    auto frame = std::make_unique<RGYCLFrame>(image, CL_MEM_READ_WRITE);
+    for (int i = 0; i < RGY_CSP_PLANES[buffer.csp]; i++) {
+        const auto plane = getPlane(&buffer, (RGY_PLANE)i);
+        const bool interleaved = i == 1 && isSemiPlanar(buffer.csp);
+        cl_mem mem = nullptr;
+        if (cl.createImageFromPlane(mem, nullptr, RGY_CSP_BIT_DEPTH[buffer.csp], interleaved ? CL_RG : CL_R, true, 0,
+            interleaved ? plane.width / 2 : plane.width, plane.height, CL_MEM_READ_WRITE) != RGY_ERR_NONE) {
+            return nullptr;
+        }
+        frame->frame.ptr[i] = (uint8_t *)mem;
+    }
+    return frame;
+}
+
+// bufferとimageの間のコピー。行幅はcopyFrameが扱う。
+static RGY_ERR copyDevFrame(RGYOpenCLContext& cl, RGYFrameInfo& dst, const RGYFrameInfo& src) {
+    const auto err = cl.copyFrame(&dst, &src);
+    return err != RGY_ERR_NONE ? err : err_cl_to_rgy(clFinish(cl.queue().get()));
+}
+
 class CropCspSelftest {
 public:
     CropCspSelftest(const Options& prm) : m_prm(prm), m_log(std::make_shared<RGYLog>(nullptr, RGY_LOG_WARN)),
@@ -521,7 +560,7 @@ public:
     }
 
     // 同一csp・crop無のH2D→D2Hが入力と一致することを確認し、転送経路の問題を比較結果から切り離す。
-    Result roundTrip(const RGY_CSP csp, const Size& size) {
+    Result roundTrip(const RGY_CSP csp, const Size& size, const bool image) {
         HostFrame input, output;
         tstring mes;
         Result result = Result::ERR;
@@ -532,14 +571,23 @@ public:
             auto dev = m_cl->createFrameBuffer(size.width, size.height, csp, RGY_CSP_BIT_DEPTH[csp]);
             RGY_ERR err = dev ? RGY_ERR_NONE : RGY_ERR_MEMORY_ALLOC;
             if (err == RGY_ERR_NONE) err = transferFrame(m_cl->queue(), dev->frame, input, true);
-            if (err == RGY_ERR_NONE) err = transferFrame(m_cl->queue(), dev->frame, output, false);
+            if (image && err == RGY_ERR_NONE) {
+                // buffer→image→別のbufferの経路が値を変えないことを確認する。
+                auto img = createImage(*m_cl, dev->frame);
+                auto back = m_cl->createFrameBuffer(size.width, size.height, csp, RGY_CSP_BIT_DEPTH[csp]);
+                err = img && back ? copyDevFrame(*m_cl, img->frame, dev->frame) : RGY_ERR_MEMORY_ALLOC;
+                if (err == RGY_ERR_NONE) err = copyDevFrame(*m_cl, back->frame, img->frame);
+                if (err == RGY_ERR_NONE) err = transferFrame(m_cl->queue(), back->frame, output, false);
+            } else if (err == RGY_ERR_NONE) {
+                err = transferFrame(m_cl->queue(), dev->frame, output, false);
+            }
             if (err != RGY_ERR_NONE) {
                 mes = strsprintf(_T(" %s"), get_err_mes(err));
             } else {
                 result = compareFrames(input, output, true, mes);
             }
         }
-        report(result, strsprintf(_T("往復 %s %dx%d"), RGY_CSP_NAMES[csp], size.width, size.height), mes);
+        report(result, strsprintf(_T("往復%s %s %dx%d"), image ? _T("(image)") : _T(""), RGY_CSP_NAMES[csp], size.width, size.height), mes);
         return result;
     }
 
@@ -547,10 +595,10 @@ public:
         tstring mes, overrunCpu, overrunGpu;
         const auto result = compareRun(c, mes, overrunCpu, overrunGpu);
         const auto& e = c.crop.e;
-        const auto name = strsprintf(_T("比較 %s -> %s %dx%d crop=%d:%d:%d:%d"), RGY_CSP_NAMES[c.from], RGY_CSP_NAMES[c.to],
-            c.size.width, c.size.height, e.left, e.up, e.right, e.bottom);
+        const auto name = strsprintf(_T("比較 %s -> %s %dx%d crop=%d:%d:%d:%d mem=%s interlace=%d"), RGY_CSP_NAMES[c.from], RGY_CSP_NAMES[c.to],
+            c.size.width, c.size.height, e.left, e.up, e.right, e.bottom, MEM_NAMES[(int)c.mem], c.interlace);
         // 網羅数が多いので、同じペア・同じ分類の詳細は最初の数件だけ表示する。
-        const int shown = m_shown[{ c.from, c.to, result }]++;
+        const int shown = m_shown[{ c.from, c.to, result, c.mem, c.interlace }]++;
         if (m_prm.verbose || shown < 3) {
             report(result, name, mes);
         }
@@ -605,6 +653,7 @@ private:
         if (m_dev && m_input.info.csp == csp && m_input.info.width == size.width && m_input.info.height == size.height) {
             return RGY_ERR_NONE;
         }
+        m_devImg.reset();
         m_dev.reset();
         if (!m_input.alloc(csp, size.width, size.height, 0xa5)) {
             mes = _T(" CPUメモリの確保に失敗");
@@ -627,7 +676,6 @@ private:
             mes = _T(" GPUバッファの確保に失敗");
             return RGY_ERR_MEMORY_ALLOC;
         }
-        dev->frame.picstruct = RGY_PICSTRUCT_FRAME;
         const auto err = transferFrame(m_cl->queue(), dev->frame, m_input, true);
         if (err != RGY_ERR_NONE) {
             mes = strsprintf(_T(" H2D: %s"), get_err_mes(err));
@@ -640,6 +688,12 @@ private:
     Result compareRun(const ConvCase& c, tstring& mes, tstring& overrunCpu, tstring& overrunGpu) {
         const auto conv = get_convert_csp_func(c.from, c.to, false, m_prm.simd);
         if (!conv || !conv->func[c.interlace]) return Result::UNSUP_CPU;
+
+        // imageはpacked形式に対応していない。
+        if ((imageInput(c.mem) && !imageSupported(c.from)) || (imageOutput(c.mem) && !imageSupported(c.to))) {
+            mes = _T(" imageで比較できない形式");
+            return Result::UNSUP_GPU;
+        }
 
         const int outWidth = c.size.width - c.crop.e.left - c.crop.e.right;
         const int outHeight = c.size.height - c.crop.e.up - c.crop.e.bottom;
@@ -694,10 +748,32 @@ private:
             return Result::ERR;
         }
 
+        if (imageInput(c.mem) && !m_devImg) {
+            auto image = createImage(*m_cl, m_dev->frame);
+            if (!image || copyDevFrame(*m_cl, image->frame, m_dev->frame) != RGY_ERR_NONE) {
+                mes = _T(" 入力imageの作成に失敗");
+                return Result::ERR;
+            }
+            m_devImg = std::move(image);
+        }
+        RGYFrameInfo& srcFrame = imageInput(c.mem) ? m_devImg->frame : m_dev->frame;
+        srcFrame.picstruct = c.interlace ? RGY_PICSTRUCT_FRAME_TFF : RGY_PICSTRUCT_FRAME;
+        std::unique_ptr<RGYCLFrame> dstImage;
+        if (imageOutput(c.mem)) {
+            dstImage = createImage(*m_cl, dstCheck->frame);
+            // 書き残しを検出できるよう、番兵で埋めたbufferの内容を写しておく。
+            if (!dstImage || copyDevFrame(*m_cl, dstImage->frame, dstCheck->frame) != RGY_ERR_NONE) {
+                mes = _T(" 出力imageの作成に失敗");
+                return Result::ERR;
+            }
+        }
+        RGYFrameInfo *dstFrame = dstImage ? &dstImage->frame : &dstCheck->frame;
+
         RGYFilterCspCrop filter(m_cl);
         auto param = std::make_shared<RGYFilterParamCrop>();
-        param->frameIn = m_dev->frame;
-        param->frameOut = m_dev->frame;
+        param->frameIn = srcFrame;
+        param->frameOut = srcFrame;
+        param->frameOut.mem_type = dstFrame->mem_type;
         param->frameOut.csp = c.to;
         param->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[c.to];
         param->crop = c.crop;
@@ -708,9 +784,9 @@ private:
             return errorResult(err, true);
         }
         // 範囲外への書き込みを調べるため、フィルタ内部のバッファではなく番兵付きのバッファへ出力させる。
-        RGYFrameInfo *outputs[1] = { &dstCheck->frame };
+        RGYFrameInfo *outputs[1] = { dstFrame };
         int outputNum = 0;
-        err = filter.filter(&m_dev->frame, outputs, &outputNum, m_cl->queue());
+        err = filter.filter(&srcFrame, outputs, &outputNum, m_cl->queue());
         if (err != RGY_ERR_NONE) {
             m_cl->queue().finish(); // 途中まで投入されたカーネルの完了を待ってからバッファを解放する
             mes = strsprintf(_T(" filter: %s"), get_err_mes(err));
@@ -720,9 +796,14 @@ private:
             mes = _T(" フィルタの出力仕様が想定と異なる");
             return Result::ERR;
         }
-        err = transferFrame(m_cl->queue(), *outputs[0], gpuOut, false);
+        if (dstImage) {
+            err = copyDevFrame(*m_cl, dstCheck->frame, dstImage->frame);
+            if (err == RGY_ERR_NONE) err = transferFrame(m_cl->queue(), dstCheck->frame, gpuOut, false);
+        } else {
+            err = transferFrame(m_cl->queue(), *outputs[0], gpuOut, false);
+        }
         bool guardOk = true;
-        if (err == RGY_ERR_NONE) err = checkGpuGuard(m_cl->queue(), *outputs[0], guardOk, overrunGpu);
+        if (err == RGY_ERR_NONE) err = checkGpuGuard(m_cl->queue(), dstCheck->frame, guardOk, overrunGpu);
         if (err != RGY_ERR_NONE) {
             mes = strsprintf(_T(" D2H: %s"), get_err_mes(err));
             return Result::ERR;
@@ -742,7 +823,8 @@ private:
     std::shared_ptr<RGYOpenCLContext> m_cl;
     HostFrame m_input;                 // 直前のケースの入力
     std::unique_ptr<RGYCLFrame> m_dev; // m_inputを転送済みのGPUバッファ(m_clより先に解放されるよう後に宣言する)
-    std::map<std::tuple<RGY_CSP, RGY_CSP, Result>, int> m_shown;
+    std::unique_ptr<RGYCLFrame> m_devImg; // m_devと同じ内容のimage(必要になったときに作る)
+    std::map<std::tuple<RGY_CSP, RGY_CSP, Result, MemMode, int>, int> m_shown;
     std::map<std::tuple<RGY_CSP, RGY_CSP, int>, int> m_shownOverrun;
     int m_overrunCpu = 0;
     int m_overrunGpu = 0;
@@ -825,14 +907,61 @@ static bool isMajorPair(const RGY_CSP from, const RGY_CSP to) {
             || (RGY_CSP_CHROMA_FORMAT[to] == RGY_CHROMAFMT_YUV444 && !isPacked(to)));
 }
 
+// インタレで追加するサイズとcrop。420は高さと上下のcropが4の倍数のものしか使えないため。
+static const std::vector<Size>& interlaceSizes() {
+    static const std::vector<Size> sizes = { { 130, 68 }, { 34, 20 }, { 18, 8 } };
+    return sizes;
+}
+
+static const std::vector<sInputCrop>& interlaceCrops() {
+    static const std::vector<sInputCrop> crops = { makeCrop(2, 4, 2, 4), makeCrop(0, 4, 0, 8), makeCrop(6, 4, 10, 0) };
+    return crops;
+}
+
+// 実行する条件の組。interlaceとmemごとに解像度とcropの組を持つ。
+struct Pass {
+    int interlace;
+    MemMode mem;
+    std::vector<Shape> shapes;
+};
+
+static std::vector<Shape> fullShapes(const int interlace) {
+    auto sizes = allSizes();
+    auto crops = allCrops();
+    if (interlace) {
+        sizes.insert(sizes.end(), interlaceSizes().begin(), interlaceSizes().end());
+        crops.insert(crops.end(), interlaceCrops().begin(), interlaceCrops().end());
+    }
+    std::vector<Shape> shapes;
+    for (const auto& size : sizes) {
+        for (const auto& crop : crops) shapes.push_back({ size, crop });
+    }
+    return shapes;
+}
+
+// 既定で回す条件。buffer・progressiveを中心に、インタレとimageは小さい解像度の部分集合にする。
+static std::vector<Shape> defaultShapes(const int interlace, const MemMode mem) {
+    const bool image = mem != MemMode::BUF_BUF;
+    if (!interlace && !image) return defaultShapes();
+    const auto none = makeCrop(0, 0, 0, 0);
+    if (interlace && !image) {
+        std::vector<Shape> shapes = { { { 1920, 1080 }, none }, { { 6, 4 }, none }, { { 34, 20 }, none }, { { 34, 20 }, makeCrop(2, 4, 2, 4) } };
+        for (const auto& crop : interlaceCrops()) shapes.push_back({ { 130, 68 }, crop });
+        shapes.push_back({ { 130, 68 }, none });
+        shapes.push_back({ { 130, 68 }, makeCrop(1, 1, 1, 1) });
+        return shapes;
+    }
+    if (interlace) {
+        return { { { 130, 68 }, none }, { { 130, 68 }, makeCrop(2, 4, 2, 4) } };
+    }
+    return { { { 1920, 1080 }, none }, { { 130, 66 }, none }, { { 130, 66 }, makeCrop(2, 2, 2, 2) },
+        { { 130, 66 }, makeCrop(6, 2, 10, 2) }, { { 130, 66 }, makeCrop(1, 1, 1, 1) } };
+}
+
 static int run(const tstring& options) {
     const auto startTime = std::chrono::steady_clock::now();
     Options prm;
     if (!parseOptions(options, prm)) return -1;
-    if (prm.mem != _T("buffer") || prm.interlace != _T("0")) {
-        _ftprintf(stderr, _T("mem=image/all、interlace=1/allは未実装です。\n"));
-        return -1;
-    }
 
     // GPUの入力になりうる形式(F32を除く)。
     static const RGY_CSP gpuCsps[] = {
@@ -854,42 +983,60 @@ static int run(const tstring& options) {
             pairs.push_back(pair);
         }
     }
-    // 解像度とcropの組。size/cropを指定した場合は、指定しない側をlevelの一覧すべてと組み合わせる。
-    std::vector<Shape> shapes;
-    if (prm.size.width > 0 || prm.useCrop) {
-        std::vector<Size> sizes = { prm.size };
-        if (prm.size.width == 0) {
-            sizes = allSizes();
-            if (!prm.full) sizes = { { 1920, 1080 }, { 1918, 1078 }, { 130, 66 }, { 34, 18 }, { 129, 65 }, { 2, 2 }, { 6, 4 }, { 1, 1 }, { 3, 5 } };
+    // size/cropを指定した場合は、指定しない側を一覧すべてと組み合わせる。mem/interlaceの指定は組を絞る。
+    std::vector<Pass> passes;
+    for (int interlace = 0; interlace < 2; interlace++) {
+        if (!prm.interlace.empty() && prm.interlace != _T("all") && prm.interlace != (interlace ? _T("1") : _T("0"))) continue;
+        for (int imem = 0; imem < (int)MemMode::COUNT; imem++) {
+            const auto mem = (MemMode)imem;
+            if (!prm.mem.empty() && prm.mem != _T("all") && (prm.mem == _T("image")) != (mem != MemMode::BUF_BUF)) continue;
+            Pass pass = { interlace, mem, {} };
+            if (prm.size.width > 0 || prm.useCrop) {
+                std::vector<Size> sizes = { prm.size };
+                if (prm.size.width == 0) {
+                    sizes = allSizes();
+                    if (interlace) sizes.insert(sizes.end(), interlaceSizes().begin(), interlaceSizes().end());
+                    if (!prm.full) sizes = { { 1920, 1080 }, { 1918, 1078 }, { 130, 66 }, { 130, 68 }, { 34, 18 }, { 34, 20 }, { 129, 65 }, { 2, 2 }, { 6, 4 }, { 1, 1 }, { 3, 5 } };
+                }
+                auto crops = prm.useCrop ? std::vector<sInputCrop>{ prm.crop } : allCrops();
+                if (interlace && !prm.useCrop) crops.insert(crops.end(), interlaceCrops().begin(), interlaceCrops().end());
+                for (const auto& size : sizes) {
+                    for (const auto& crop : crops) pass.shapes.push_back({ size, crop });
+                }
+            } else {
+                pass.shapes = prm.full ? fullShapes(interlace) : defaultShapes(interlace, mem);
+            }
+            passes.push_back(std::move(pass));
         }
-        const auto crops = prm.useCrop ? std::vector<sInputCrop>{ prm.crop } : allCrops();
-        for (const auto& size : sizes) {
-            for (const auto& crop : crops) shapes.push_back({ size, crop });
-        }
-    } else if (prm.full) {
-        for (const auto& size : allSizes()) {
-            for (const auto& crop : allCrops()) shapes.push_back({ size, crop });
-        }
-    } else {
-        shapes = defaultShapes();
     }
-    std::vector<Shape> shapes4K; // 主要ペアだけで回す
+    std::vector<Shape> shapes4K; // 主要ペアのbufferだけで回す
     if (prm.full && prm.size.width == 0 && !prm.useCrop) {
         for (const auto& crop : { makeCrop(0, 0, 0, 0), makeCrop(2, 2, 2, 2), makeCrop(232, 0, 232, 0) }) {
             shapes4K.push_back({ { 3840, 2160 }, crop });
         }
+        for (auto& pass : passes) {
+            if (pass.mem == MemMode::BUF_BUF) pass.shapes.insert(pass.shapes.end(), shapes4K.begin(), shapes4K.end());
+        }
     }
 
-    std::vector<std::pair<RGY_CSP, Size>> roundTrips;
+    // 往復検査は(形式,解像度,image経路か)ごとに1回行う。
+    struct RoundTrip {
+        RGY_CSP csp;
+        Size size;
+        bool image;
+    };
+    std::vector<RoundTrip> roundTrips;
     for (const auto csp : gpuCsps) {
         // from/to指定時は、指定された形式の往復だけを行う。
         if ((prm.from != RGY_CSP_NA || prm.to != RGY_CSP_NA) && csp != prm.from && csp != prm.to) continue;
-        for (const auto *list : { &shapes, &shapes4K }) {
-            for (const auto& shape : *list) {
+        for (const auto& pass : passes) {
+            const bool image = pass.mem != MemMode::BUF_BUF;
+            if (image && !imageSupported(csp)) continue;
+            for (const auto& shape : pass.shapes) {
                 const auto& size = shape.size;
                 const bool added = std::any_of(roundTrips.begin(), roundTrips.end(), [&](const auto& r) {
-                    return r.first == csp && r.second.width == size.width && r.second.height == size.height; });
-                if (!added && sizeValid(csp, size)) roundTrips.push_back({ csp, size });
+                    return r.csp == csp && r.image == image && r.size.width == size.width && r.size.height == size.height; });
+                if (!added && sizeValid(csp, size)) roundTrips.push_back({ csp, size, image });
             }
         }
     }
@@ -897,18 +1044,19 @@ static int run(const tstring& options) {
     int skipped = 0; // CPU側の仕様外のcropで比較しなかった件数
     for (const auto& pair : pairs) {
         if ((prm.from != RGY_CSP_NA && pair.first != prm.from) || (prm.to != RGY_CSP_NA && pair.second != prm.to)) continue;
-        for (const auto *list : { &shapes, &shapes4K }) {
-            if (list == &shapes4K && !isMajorPair(pair.first, pair.second)) continue;
-            for (const auto& shape : *list) {
+        for (const auto& pass : passes) {
+            for (const auto& shape : pass.shapes) {
                 const auto& size = shape.size;
                 const auto& crop = shape.crop;
+                if (size.width == 3840 && !isMajorPair(pair.first, pair.second) && prm.size.width == 0) continue;
                 const Size out = { size.width - crop.e.left - crop.e.right, size.height - crop.e.up - crop.e.bottom };
-                if (out.width <= 0 || out.height <= 0 || !sizeValid(pair.first, size) || !sizeValid(pair.second, out)) continue;
-                if (!isCropSupportedByCpu(pair.first, crop, 0)) {
+                if (out.width <= 0 || out.height <= 0
+                    || !sizeValid(pair.first, size, pass.interlace) || !sizeValid(pair.second, out, pass.interlace)) continue;
+                if (!isCropSupportedByCpu(pair.first, crop, pass.interlace)) {
                     skipped++;
                     continue;
                 }
-                cases.push_back({ pair.first, pair.second, size, crop, 0 });
+                cases.push_back({ pair.first, pair.second, size, crop, pass.interlace, pass.mem });
             }
         }
     }
@@ -930,47 +1078,68 @@ static int run(const tstring& options) {
 
     Counts roundCounts = {};
     for (const auto& r : roundTrips) {
-        roundCounts[(int)test.roundTrip(r.first, r.second)]++;
+        roundCounts[(int)test.roundTrip(r.csp, r.size, r.image)]++;
     }
     _ftprintf(stderr, _T("往復検査 %d件:%s\n"), (int)roundTrips.size(), countsStr(roundCounts).c_str());
 
+    // 集計は(mem, interlace)の組ごとに行う。
+    using Group = std::pair<int, int>; // (interlace, mem)
     Counts total = {};
-    std::map<std::pair<RGY_CSP, RGY_CSP>, Counts> pairCounts;
+    std::map<Group, Counts> groupCounts;
+    std::map<Group, std::map<std::pair<RGY_CSP, RGY_CSP>, Counts>> pairCounts;
+    std::vector<std::pair<RGY_CSP, RGY_CSP>> comparedPairs;
     std::map<tstring, int> failedSizes, failedCrops; // 不一致の解像度・crop別の件数
     for (const auto& c : cases) {
         const int result = (int)test.compare(c);
+        const Group group = { c.interlace, (int)c.mem };
+        const auto pair = std::make_pair(c.from, c.to);
         total[result]++;
-        pairCounts[{ c.from, c.to }][result]++;
+        groupCounts[group][result]++;
+        pairCounts[group][pair][result]++;
+        if (std::find(comparedPairs.begin(), comparedPairs.end(), pair) == comparedPairs.end()) comparedPairs.push_back(pair);
         if (result >= (int)Result::PADBIT) {
             failedSizes[strsprintf(_T("%dx%d"), c.size.width, c.size.height)]++;
             failedCrops[strsprintf(_T("%d:%d:%d:%d"), c.crop.e.left, c.crop.e.up, c.crop.e.right, c.crop.e.bottom)]++;
         }
     }
-    for (const auto& pair : pairs) {
-        const auto it = pairCounts.find(pair);
-        if (it == pairCounts.end()) continue;
-        tstring str;
-        for (int i = 0; i < (int)Result::COUNT; i++) {
-            if (it->second[i]) str += strsprintf(_T(" %s=%d"), RESULT_NAMES[i], it->second[i]);
-        }
-        _ftprintf(stderr, _T("  %s -> %s buffer interlace=0:%s\n"), RGY_CSP_NAMES[pair.first], RGY_CSP_NAMES[pair.second], str.c_str());
-    }
-    // 各ペアは最も重い分類に1回だけ載せる。
-    for (int i = 0; i < (int)Result::COUNT; i++) {
-        tstring str;
-        int count = 0;
+    for (const auto& [group, counts] : groupCounts) {
+        const auto label = strsprintf(_T("mem=%s interlace=%d"), MEM_NAMES[group.second], group.first);
+        const auto& byPair = pairCounts[group];
+        // 不一致のあるペアは内訳を表示する。
         for (const auto& pair : pairs) {
-            const auto it = pairCounts.find(pair);
-            if (it == pairCounts.end()) continue;
-            int worst = 0;
-            for (int j = 0; j < (int)Result::COUNT; j++) {
-                if (it->second[j]) worst = j;
+            const auto it = byPair.find(pair);
+            if (it == byPair.end()) continue;
+            tstring str;
+            bool failedPair = false;
+            for (int i = 0; i < (int)Result::COUNT; i++) {
+                if (!it->second[i]) continue;
+                str += strsprintf(_T(" %s=%d"), RESULT_NAMES[i], it->second[i]);
+                failedPair |= i >= (int)Result::PADBIT;
             }
-            if (worst != i) continue;
-            str += strsprintf(_T(" %s>%s"), RGY_CSP_NAMES[pair.first], RGY_CSP_NAMES[pair.second]);
-            count++;
+            if (failedPair || prm.verbose) {
+                _ftprintf(stderr, _T("  %s -> %s %s:%s\n"), RGY_CSP_NAMES[pair.first], RGY_CSP_NAMES[pair.second], label.c_str(), str.c_str());
+            }
         }
-        _ftprintf(stderr, _T("%sのペア(%d):%s\n"), RESULT_NAMES[i], count, str.c_str());
+        // 各ペアは最も重い分類に1回だけ載せる。
+        for (int i = 0; i < (int)Result::COUNT; i++) {
+            tstring str;
+            int count = 0;
+            for (const auto& pair : pairs) {
+                const auto it = byPair.find(pair);
+                if (it == byPair.end()) continue;
+                int worst = 0;
+                for (int j = 0; j < (int)Result::COUNT; j++) {
+                    if (it->second[j]) worst = j;
+                }
+                if (worst != i) continue;
+                str += strsprintf(_T(" %s>%s"), RGY_CSP_NAMES[pair.first], RGY_CSP_NAMES[pair.second]);
+                count++;
+            }
+            if (i >= (int)Result::PADBIT && count) {
+                _ftprintf(stderr, _T("%s %sのペア(%d):%s\n"), label.c_str(), RESULT_NAMES[i], count, str.c_str());
+            }
+        }
+        _ftprintf(stderr, _T("%s 集計:%s\n"), label.c_str(), countsStr(counts).c_str());
     }
     for (const auto& [label, counts] : { std::make_pair(_T("解像度"), &failedSizes), std::make_pair(_T("crop"), &failedCrops) }) {
         if (counts->empty()) continue;
@@ -978,7 +1147,7 @@ static int run(const tstring& options) {
         for (const auto& [key, count] : *counts) str += strsprintf(_T(" %s=%d"), key.c_str(), count);
         _ftprintf(stderr, _T("不一致の%s別:%s\n"), label, str.c_str());
     }
-    _ftprintf(stderr, _T("CPU/GPU比較 %dペア %d件:%s\n"), (int)pairCounts.size(), (int)cases.size(), countsStr(total).c_str());
+    _ftprintf(stderr, _T("CPU/GPU比較 %dペア %d件:%s\n"), (int)comparedPairs.size(), (int)cases.size(), countsStr(total).c_str());
     _ftprintf(stderr, _T("範囲外書き込み: CPU=%d件 GPU=%d件\n"), test.overrunCpu(), test.overrunGpu());
 
     const auto failed = [](const Counts& counts) {
