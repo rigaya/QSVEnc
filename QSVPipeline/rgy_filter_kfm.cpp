@@ -8144,7 +8144,6 @@ RGY_ERR RGYFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFrameI
         workWaitEvents.push_back(m_switchFlagWorkEvent);
     }
 
-    RGYOpenCLEvent combeEvent;
     RGYWorkSize flagLocal(32, 8);
     RGYWorkSize combeGlobal(std::max(combeWidth, combeCWidth), std::max(combeHeight, combeCHeight));
     RGYWorkSize flagGlobal(switchY.width, switchY.height);
@@ -8164,116 +8163,6 @@ RGY_ERR RGYFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFrameI
         return dumpStageFrame(stage, pSwitchFlagFrame, maskDumpFrameIndex, queue, { copyEvent });
     };
 
-    auto sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_combe_min").config(queue, flagLocal, combeGlobal, workWaitEvents, &combeEvent).launch(
-        (cl_mem)m_switchFlagWork[0]->mem(), combeYPitch,
-        (cl_mem)m_switchFlagWork[1]->mem(), combeCPitch,
-        (cl_mem)(superPrevY.ptr[0]), (cl_mem)(superY.ptr[0]), (cl_mem)(superNextY.ptr[0]), superYPitch,
-        (cl_mem)(superPrevUV.ptr[0] ? superPrevUV.ptr[0] : superPrevY.ptr[0]),
-        (cl_mem)(superUV.ptr[0] ? superUV.ptr[0] : superY.ptr[0]),
-        (cl_mem)(superNextUV.ptr[0] ? superNextUV.ptr[0] : superNextY.ptr[0]), superUVPitch,
-        (cl_mem)(superPrevV.ptr[0] ? superPrevV.ptr[0] : superPrevY.ptr[0]),
-        (cl_mem)(superV.ptr[0] ? superV.ptr[0] : superY.ptr[0]),
-        (cl_mem)(superNextV.ptr[0] ? superNextV.ptr[0] : superNextY.ptr[0]),
-        superVPitch,
-        combeWidth, combeHeight,
-        combeCWidth, combeCHeight,
-        superUV.ptr[0] ? 1 : 0,
-        superInterleavedUV ? 1 : 0);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_combe_min: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-
-    RGYOpenCLEvent fromCombeEvent;
-    sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_from_combe_min").config(queue, flagLocal, flagGlobal, { combeEvent }, &fromCombeEvent).launch(
-        (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
-        (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
-        (cl_mem)m_switchFlagWork[0]->mem(), combeYPitch,
-        (cl_mem)m_switchFlagWork[1]->mem(), combeCPitch,
-        switchY.width, switchY.height,
-        innerWidth, innerHeight,
-        combeWidth, combeHeight,
-        combeCWidth, combeCHeight);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_from_combe_min: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-from-combe-y", m_switchFlagWork[2], switchY.width, switchY.height, flagPitch, fromCombeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-from-combe-c", m_switchFlagWork[3], switchY.width, switchY.height, flagPitch, fromCombeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-
-    // 同一サイズの輝度・色差をまとめて平滑化し、段間の依存関係だけを残す。
-    RGYOpenCLEvent boxEvent = fromCombeEvent;
-    for (int pass = 0; pass < 2; pass++) {
-        const int dst = pass * 2, src = 2 - dst;
-        RGYOpenCLEvent done;
-        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_box3x3_min")
-            .config(queue, flagLocal, RGYWorkSize(switchY.width, switchY.height, 2), { boxEvent }, &done).launch(
-                m_switchFlagWork[dst]->mem(), m_switchFlagWork[dst + 1]->mem(),
-                m_switchFlagWork[src]->mem(), m_switchFlagWork[src + 1]->mem(),
-                flagPitch, switchY.width, switchY.height, innerWidth, innerHeight);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("KFMの切替フラグの平滑化に失敗しました(段%d): %s。\n"), pass + 1, get_err_mes(sts));
-            return sts;
-        }
-        boxEvent = done;
-        sts = dumpSwitchWorkFrame(pass == 0 ? "switch-box1-y" : "switch-box2-y", m_switchFlagWork[dst], switchY.width, switchY.height, flagPitch, boxEvent);
-        if (sts != RGY_ERR_NONE) return sts;
-        sts = dumpSwitchWorkFrame(pass == 0 ? "switch-box1-c" : "switch-box2-c", m_switchFlagWork[dst + 1], switchY.width, switchY.height, flagPitch, boxEvent);
-        if (sts != RGY_ERR_NONE) return sts;
-    }
-
-    RGYOpenCLEvent switchEvent;
-    if (kfmUseFusedSwitchFlagBinaryExtend()) {
-        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_binary_extend_hv_min").config(queue, flagLocal, flagGlobal, { boxEvent }, &switchEvent).launch(
-            (cl_mem)switchY.ptr[0], switchY.pitch[0],
-            (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
-            (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
-            switchY.width, switchY.height,
-            innerWidth, innerHeight,
-            KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_binary_extend_hv_min: %s.\n"), get_err_mes(sts));
-            return sts;
-        }
-    } else {
-        RGYOpenCLEvent binaryEvent;
-        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_binary_min").config(queue, flagLocal, flagGlobal, { boxEvent }, &binaryEvent).launch(
-            (cl_mem)switchY.ptr[0], switchY.pitch[0],
-            (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
-            (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
-            switchY.width, switchY.height,
-            innerWidth, innerHeight,
-            KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_binary_min: %s.\n"), get_err_mes(sts));
-            return sts;
-        }
-        RGYOpenCLEvent extendHEvent;
-        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_extend_h_min").config(queue, flagLocal, flagGlobal, { binaryEvent }, &extendHEvent).launch(
-            (cl_mem)m_switchFlagWork[0]->mem(), flagPitch,
-            (cl_mem)switchY.ptr[0], switchY.pitch[0],
-            innerWidth, innerHeight, 4, 2);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_extend_h_min: %s.\n"), get_err_mes(sts));
-            return sts;
-        }
-        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_extend_v_min").config(queue, flagLocal, flagGlobal, { extendHEvent }, &switchEvent).launch(
-            (cl_mem)switchY.ptr[0], switchY.pitch[0],
-            (cl_mem)m_switchFlagWork[0]->mem(), flagPitch,
-            innerWidth, innerHeight, 4, 2);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_extend_v_min: %s.\n"), get_err_mes(sts));
-            return sts;
-        }
-    }
-    m_switchFlagWorkEvent = switchEvent;
-
     RGYCLBuf *countBuf = (containsCombeReadback && containsCombeReadback->countBuf)
         ? containsCombeReadback->countBuf : nullptr;
     RGYOpenCLEvent *countUnmapEvent = (containsCombeReadback && containsCombeReadback->unmapEvent)
@@ -8288,36 +8177,207 @@ RGY_ERR RGYFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFrameI
         }
         countBuf = m_containsCombeCount.get();
     }
-    RGYOpenCLEvent initEvent;
-    std::vector<RGYOpenCLEvent> containsCombeInitWaitEvents;
-    if ((*countUnmapEvent)() != nullptr) {
-        containsCombeInitWaitEvents.push_back(*countUnmapEvent);
-    }
-    sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_contains_combe_init").config(queue, RGYWorkSize(1), RGYWorkSize(1), containsCombeInitWaitEvents, &initEvent).launch(
-        (cl_mem)countBuf->mem());
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_init: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
 
+    const auto prmMask = std::dynamic_pointer_cast<RGYFilterParamKfm>(m_param);
+    const bool useFusedMaskPipeline = kfmUseFusedSwitchFlagBinaryExtend()
+        && !stageDumpRequested(maskDumpFrameIndex)
+        && RGY_CSP_BIT_DEPTH[pSwitchFlagFrame->csp] <= 8;
+    const bool needContainsCombeMark = stageDumpRequested(maskDumpFrameIndex)
+        || (prmMask && prmMask->kfm.debugStage == VppKfmDebugStage::ContainsCombe);
+
+    RGYOpenCLEvent switchEvent;
     RGYOpenCLEvent countEvent;
-    sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_contains_combe_count").config(queue, RGYWorkSize(32, 8), RGYWorkSize(switchY.width, switchY.height), { switchEvent, initEvent }, &countEvent).launch(
-        (cl_mem)switchY.ptr[0], switchY.pitch[0],
-        (cl_mem)countBuf->mem(),
-        switchY.width, switchY.height, 128);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_count: %s.\n"), get_err_mes(sts));
-        return sts;
+    RGY_ERR sts = RGY_ERR_NONE;
+    if (useFusedMaskPipeline) {
+        // combe_min + from_combe_min + init と box3x3(x2) + binary_extend + count を2カーネルへ融合する。
+        auto fusedWaitEvents = workWaitEvents;
+        if ((*countUnmapEvent)() != nullptr) {
+            fusedWaitEvents.push_back(*countUnmapEvent);
+        }
+        RGYOpenCLEvent fromSuperEvent;
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_from_super_min")
+            .config(queue, flagLocal, flagGlobal, fusedWaitEvents, &fromSuperEvent).launch(
+                (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
+                (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
+                (cl_mem)countBuf->mem(),
+                (cl_mem)(superPrevY.ptr[0]), (cl_mem)(superY.ptr[0]), (cl_mem)(superNextY.ptr[0]), superYPitch,
+                (cl_mem)(superPrevUV.ptr[0] ? superPrevUV.ptr[0] : superPrevY.ptr[0]),
+                (cl_mem)(superUV.ptr[0] ? superUV.ptr[0] : superY.ptr[0]),
+                (cl_mem)(superNextUV.ptr[0] ? superNextUV.ptr[0] : superNextY.ptr[0]), superUVPitch,
+                (cl_mem)(superPrevV.ptr[0] ? superPrevV.ptr[0] : superPrevY.ptr[0]),
+                (cl_mem)(superV.ptr[0] ? superV.ptr[0] : superY.ptr[0]),
+                (cl_mem)(superNextV.ptr[0] ? superNextV.ptr[0] : superNextY.ptr[0]), superVPitch,
+                switchY.width, switchY.height,
+                innerWidth, innerHeight,
+                combeWidth, combeHeight,
+                combeCWidth, combeCHeight,
+                superUV.ptr[0] ? 1 : 0,
+                superInterleavedUV ? 1 : 0);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_from_super_min: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+        const RGYWorkSize fusedLocal(16, 16);
+        const RGYWorkSize fusedGlobal(divCeil(switchY.width, 10) * 16, divCeil(switchY.height, 10) * 16);
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_box2_binary_extend_count_min")
+            .config(queue, fusedLocal, fusedGlobal, { fromSuperEvent }, &countEvent).launch(
+                (cl_mem)switchY.ptr[0], switchY.pitch[0],
+                (cl_mem)countBuf->mem(),
+                (cl_mem)m_switchFlagWork[2]->mem(),
+                (cl_mem)m_switchFlagWork[3]->mem(),
+                flagPitch,
+                switchY.width, switchY.height,
+                innerWidth, innerHeight,
+                KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_box2_binary_extend_count_min: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+        switchEvent = countEvent;
+        m_switchFlagWorkEvent = countEvent;
+    } else {
+        RGYOpenCLEvent combeEvent;
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_combe_min").config(queue, flagLocal, combeGlobal, workWaitEvents, &combeEvent).launch(
+            (cl_mem)m_switchFlagWork[0]->mem(), combeYPitch,
+            (cl_mem)m_switchFlagWork[1]->mem(), combeCPitch,
+            (cl_mem)(superPrevY.ptr[0]), (cl_mem)(superY.ptr[0]), (cl_mem)(superNextY.ptr[0]), superYPitch,
+            (cl_mem)(superPrevUV.ptr[0] ? superPrevUV.ptr[0] : superPrevY.ptr[0]),
+            (cl_mem)(superUV.ptr[0] ? superUV.ptr[0] : superY.ptr[0]),
+            (cl_mem)(superNextUV.ptr[0] ? superNextUV.ptr[0] : superNextY.ptr[0]), superUVPitch,
+            (cl_mem)(superPrevV.ptr[0] ? superPrevV.ptr[0] : superPrevY.ptr[0]),
+            (cl_mem)(superV.ptr[0] ? superV.ptr[0] : superY.ptr[0]),
+            (cl_mem)(superNextV.ptr[0] ? superNextV.ptr[0] : superNextY.ptr[0]),
+            superVPitch,
+            combeWidth, combeHeight,
+            combeCWidth, combeCHeight,
+            superUV.ptr[0] ? 1 : 0,
+            superInterleavedUV ? 1 : 0);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_combe_min: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+
+        RGYOpenCLEvent fromCombeEvent;
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_from_combe_min").config(queue, flagLocal, flagGlobal, { combeEvent }, &fromCombeEvent).launch(
+            (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
+            (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
+            (cl_mem)m_switchFlagWork[0]->mem(), combeYPitch,
+            (cl_mem)m_switchFlagWork[1]->mem(), combeCPitch,
+            switchY.width, switchY.height,
+            innerWidth, innerHeight,
+            combeWidth, combeHeight,
+            combeCWidth, combeCHeight);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_from_combe_min: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+        sts = dumpSwitchWorkFrame("switch-from-combe-y", m_switchFlagWork[2], switchY.width, switchY.height, flagPitch, fromCombeEvent);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        sts = dumpSwitchWorkFrame("switch-from-combe-c", m_switchFlagWork[3], switchY.width, switchY.height, flagPitch, fromCombeEvent);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+
+        // 同一サイズの輝度・色差をまとめて平滑化し、段間の依存関係だけを残す。
+        RGYOpenCLEvent boxEvent = fromCombeEvent;
+        for (int pass = 0; pass < 2; pass++) {
+            const int dst = pass * 2, src = 2 - dst;
+            RGYOpenCLEvent done;
+            sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_box3x3_min")
+                .config(queue, flagLocal, RGYWorkSize(switchY.width, switchY.height, 2), { boxEvent }, &done).launch(
+                    m_switchFlagWork[dst]->mem(), m_switchFlagWork[dst + 1]->mem(),
+                    m_switchFlagWork[src]->mem(), m_switchFlagWork[src + 1]->mem(),
+                    flagPitch, switchY.width, switchY.height, innerWidth, innerHeight);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("KFMの切替フラグの平滑化に失敗しました(段%d): %s。\n"), pass + 1, get_err_mes(sts));
+                return sts;
+            }
+            boxEvent = done;
+            sts = dumpSwitchWorkFrame(pass == 0 ? "switch-box1-y" : "switch-box2-y", m_switchFlagWork[dst], switchY.width, switchY.height, flagPitch, boxEvent);
+            if (sts != RGY_ERR_NONE) return sts;
+            sts = dumpSwitchWorkFrame(pass == 0 ? "switch-box1-c" : "switch-box2-c", m_switchFlagWork[dst + 1], switchY.width, switchY.height, flagPitch, boxEvent);
+            if (sts != RGY_ERR_NONE) return sts;
+        }
+
+        if (kfmUseFusedSwitchFlagBinaryExtend()) {
+            sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_binary_extend_hv_min").config(queue, flagLocal, flagGlobal, { boxEvent }, &switchEvent).launch(
+                (cl_mem)switchY.ptr[0], switchY.pitch[0],
+                (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
+                (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
+                switchY.width, switchY.height,
+                innerWidth, innerHeight,
+                KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_binary_extend_hv_min: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+        } else {
+            RGYOpenCLEvent binaryEvent;
+            sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_binary_min").config(queue, flagLocal, flagGlobal, { boxEvent }, &binaryEvent).launch(
+                (cl_mem)switchY.ptr[0], switchY.pitch[0],
+                (cl_mem)m_switchFlagWork[2]->mem(), flagPitch,
+                (cl_mem)m_switchFlagWork[3]->mem(), flagPitch,
+                switchY.width, switchY.height,
+                innerWidth, innerHeight,
+                KFM_SWITCH_FLAG_THRESH_Y, KFM_SWITCH_FLAG_THRESH_C);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_binary_min: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+            RGYOpenCLEvent extendHEvent;
+            sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_extend_h_min").config(queue, flagLocal, flagGlobal, { binaryEvent }, &extendHEvent).launch(
+                (cl_mem)m_switchFlagWork[0]->mem(), flagPitch,
+                (cl_mem)switchY.ptr[0], switchY.pitch[0],
+                innerWidth, innerHeight, 4, 2);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_extend_h_min: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+            sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_switch_flag_extend_v_min").config(queue, flagLocal, flagGlobal, { extendHEvent }, &switchEvent).launch(
+                (cl_mem)switchY.ptr[0], switchY.pitch[0],
+                (cl_mem)m_switchFlagWork[0]->mem(), flagPitch,
+                innerWidth, innerHeight, 4, 2);
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_extend_v_min: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+        }
+        m_switchFlagWorkEvent = switchEvent;
+
+        RGYOpenCLEvent initEvent;
+        std::vector<RGYOpenCLEvent> containsCombeInitWaitEvents;
+        if ((*countUnmapEvent)() != nullptr) {
+            containsCombeInitWaitEvents.push_back(*countUnmapEvent);
+        }
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_contains_combe_init").config(queue, RGYWorkSize(1), RGYWorkSize(1), containsCombeInitWaitEvents, &initEvent).launch(
+            (cl_mem)countBuf->mem());
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_init: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_contains_combe_count").config(queue, RGYWorkSize(32, 8), RGYWorkSize(switchY.width, switchY.height), { switchEvent, initEvent }, &countEvent).launch(
+            (cl_mem)switchY.ptr[0], switchY.pitch[0],
+            (cl_mem)countBuf->mem(),
+            switchY.width, switchY.height, 128);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_count: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
     }
 
-    const auto containsY = getPlane(pContainsCombeFrame, RGY_PLANE_Y);
-    RGYOpenCLEvent markEvent;
-    sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_contains_combe_mark").config(queue, RGYWorkSize(4, 1), RGYWorkSize(4, 1), { countEvent }, &markEvent).launch(
-        (cl_mem)containsY.ptr[0], containsY.pitch[0],
-        (cl_mem)countBuf->mem());
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_mark: %s.\n"), get_err_mes(sts));
-        return sts;
+    RGYOpenCLEvent markEvent = countEvent;
+    if (needContainsCombeMark) {
+        const auto containsY = getPlane(pContainsCombeFrame, RGY_PLANE_Y);
+        sts = m_programs[KFM_PROG_MASK].get()->kernel("kernel_kfm_contains_combe_mark").config(queue, RGYWorkSize(4, 1), RGYWorkSize(4, 1), { countEvent }, &markEvent).launch(
+            (cl_mem)containsY.ptr[0], containsY.pitch[0],
+            (cl_mem)countBuf->mem());
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_mark: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
     }
     auto cleanupContainsCombeReadback = [&]() {
         if (!containsCombeReadback) {

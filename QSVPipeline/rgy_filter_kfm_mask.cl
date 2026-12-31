@@ -514,6 +514,228 @@ __kernel void kernel_kfm_switch_flag_binary_extend_hv_min(
     dst[y * dstPitch + x] = (ymax >= thY || cmax >= thC) ? (uchar)128 : (uchar)0;
 }
 
+static inline int kfm_switch_combe_y_from_super(
+    const __global uchar *superPrevY,
+    const __global uchar *superY,
+    const __global uchar *superNextY,
+    const int superYPitch,
+    const int combeWidth,
+    const int combeHeight,
+    const int px,
+    const int py) {
+    if (px < 0 || py < 0 || px >= combeWidth || py >= combeHeight) {
+        return 0;
+    }
+    const int off = py * superYPitch + (px << 1);
+    return kfm_temporal_avg3((int)superPrevY[off], (int)superY[off], (int)superNextY[off]);
+}
+
+// combe_min + from_combe_min + contains_combe_init を1カーネルへ融合する。
+// 中間combeY/combeCへの書き出し・読み戻しと3回のカーネル起動を1起動へ統合する。
+__attribute__((reqd_work_group_size(32, 8, 1)))
+__kernel void kernel_kfm_switch_flag_from_super_min(
+    __global uchar *restrict dstY,
+    const int dstYPitch,
+    __global uchar *restrict dstC,
+    const int dstCPitch,
+    __global uint *restrict count,
+    const __global uchar *superPrevY,
+    const __global uchar *superY,
+    const __global uchar *superNextY,
+    const int superYPitch,
+    const __global uchar *superPrevUV,
+    const __global uchar *superUV,
+    const __global uchar *superNextUV,
+    const int superUVPitch,
+    const __global uchar *superPrevV,
+    const __global uchar *superV,
+    const __global uchar *superNextV,
+    const int superVPitch,
+    const int flagWidth,
+    const int flagHeight,
+    const int innerWidth,
+    const int innerHeight,
+    const int combeWidth,
+    const int combeHeight,
+    const int combeCWidth,
+    const int combeCHeight,
+    const int hasUV,
+    const int interleavedUV) {
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    if (x == 0 && y == 0 && count != 0) {
+        count[0] = 0u;
+    }
+    if (x >= flagWidth || y >= flagHeight) {
+        return;
+    }
+
+    const int ix = x - 4;
+    const int iy = y - 2;
+    if (x < 4 || y < 2 || x >= innerWidth + 4 || y >= innerHeight + 2 || ix == 0 || iy == 0) {
+        dstY[y * dstYPitch + x] = (uchar)0;
+        dstC[y * dstCPitch + x] = (uchar)0;
+        return;
+    }
+
+    // ix>=1, iy>=1 より cx0>=1, cy0>=1。max_extend_rbが参照する最大3x3点を1回ずつ計算して共有する。
+    const int cx0 = (ix << 1) - 1;
+    const int cx1 = ix << 1;
+    const int cy0 = (iy << 1) - 1;
+    const int cy1 = iy << 1;
+    const int px0 = cx0;
+    const int px1 = min(cx1, combeWidth - 1);
+    const int px2 = min(cx1 + 1, combeWidth - 1);
+    const int py0 = cy0;
+    const int py1 = min(cy1, combeHeight - 1);
+    const int py2 = min(cy1 + 1, combeHeight - 1);
+
+    const int v00 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py0);
+    const int v10 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py0);
+    const int v20 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py0);
+    const int v01 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py1);
+    const int v11 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py1);
+    const int v21 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py1);
+    const int v02 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py2);
+    const int v12 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py2);
+    const int v22 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py2);
+
+    const int m00 = (cx0 < combeWidth && cy0 < combeHeight) ? max(max(v00, v10), max(v01, v11)) : 0;
+    const int m10 = (cx1 < combeWidth && cy0 < combeHeight) ? max(max(v10, v20), max(v11, v21)) : 0;
+    const int m01 = (cx0 < combeWidth && cy1 < combeHeight) ? max(max(v01, v11), max(v02, v12)) : 0;
+    const int m11 = (cx1 < combeWidth && cy1 < combeHeight) ? max(max(v11, v21), max(v12, v22)) : 0;
+    dstY[y * dstYPitch + x] = (uchar)((m00 + m10 + m01 + m11 + 2) >> 2);
+
+    int cmax = 0;
+    if (hasUV && ix < combeCWidth && iy < combeCHeight) {
+        const int ux = interleavedUV ? (ix << 2) : (ix << 1);
+        const int vx = interleavedUV ? (ux + 1) : ux;
+        const int u = kfm_temporal_avg3(
+            (int)superPrevUV[iy * superUVPitch + ux],
+            (int)superUV[iy * superUVPitch + ux],
+            (int)superNextUV[iy * superUVPitch + ux]);
+        const int v = kfm_temporal_avg3(
+            (int)superPrevV[iy * superVPitch + vx],
+            (int)superV[iy * superVPitch + vx],
+            (int)superNextV[iy * superVPitch + vx]);
+        cmax = max(u, v);
+    }
+    dstC[y * dstCPitch + x] = (uchar)cmax;
+}
+
+// box3x3(pass1) + box3x3(pass2) + binary_extend_hv_min + contains_combe_count を1カーネルへ融合する。
+// 16x16 WGで出力10x10タイル(左/上halo 2, 右/下halo 3)を2KB SLM上で完結させ、
+// 4回のカーネル起動と中間バッファ往復・画素単位atomicを排除する。
+__attribute__((reqd_work_group_size(16, 16, 1)))
+__kernel void kernel_kfm_switch_flag_box2_binary_extend_count_min(
+    __global uchar *restrict dst,
+    const int dstPitch,
+    __global uint *restrict count,
+    const __global uchar *srcY,
+    const __global uchar *srcC,
+    const int srcPitch,
+    const int width,
+    const int height,
+    const int innerWidth,
+    const int innerHeight,
+    const int thY,
+    const int thC) {
+    __local uint tileY[16][16];
+    __local uint tileC[16][16];
+
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int gx = (int)get_group_id(0) * 10 + lx - 2;
+    const int gy = (int)get_group_id(1) * 10 + ly - 2;
+    const int inBounds = (gx >= 0 && gx < width && gy >= 0 && gy < height);
+    const int inInner = (gx >= 4 && gy >= 2 && gx < innerWidth + 4 && gy < innerHeight + 2);
+
+    tileY[ly][lx] = inBounds ? (uint)srcY[gy * srcPitch + gx] : 0u;
+    tileC[ly][lx] = inBounds ? (uint)srcC[gy * srcPitch + gx] : 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // pass 1: box3x3 (半径1、有効範囲 [1..14]x[1..14])
+    uint b1Y = 0u;
+    uint b1C = 0u;
+    if (lx >= 1 && lx <= 14 && ly >= 1 && ly <= 14 && inInner) {
+        const uint sy =
+            tileY[ly - 1][lx - 1] + tileY[ly - 1][lx] + tileY[ly - 1][lx + 1] +
+            tileY[ly    ][lx - 1] + tileY[ly    ][lx] + tileY[ly    ][lx + 1] +
+            tileY[ly + 1][lx - 1] + tileY[ly + 1][lx] + tileY[ly + 1][lx + 1];
+        const uint sc =
+            tileC[ly - 1][lx - 1] + tileC[ly - 1][lx] + tileC[ly - 1][lx + 1] +
+            tileC[ly    ][lx - 1] + tileC[ly    ][lx] + tileC[ly    ][lx + 1] +
+            tileC[ly + 1][lx - 1] + tileC[ly + 1][lx] + tileC[ly + 1][lx + 1];
+        b1Y = min(sy >> 2, 255u);
+        b1C = min(sc >> 2, 255u);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    tileY[ly][lx] = b1Y;
+    tileC[ly][lx] = b1C;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // pass 2: box3x3 (半径1、有効範囲 [2..13]x[2..13])
+    uint b2Y = 0u;
+    uint b2C = 0u;
+    if (lx >= 2 && lx <= 13 && ly >= 2 && ly <= 13 && inInner) {
+        const uint sy =
+            tileY[ly - 1][lx - 1] + tileY[ly - 1][lx] + tileY[ly - 1][lx + 1] +
+            tileY[ly    ][lx - 1] + tileY[ly    ][lx] + tileY[ly    ][lx + 1] +
+            tileY[ly + 1][lx - 1] + tileY[ly + 1][lx] + tileY[ly + 1][lx + 1];
+        const uint sc =
+            tileC[ly - 1][lx - 1] + tileC[ly - 1][lx] + tileC[ly - 1][lx + 1] +
+            tileC[ly    ][lx - 1] + tileC[ly    ][lx] + tileC[ly    ][lx + 1] +
+            tileC[ly + 1][lx - 1] + tileC[ly + 1][lx] + tileC[ly + 1][lx + 1];
+        b2Y = min(sy >> 2, 255u);
+        b2C = min(sc >> 2, 255u);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    tileY[ly][lx] = b2Y;
+    tileC[ly][lx] = b2C;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // pass 3: binary_extend_hv_min + contains_combe_count (出力範囲 [2..11]x[2..11])
+    uint hit = 0u;
+    if (lx >= 2 && lx <= 11 && ly >= 2 && ly <= 11 && inBounds) {
+        uint outVal = 0u;
+        if (inInner) {
+            const int ix = gx - 4;
+            const int iy = gy - 2;
+            const int dx0 = (ix == 0 && innerWidth > 1) ? 1 : 0;
+            const int dx1 = (ix > 0 && ix < innerWidth - 1) ? 1 : dx0;
+            const int dy0 = (iy == 0 && innerHeight > 1) ? 1 : 0;
+            const int dy1 = (iy > 0 && iy < innerHeight - 1) ? 1 : dy0;
+            const uint ymax = max(
+                max(tileY[ly + dy0][lx + dx0], tileY[ly + dy0][lx + dx1]),
+                max(tileY[ly + dy1][lx + dx0], tileY[ly + dy1][lx + dx1]));
+            const uint cmax = max(
+                max(tileC[ly + dy0][lx + dx0], tileC[ly + dy0][lx + dx1]),
+                max(tileC[ly + dy1][lx + dx0], tileC[ly + dy1][lx + dx1]));
+            outVal = ((int)ymax >= thY || (int)cmax >= thC) ? 128u : 0u;
+        }
+        dst[gy * dstPitch + gx] = (uchar)outVal;
+        if (gy >= 6 && gy < height - 6 && outVal >= 128u) {
+            hit = 1u;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // tileYを再利用してWG内ヒット数を集計し、ヒットがある場合のみatomic_addする。
+    const int lid = ly * 16 + lx;
+    __local uint *hitBuf = &tileY[0][0];
+    hitBuf[lid] = hit;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            hitBuf[lid] += hitBuf[lid + stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0 && hitBuf[0] > 0u) {
+        atomic_add((volatile __global uint *)count, hitBuf[0]);
+    }
+}
+
 __kernel void kernel_kfm_copy_u8_buffer_to_plane(
     __global uchar *dst,
     const int dstPitch,
