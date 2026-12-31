@@ -616,8 +616,9 @@ __kernel void kernel_kfm_static_extend_and_apply_420(
 // YV12 8bit向け完全融合静的判定カーネル:
 // calc_combe(Y/U/V) + temporal_min_diff5_3(Y/U/V) + merge_uv_coefs_420(x2)
 // + extend_coefs(combe/diff) + and_coefs + apply_uv_coefs_420 を1カーネルへ完全統合する。
-// local=(16,16) のうち中央14行(ly=1..14)を出力し、上下端(ly=0,15)をhaloとしてSLMで縦共有することで
-// 中間combeY/diffYフレーム(計6.2MB/frame)のグローバル書出し・読戻しと2段目起動を完全に排除する。
+// local=(16,16) のうち中央14行(ly=1..14)を出力し、上下端(ly=0,15)は隣接行に必要な半行(y1/y0)のみ計算する。
+// 自スレッドの(y0,y1)はレジスタ保持しSLMには上下隣へ渡す境界行(14x16x8B x4 = 7,168B <= 8KB)のみ置いて
+// SLMサイズとSLM読込を削減する。flagVがNULLのときはmerge_static_420で未使用のflagV書込を省略する。
 __attribute__((reqd_work_group_size(16, 16, 1)))
 __kernel void kernel_kfm_static_all_420(
     __global uchar *flagY, const int flagPitchY,
@@ -634,14 +635,21 @@ __kernel void kernel_kfm_static_all_420(
     const int heightUV,
     const float invcombe,
     const float invdiff) {
-    __local uint2 lCombeY[32][17];
-    __local uint2 lDiffY[32][17];
+    __local uint2 lCombeTop[14][16];
+    __local uint2 lCombeBot[14][16];
+    __local uint2 lDiffTop[14][16];
+    __local uint2 lDiffBot[14][16];
 
     const int lx = (int)get_local_id(0);
     const int ly = (int)get_local_id(1);
     const int gx = (int)get_global_id(0);
     const int gyRaw = (int)get_group_id(1) * 14 + ly - 1;
     const int gy = clamp(gyRaw, 0, heightUV - 1);
+
+    uint2 myC0 = (uint2)(0u, 0u);
+    uint2 myC1 = (uint2)(0u, 0u);
+    uint2 myD0 = (uint2)(0u, 0u);
+    uint2 myD1 = (uint2)(0u, 0u);
 
     if (gx < widthUV4) {
         const int pitchUV4 = srcPitchUV >> 2;
@@ -692,28 +700,23 @@ __kernel void kernel_kfm_static_all_420(
         const uchar4 uvDiffLo = (uchar4)(uvDiff.x, uvDiff.x, uvDiff.y, uvDiff.y);
         const uchar4 uvDiffHi = (uchar4)(uvDiff.z, uvDiff.z, uvDiff.w, uvDiff.w);
 
-        // Y 8x2
+        // Y 8x2 (ly==0はy1のみ、ly==15はy0のみ必要)
         const int heightY = heightUV << 1;
         const int y0 = gy << 1;
         const int y1 = y0 + 1;
         const int pitchY8 = srcPitchY >> 3;
         const __global uint2 *p3Y = (const __global uint2 *)s3Y;
-        const uint2 r3m2 = p3Y[kfm_static_mirror_index(y0 - 2, heightY) * pitchY8 + gx];
         const uint2 r3m1 = p3Y[kfm_static_mirror_index(y0 - 1, heightY) * pitchY8 + gx];
         const uint2 r3_0 = p3Y[y0 * pitchY8 + gx];
         const uint2 r3_1 = p3Y[y1 * pitchY8 + gx];
         const uint2 r3p2 = p3Y[kfm_static_mirror_index(y0 + 2, heightY) * pitchY8 + gx];
-        const uint2 r3p3 = p3Y[kfm_static_mirror_index(y0 + 3, heightY) * pitchY8 + gx];
 
-        const uchar4 c0Lo = max(kfm_static_combe_u4(as_uchar4(r3m2.x), as_uchar4(r3m1.x), as_uchar4(r3_0.x), as_uchar4(r3_1.x), as_uchar4(r3p2.x)), uvCombeLo);
-        const uchar4 c0Hi = max(kfm_static_combe_u4(as_uchar4(r3m2.y), as_uchar4(r3m1.y), as_uchar4(r3_0.y), as_uchar4(r3_1.y), as_uchar4(r3p2.y)), uvCombeHi);
-        const uchar4 c1Lo = max(kfm_static_combe_u4(as_uchar4(r3m1.x), as_uchar4(r3_0.x), as_uchar4(r3_1.x), as_uchar4(r3p2.x), as_uchar4(r3p3.x)), uvCombeLo);
-        const uchar4 c1Hi = max(kfm_static_combe_u4(as_uchar4(r3m1.y), as_uchar4(r3_0.y), as_uchar4(r3_1.y), as_uchar4(r3p2.y), as_uchar4(r3p3.y)), uvCombeHi);
+        if (ly >= 1) {
+            const uint2 r3m2 = p3Y[kfm_static_mirror_index(y0 - 2, heightY) * pitchY8 + gx];
+            const uchar4 c0Lo = max(kfm_static_combe_u4(as_uchar4(r3m2.x), as_uchar4(r3m1.x), as_uchar4(r3_0.x), as_uchar4(r3_1.x), as_uchar4(r3p2.x)), uvCombeLo);
+            const uchar4 c0Hi = max(kfm_static_combe_u4(as_uchar4(r3m2.y), as_uchar4(r3m1.y), as_uchar4(r3_0.y), as_uchar4(r3_1.y), as_uchar4(r3p2.y)), uvCombeHi);
+            myC0 = (uint2)(as_uint(c0Lo), as_uint(c0Hi));
 
-        lCombeY[ly * 2 + 0][lx] = (uint2)(as_uint(c0Lo), as_uint(c0Hi));
-        lCombeY[ly * 2 + 1][lx] = (uint2)(as_uint(c1Lo), as_uint(c1Hi));
-
-        {
             const int off0 = y0 * pitchY8 + gx;
             const uint2 y0_0 = ((const __global uint2 *)s0Y)[off0];
             const uint2 y0_1 = ((const __global uint2 *)s1Y)[off0];
@@ -727,9 +730,18 @@ __kernel void kernel_kfm_static_all_420(
             const uchar4 d0Hi = max(kfm_static_tdiff_u4(
                 as_uchar4(y0_0.y), as_uchar4(y0_1.y), as_uchar4(y0_2.y), as_uchar4(r3_0.y),
                 as_uchar4(y0_4.y), as_uchar4(y0_5.y), as_uchar4(y0_6.y)), uvDiffHi);
-            lDiffY[ly * 2 + 0][lx] = (uint2)(as_uint(d0Lo), as_uint(d0Hi));
+            myD0 = (uint2)(as_uint(d0Lo), as_uint(d0Hi));
+            if (ly >= 2) {
+                lCombeBot[ly - 2][lx] = myC0;
+                lDiffBot[ly - 2][lx] = myD0;
+            }
         }
-        {
+        if (ly <= 14) {
+            const uint2 r3p3 = p3Y[kfm_static_mirror_index(y0 + 3, heightY) * pitchY8 + gx];
+            const uchar4 c1Lo = max(kfm_static_combe_u4(as_uchar4(r3m1.x), as_uchar4(r3_0.x), as_uchar4(r3_1.x), as_uchar4(r3p2.x), as_uchar4(r3p3.x)), uvCombeLo);
+            const uchar4 c1Hi = max(kfm_static_combe_u4(as_uchar4(r3m1.y), as_uchar4(r3_0.y), as_uchar4(r3_1.y), as_uchar4(r3p2.y), as_uchar4(r3p3.y)), uvCombeHi);
+            myC1 = (uint2)(as_uint(c1Lo), as_uint(c1Hi));
+
             const int off1 = y1 * pitchY8 + gx;
             const uint2 y1_0 = ((const __global uint2 *)s0Y)[off1];
             const uint2 y1_1 = ((const __global uint2 *)s1Y)[off1];
@@ -743,7 +755,11 @@ __kernel void kernel_kfm_static_all_420(
             const uchar4 d1Hi = max(kfm_static_tdiff_u4(
                 as_uchar4(y1_0.y), as_uchar4(y1_1.y), as_uchar4(y1_2.y), as_uchar4(r3_1.y),
                 as_uchar4(y1_4.y), as_uchar4(y1_5.y), as_uchar4(y1_6.y)), uvDiffHi);
-            lDiffY[ly * 2 + 1][lx] = (uint2)(as_uint(d1Lo), as_uint(d1Hi));
+            myD1 = (uint2)(as_uint(d1Lo), as_uint(d1Hi));
+            if (ly <= 13) {
+                lCombeTop[ly][lx] = myC1;
+                lDiffTop[ly][lx] = myD1;
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -752,30 +768,21 @@ __kernel void kernel_kfm_static_all_420(
         return;
     }
 
-    const int row0 = ly * 2;
-    const int row1 = row0 + 1;
-    const int rowM1 = (gyRaw == 0) ? row0 : (row0 - 1);
-    const int rowP2 = (gyRaw == heightUV - 1) ? row1 : (row1 + 1);
+    const uint2 cm1 = (gyRaw == 0) ? myC0 : lCombeTop[ly - 1][lx];
+    const uint2 cp2 = (gyRaw == heightUV - 1) ? myC1 : lCombeBot[ly - 1][lx];
 
-    const uint2 cm1 = lCombeY[rowM1][lx];
-    const uint2 c0  = lCombeY[row0][lx];
-    const uint2 c1  = lCombeY[row1][lx];
-    const uint2 cp2 = lCombeY[rowP2][lx];
-
-    const uchar4 c01Lo = max(as_uchar4(c0.x), as_uchar4(c1.x));
-    const uchar4 c01Hi = max(as_uchar4(c0.y), as_uchar4(c1.y));
+    const uchar4 c01Lo = max(as_uchar4(myC0.x), as_uchar4(myC1.x));
+    const uchar4 c01Hi = max(as_uchar4(myC0.y), as_uchar4(myC1.y));
     const uchar4 extC0Lo = max(as_uchar4(cm1.x), c01Lo);
     const uchar4 extC0Hi = max(as_uchar4(cm1.y), c01Hi);
     const uchar4 extC1Lo = max(c01Lo, as_uchar4(cp2.x));
     const uchar4 extC1Hi = max(c01Hi, as_uchar4(cp2.y));
 
-    const uint2 dm1 = lDiffY[rowM1][lx];
-    const uint2 d0  = lDiffY[row0][lx];
-    const uint2 d1  = lDiffY[row1][lx];
-    const uint2 dp2 = lDiffY[rowP2][lx];
+    const uint2 dm1 = (gyRaw == 0) ? myD0 : lDiffTop[ly - 1][lx];
+    const uint2 dp2 = (gyRaw == heightUV - 1) ? myD1 : lDiffBot[ly - 1][lx];
 
-    const uchar4 d01Lo = max(as_uchar4(d0.x), as_uchar4(d1.x));
-    const uchar4 d01Hi = max(as_uchar4(d0.y), as_uchar4(d1.y));
+    const uchar4 d01Lo = max(as_uchar4(myD0.x), as_uchar4(myD1.x));
+    const uchar4 d01Hi = max(as_uchar4(myD0.y), as_uchar4(myD1.y));
     const uchar4 extD0Lo = max(as_uchar4(dm1.x), d01Lo);
     const uchar4 extD0Hi = max(as_uchar4(dm1.y), d01Hi);
     const uchar4 extD1Lo = max(d01Lo, as_uchar4(dp2.x));
@@ -804,7 +811,9 @@ __kernel void kernel_kfm_static_all_420(
     const int uvOff = gyRaw * (flagPitchUV >> 2) + gx;
     const uint uvWord = as_uint(uvOut);
     ((__global uint *)flagU)[uvOff] = uvWord;
-    ((__global uint *)flagV)[uvOff] = uvWord;
+    if (flagV != 0) {
+        ((__global uint *)flagV)[uvOff] = uvWord;
+    }
 }
 
 // YV12 8bit向け3プレーン融合 merge_static (16B uint4 ロード/ストア)。

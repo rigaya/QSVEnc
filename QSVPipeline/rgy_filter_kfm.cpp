@@ -6529,13 +6529,14 @@ RGY_ERR RGYFilterKfm::analyzeStaticFlag(int sourceIndex, RGYOpenCLQueue &queue, 
         }
         if (layoutOk) {
             const int widthUV4 = flagU.width >> 2;
+            const bool skipFlagV = m_stageDumpDir.empty();
             RGYWorkSize local(16, 16);
             RGYWorkSize global(widthUV4, divCeil(flagU.height, 14) * 16);
             RGYOpenCLEvent applyEvent;
             auto err = m_programs[KFM_PROG_STATIC].get()->kernel("kernel_kfm_static_all_420").config(
                 queue, local, global, sourceWaitEvents, &applyEvent).launch(
                 (cl_mem)flagY.ptr[0], flagY.pitch[0],
-                (cl_mem)flagU.ptr[0], (cl_mem)flagV.ptr[0], flagU.pitch[0],
+                (cl_mem)flagU.ptr[0], skipFlagV ? (cl_mem)nullptr : (cl_mem)flagV.ptr[0], flagU.pitch[0],
                 sY[0], sY[1], sY[2], sY[3], sY[4], sY[5], sY[6], srcPitchY,
                 sU[0], sU[1], sU[2], sU[3], sU[4], sU[5], sU[6],
                 sV[0], sV[1], sV[2], sV[3], sV[4], sV[5], sV[6], srcPitchUV,
@@ -6852,7 +6853,10 @@ RGY_ERR RGYFilterKfm::mergeStatic(RGYFrameInfo *pOutputFrame, const RGYFrameInfo
         const auto dst = getPlane(pOutputFrame, (RGY_PLANE)iplane);
         const auto src60 = getPlane(pDeint60Frame, (RGY_PLANE)iplane);
         const auto src30 = getPlane(pSourceFrame, (RGY_PLANE)iplane);
-        const auto flag = getPlane(&m_staticFlag->frame, (RGY_PLANE)iplane);
+        // 4:2:0融合経路でflagV書込を省略した場合も安全に動くよう、Vプレーンは同値のflagUを参照する。
+        const auto flagPlane = (iplane == (int)RGY_PLANE_V && RGY_CSP_BIT_DEPTH[pOutputFrame->csp] <= 8 && planes == 3)
+            ? RGY_PLANE_U : (RGY_PLANE)iplane;
+        const auto flag = getPlane(&m_staticFlag->frame, flagPlane);
         const int width4 = dst.width >> 2;
         if (width4 <= 0 || (dst.width & 3) != 0) {
             AddMessage(RGY_LOG_ERROR, _T("KFM mode=60 requires plane width to be multiple of 4 (plane %d, width %d).\n"), iplane, dst.width);
