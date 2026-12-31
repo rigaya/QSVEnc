@@ -1927,45 +1927,19 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4(
 }
 
 #if defined(RTGMC_RETOUCH_INTEL_SG16) && RTGMC_RETOUCH_INTEL_SG16
-// Intel SIMD16向け: SLM=0B・barrier=0回でUV 56x32タイルを完全レジスタパイプライン処理する。
-// 縦方向はrPrev/rCur/rNextのスライディング、横方向はintel_sub_group_shuffle_up/downでh121を即時計算する。
-__attribute__((reqd_work_group_size(16, 8, 1)))
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4_sg16(
-    __global uchar *restrict dstU, const int dstPitchU,
-    __global uchar *restrict dstV, const int dstPitchV,
-    const __global uchar *restrict srcU, const int srcPitchU,
-    const __global uchar *restrict srcV, const int srcPitchV,
-    const __global uchar *restrict refU, const int refPitchU,
-    const __global uchar *restrict refV, const int refPitchV,
-    const __global uchar *restrict mbU, const int mbPitchU,
-    const __global uchar *restrict mbV, const int mbPitchV,
-    const __global uchar *restrict mfU, const int mfPitchU,
-    const __global uchar *restrict mfV, const int mfPitchV,
+// 実行時ポインタ選択によるstateless(a64)化を防ぐため、U/V各プレーンを静的ポインタで直接アクセスするヘルパ。
+static inline void rtgmc_retouch_detail_boost_limit_temporal_plane_u8x4_sg16(
+    __global uchar *restrict dst, const int dstPitch,
+    const __global uchar *restrict src, const int srcPitch,
+    const __global uchar *restrict ref, const int refPitch,
+    const __global uchar *restrict mb, const int mbPitch,
+    const __global uchar *restrict mf, const int mfPitch,
     const int width, const int height,
-    const int tilesY,
+    const int lx, const int x0, const int yBase,
     const int precise,
     const float detailGain,
     const int sovs
 ) {
-    const int lx = (int)get_local_id(0);
-    const int ly = (int)get_local_id(1);
-    const int x0 = (int)get_group_id(0) * 56;
-    const int gyRaw = (int)get_group_id(1);
-    const bool isV = (gyRaw >= tilesY);
-    const int y0 = (isV ? (gyRaw - tilesY) : gyRaw) * 32;
-    const int yBase = y0 + ly * 4;
-
-    __global uchar *dst = isV ? dstV : dstU;
-    const int dstPitch = isV ? dstPitchV : dstPitchU;
-    const __global uchar *src = isV ? srcV : srcU;
-    const int srcPitch = isV ? srcPitchV : srcPitchU;
-    const __global uchar *ref = isV ? refV : refU;
-    const int refPitch = isV ? refPitchV : refPitchU;
-    const __global uchar *mb = isV ? mbV : mbU;
-    const int mbPitch = isV ? mbPitchV : mbPitchU;
-    const __global uchar *mf = isV ? mfV : mfU;
-    const int mfPitch = isV ? mfPitchV : mfPitchU;
     const bool sameRefOnly = (mb == ref) && (mf == ref);
     const uchar4 sovs4 = (uchar4)(uchar)sovs;
 
@@ -2073,14 +2047,13 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4_sg16(
         if (lx >= 1 && lx <= 14 && y < height) {
             const int x = xBase;
             if (x < width) {
-                const uchar4 blurAll = convert_uchar4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4);
-                const uchar4 centerRef = as_uchar4(dPrev);
-                const uchar blurArr[4] = { blurAll.x, blurAll.y, blurAll.z, blurAll.w };
-                const uchar refArr[4] = { centerRef.x, centerRef.y, centerRef.z, centerRef.w };
+                const uint blurPacked = as_uint(convert_uchar4((h0 + (h1 << (ushort4)1) + h2 + (ushort4)8) >> (ushort4)4));
+                const uint refPacked = dPrev;
+                RTGMC_NO_UNROLL
                 for (int c = 0; c < 4 && x + c < width; c++) {
                     const int px = x + c;
                     const int srcPix = (int)src[y * srcPitch + px];
-                    const int blurPix = (px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? (int)refArr[c] : (int)blurArr[c];
+                    const int blurPix = (int)((((px <= 0 || y <= 0 || px >= width - 1 || y >= height - 1) ? refPacked : blurPacked) >> (c * 8)) & 0xFFu);
                     const float val = (float)srcPix + (float)(srcPix - blurPix) * detailGain;
                     const int boosted = clamp((int)(clamp(val, 0.0f, 255.0f) + 0.5f), 0, 255);
                     const int r = (int)ref[y * refPitch + px];
@@ -2095,6 +2068,46 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4_sg16(
         dPrev = d2;
         h0 = h1;
         h1 = h2;
+    }
+}
+
+// Intel SIMD16向け: SLM=0B・barrier=0回でUV 56x32タイルを完全レジスタパイプライン処理する。
+// 縦方向はrPrev/rCur/rNextのスライディング、横方向はintel_sub_group_shuffle_up/downでh121を即時計算する。
+__attribute__((reqd_work_group_size(16, 8, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4_sg16(
+    __global uchar *restrict dstU, const int dstPitchU,
+    __global uchar *restrict dstV, const int dstPitchV,
+    const __global uchar *restrict srcU, const int srcPitchU,
+    const __global uchar *restrict srcV, const int srcPitchV,
+    const __global uchar *restrict refU, const int refPitchU,
+    const __global uchar *restrict refV, const int refPitchV,
+    const __global uchar *restrict mbU, const int mbPitchU,
+    const __global uchar *restrict mbV, const int mbPitchV,
+    const __global uchar *restrict mfU, const int mfPitchU,
+    const __global uchar *restrict mfV, const int mfPitchV,
+    const int width, const int height,
+    const int tilesY,
+    const int precise,
+    const float detailGain,
+    const int sovs
+) {
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x0 = (int)get_group_id(0) * 56;
+    const int gyRaw = (int)get_group_id(1);
+    const bool isV = (gyRaw >= tilesY);
+    const int y0 = (isV ? (gyRaw - tilesY) : gyRaw) * 32;
+    const int yBase = y0 + ly * 4;
+
+    if (!isV) {
+        rtgmc_retouch_detail_boost_limit_temporal_plane_u8x4_sg16(
+            dstU, dstPitchU, srcU, srcPitchU, refU, refPitchU, mbU, mbPitchU, mfU, mfPitchU,
+            width, height, lx, x0, yBase, precise, detailGain, sovs);
+    } else {
+        rtgmc_retouch_detail_boost_limit_temporal_plane_u8x4_sg16(
+            dstV, dstPitchV, srcV, srcPitchV, refV, refPitchV, mbV, mbPitchV, mfV, mfPitchV,
+            width, height, lx, x0, yBase, precise, detailGain, sovs);
     }
 }
 #endif
@@ -2969,11 +2982,13 @@ __kernel void kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4(
                 const int clampedBack = clamp(compRefDirBack, 0, RTGMC_COMP_REFS - 1);
                 const int clampedForw = clamp(compRefDirForw, 0, RTGMC_COMP_REFS - 1);
                 float sumB = 0.0f, wsumB = 0.0f, sumF = 0.0f, wsumF = 0.0f;
+                RTGMC_NO_UNROLL
                 for (int by = 0; by < bCntY; by++) {
                     const int localY = primaryLocalY + by * 16;
                     const int blockY = primaryBlockY - by;
                     const int blockRow = primaryBlock - by * compBlocksX;
                     const float wyS = (by == 0) ? wy0S : wyPrev;
+                    RTGMC_NO_UNROLL
                     for (int bx = 0; bx < bCntX; bx++) {
                         const int localX = primaryLocalX + bx * 16;
                         const int blockX = primaryBlockX - bx;

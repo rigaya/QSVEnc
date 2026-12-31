@@ -293,12 +293,14 @@ RGY_ERR RGYFilterRtgmcRetouch::buildKernels(const std::shared_ptr<RGYFilterParam
     const bool useIntelSg16 = (bitdepth <= 8)
         && dev.checkExtension("cl_intel_subgroups")
         && dev.checkExtension("cl_intel_required_subgroup_size");
+    const bool useCl20 = dev.checkVersion(2, 0);
     m_buildOptions = strsprintf(
-        "-D Type=%s -D bit_depth=%d -D max_val=%d -D range_half=%d%s",
+        "-D Type=%s -D bit_depth=%d -D max_val=%d -D range_half=%d%s%s",
         bitdepth > 8 ? "ushort" : "uchar",
         bitdepth,
         pixelMax,
         rangeHalf,
+        useCl20 ? " -cl-std=CL2.0" : "",
         useIntelSg16 ? " -D RTGMC_RETOUCH_INTEL_SG16=1" : "");
     m_retouch.set(m_cl->buildResourceAsync(_T("RGY_FILTER_RTGMC_RETOUCH_CL"), _T("EXE_DATA"), m_buildOptions.c_str()));
     return RGY_ERR_NONE;
