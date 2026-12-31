@@ -1575,35 +1575,53 @@ RGY_ERR RGYFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, con
             }
         }
 
-        std::vector<RGYOpenCLEvent> seedLevel1Wait;
-        if (dir == 0) {
-            seedLevel1Wait = wait_events;
-        }
-        if (previousEvent() != nullptr) {
-            seedLevel1Wait.push_back(previousEvent);
-        }
-        RGYOpenCLEvent seedLevel1Event;
-        auto profileStepStart = profileNow();
-        auto err = programL1->kernel("kernel_degrain_mv_seed_zero_vectors").config(
-            queue, RGYWorkSize(256), RGYWorkSize(blockCount1), seedLevel1Wait, &seedLevel1Event).launch(
-                ws.level1.vectors->mem(),
-                ws.level1.vectorsPrev->mem(),
-                (cl_mem)nullptr,
-                planeBase1,
-                blockBase1,
-                blockCount1);
-        if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed to seed degrain motion search level1 vectors: %s.\n"), get_err_mes(err));
-            return err;
-        }
-        err = profileFinishStep(_T("level1 seed"), profileLevel1SeedMs, profileStepStart, dir);
-        if (err != RGY_ERR_NONE) {
-            return err;
+        const bool skipLevel1Seed = (sgblockL1 > 0)
+            && (prm->degrain.pel <= 1)
+            && (RGY_CSP_BIT_DEPTH[planeCur.csp] <= 8)
+            && (m_analysis.layoutLevel1.blockSize == 32)
+            && (ws.buildOptionsLevel1.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_REQD_SG=16") != std::string::npos);
+
+        std::vector<RGYOpenCLEvent> searchLevel1Wait = { downsampleEvents[0], downsampleEvents[dir + 1] };
+        if (skipLevel1Seed) {
+            // REG_SRC経路ではlevel1の初期シード(0,0)をカーネル内で直接定数生成するためseed_zero_vectors起動を省略する。
+            if (dir == 0) {
+                searchLevel1Wait.insert(searchLevel1Wait.end(), wait_events.begin(), wait_events.end());
+            }
+            if (previousEvent() != nullptr) {
+                searchLevel1Wait.push_back(previousEvent);
+            }
+        } else {
+            std::vector<RGYOpenCLEvent> seedLevel1Wait;
+            if (dir == 0) {
+                seedLevel1Wait = wait_events;
+            }
+            if (previousEvent() != nullptr) {
+                seedLevel1Wait.push_back(previousEvent);
+            }
+            RGYOpenCLEvent seedLevel1Event;
+            auto profileStepStartSeed = profileNow();
+            auto errSeed = programL1->kernel("kernel_degrain_mv_seed_zero_vectors").config(
+                queue, RGYWorkSize(256), RGYWorkSize(blockCount1), seedLevel1Wait, &seedLevel1Event).launch(
+                    ws.level1.vectors->mem(),
+                    ws.level1.vectorsPrev->mem(),
+                    (cl_mem)nullptr,
+                    planeBase1,
+                    blockBase1,
+                    blockCount1);
+            if (errSeed != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to seed degrain motion search level1 vectors: %s.\n"), get_err_mes(errSeed));
+                return errSeed;
+            }
+            errSeed = profileFinishStep(_T("level1 seed"), profileLevel1SeedMs, profileStepStartSeed, dir);
+            if (errSeed != RGY_ERR_NONE) {
+                return errSeed;
+            }
+            searchLevel1Wait.push_back(seedLevel1Event);
         }
 
         RGYOpenCLEvent searchLevel1Event;
-        profileStepStart = profileNow();
-        std::vector<RGYOpenCLEvent> searchLevel1Wait = { seedLevel1Event, downsampleEvents[0], downsampleEvents[dir + 1] };
+        auto profileStepStart = profileNow();
+        RGY_ERR err = RGY_ERR_NONE;
         const int level1SpatialRefineCount = spatialRefineCount(1);
         const bool useSplitSearchL1 = (sgblockL1 > 0)
             && (ws.buildOptionsLevel1.find("DEGRAIN_MOTION_SEARCH_SGBLOCK_SPLIT_REFINE=1") != std::string::npos)

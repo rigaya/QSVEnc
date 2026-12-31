@@ -3254,7 +3254,12 @@ __kernel void kernel_degrain_mv_search_sgblock(
 #if DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC
     uint4 s0, s1, s2, s3;
     degrain_motion_search_sgblock_load_src_reg(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane, &s0, &s1, &s2, &s3);
+#if DEGRAIN_LEVEL >= 1
+    // level1は全初期シードが(0,0,sad=0)確定のため、seed_zero_vectors起動とvectors読込を省略する。
+    const degrain_mv_internal_t initialSeed = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+#else
     const degrain_mv_internal_t initialSeed = vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)];
+#endif
     if (lane == 0) {
         *context = degrain_motion_search_make_search_context(initialSeed, width, height, blockGridX, blockGridY, kernelStep);
     }
@@ -3278,6 +3283,13 @@ __kernel void kernel_degrain_mv_search_sgblock(
         return;
     }
 
+#if DEGRAIN_LEVEL >= 1
+    // level1ではc0=c1=c2=(0,0)かつc2の初期コスト係数が0のため、sad(0,0)を1回評価するだけで最小コストが確定する。
+    const uint sad0 = degrain_motion_search_sgblock_sad_reg(
+        s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+        blockGridX, blockGridY, kernelStep, 0, 0, lane);
+    degrain_motion_search_candidate_cost_t best = degrain_motion_search_make_candidate_cost(0, 0, sad0, sad0);
+#else
     // 初期3候補は配列を使わずレジスタ上で直接比較してprivateメモリへの退避を防ぐ。
     const degrain_motion_search_candidate_t c0 = degrain_motion_search_load_base_candidate(vectors, context, 0, planeBase, blockCount, block);
     const uint sad0 = degrain_motion_search_sgblock_sad_reg(
@@ -3314,6 +3326,7 @@ __kernel void kernel_degrain_mv_search_sgblock(
     if (degrain_motion_search_candidate_cost_prefers(cc2, best)) {
         best = cc2;
     }
+#endif
 
 #if DEGRAIN_MOTION_SEARCH_EARLY_SAD_THRESHOLD >= 0
     const int skipFullSearch = (DEGRAIN_MOTION_SEARCH_EARLY_SAD_THRESHOLD == 0)
@@ -3603,13 +3616,29 @@ __kernel void kernel_degrain_mv_search_init_hex6_sgblock(
     const int sourceBaseY = blockGridY * kernelStep;
     uint4 s0, s1, s2, s3;
     degrain_motion_search_sgblock_load_src_reg(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane, &s0, &s1, &s2, &s3);
+#if DEGRAIN_LEVEL >= 1
+    const degrain_mv_internal_t initialSeed = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+#else
     const degrain_mv_internal_t initialSeed = vectors[degrain_motion_search_vec_current_index(planeBase, blockCount, block)];
+#endif
     if (lane == 0) {
         *context = degrain_motion_search_make_search_context(initialSeed, width, height, blockGridX, blockGridY, kernelStep);
     }
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 
     const int isFlat = degrain_motion_search_sgblock_flat_reg(s0, s1, s2, s3);
+#if DEGRAIN_LEVEL >= 1
+    const uint sad0 = degrain_motion_search_sgblock_sad_reg(
+        s0, s1, s2, s3, referencePlane, pitch, kernelWidth, kernelHeight,
+        blockGridX, blockGridY, kernelStep, 0, 0, lane);
+    degrain_motion_search_candidate_cost_t best = degrain_motion_search_make_candidate_cost(0, 0, sad0, sad0);
+    if (isFlat) {
+        best.score_primary = sad0 | DEGRAIN_MOTION_SEARCH_DONE_FLAG;
+#if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
+        best.score_primary |= DEGRAIN_MOTION_SEARCH_FLAT_FLAG;
+#endif
+    }
+#else
     const int numCand = isFlat ? 1 : 3;
     int px0 = 0, py0 = 0, px1 = 0, py1 = 0;
     uint sad0 = 0u, sad1 = 0u;
@@ -3658,6 +3687,7 @@ __kernel void kernel_degrain_mv_search_init_hex6_sgblock(
             }
         }
     }
+#endif
 
     if (isFlat) {
         if (lane == 0) {
@@ -3756,8 +3786,12 @@ __kernel void kernel_degrain_mv_search_refine8_sgblock(
     const int sourceBaseY = blockGridY * kernelStep;
     uint4 s0, s1, s2, s3;
     degrain_motion_search_sgblock_load_src_reg(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane, &s0, &s1, &s2, &s3);
+#if DEGRAIN_LEVEL >= 1
+    const degrain_mv_internal_t initialSeed = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+#else
     const degrain_mv_internal_t initialSeed =
         vectorsPrev[degrain_motion_search_vec_prev_index(planeBase, blockCount, block)];
+#endif
     if (lane == 0) {
         *context = degrain_motion_search_make_search_context(initialSeed, width, height, blockGridX, blockGridY, kernelStep);
     }
@@ -3868,8 +3902,12 @@ __kernel void kernel_degrain_mv_spatial_refine_sgblock(
 #if DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC
     uint4 s0, s1, s2, s3;
     degrain_motion_search_sgblock_load_src_reg(sourcePlane, pitch, kernelWidth, kernelHeight, sourceBaseX, sourceBaseY, lane, &s0, &s1, &s2, &s3);
+#if DEGRAIN_LEVEL >= 1
+    const degrain_mv_internal_t initialSeed = degrain_motion_search_make_vector(0, 0, 0u, 0u);
+#else
     const degrain_mv_internal_t initialSeed =
         vectorsPrev[degrain_motion_search_vec_prev_index(planeBase, blockCount, block)];
+#endif
     __local degrain_motion_search_candidate_t *candidate = spatialCandAll[subgroupId];
     __local uint *candSads = spatialCandSadAll[subgroupId];
     if (lane == 0) {
