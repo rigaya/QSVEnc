@@ -153,16 +153,10 @@ static Layout getLayout(const RGY_CSP csp, const int width, const int height) {
         const bool rgb = RGY_CSP_CHROMA_FORMAT[csp] == RGY_CHROMAFMT_RGB;
         const TCHAR *rgbNames[] = { _T("R"), _T("G"), _T("B"), _T("A") };
         const TCHAR *yuvNames[] = { _T("Y"), _T("U"), _T("V"), _T("A") };
-        for (int i = 0; i < std::min(layout.planes, 3); i++) {
+        for (int i = 0; i < layout.planes; i++) {
             const auto plane = getPlane(&info, (RGY_PLANE)i);
             const auto p = addPlane((RGY_PLANE)i, plane.width * sample);
             add(p.first, rgb ? rgbNames[i] : yuvNames[i], 0, sample, p.second.width, p.second.height);
-        }
-        if (layout.planes == 4) {
-            // A面は末尾でY面と同じ大きさ。GBRA_16はrgy_csp_alpha_baseに無くgetPlane(RGY_PLANE_A)がnullを返すので直接指定する。
-            layout.rowBytes[3] = width * sample;
-            layout.height[3] = height;
-            add(3, rgb ? rgbNames[3] : yuvNames[3], 0, sample, width, height);
         }
     }
     return layout;
@@ -492,7 +486,6 @@ private:
         for (int i = 0; i < RGY_MAX_PLANES; i++) {
             ptr[i] = getPlane(&frame.info, (RGY_PLANE)i).ptr[0];
         }
-        if (frame.layout.planes == 4) ptr[3] = frame.info.ptr[3];
         if (gbrOrder) {
             void *r = ptr[0];
             ptr[0] = ptr[1];
@@ -528,8 +521,8 @@ private:
             c.size.height, outHeight, 0, 1, crop);
         // パイプラインのRGYConvertCSP::runと同じ条件・面のオフセットでアルファを写す。
         if (const auto alpha = get_copy_alpha_func(c.from, c.to); alpha) {
-            const int dstPlaneOffset = RGY_CSP_PLANES[c.from] - 1;
-            const int srcPlaneOffset = RGY_CSP_PLANES[c.to] - 1;
+            const int dstPlaneOffset = RGY_CSP_PLANES[c.to] - 1;
+            const int srcPlaneOffset = RGY_CSP_PLANES[c.from] - 1;
             alpha(dst + dstPlaneOffset, (const void **)src + srcPlaneOffset, c.size.width,
                 input.info.pitch[0], getPlane(&input.info, RGY_PLANE_C).pitch[0],
                 cpuOut.info.pitch[0], getPlane(&cpuOut.info, RGY_PLANE_C).pitch[0],
@@ -597,7 +590,7 @@ private:
             mes = strsprintf(_T(" D2H: %s"), get_err_mes(err));
             return Result::ERR;
         }
-        const bool srcHasAlpha = rgy_csp_has_alpha(c.from) || c.from == RGY_CSP_GBRA_16
+        const bool srcHasAlpha = rgy_csp_has_alpha(c.from)
             || (RGY_CSP_CHROMA_FORMAT[c.from] == RGY_CHROMAFMT_RGB_PACKED && !isPackedRGB24(c.from));
         const auto result = compareFrames(cpuOut, gpuOut, srcHasAlpha, mes);
         if (result != Result::OK || m_prm.verbose) {
