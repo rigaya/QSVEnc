@@ -2645,12 +2645,29 @@ RGY_ERR RGYOpenCLContext::copyPlaneField(RGYFrameInfo *planeDstOrg, const RGYFra
     RGYOpenCLEvent perf_event_local;
     cl_event *event_ptr = (event) ? event->reset_ptr() : (perf_enabled ? perf_event_local.reset_ptr() : nullptr);
 
-    const int srcPixelSize = RGY_CSP_BIT_DEPTH[planeSrcOrg->csp] > 8 ? 2 : 1;
-    const int dstPixelSize = RGY_CSP_BIT_DEPTH[planeDstOrg->csp] > 8 ? 2 : 1;
+    // packed形式は1画素のバイト数が成分1個分より大きいので、行幅やcropの位置は画素単位の大きさで計算する。
+    const int srcPixelSize = bytesPerPix(planeSrcOrg->csp);
+    const int dstPixelSize = bytesPerPix(planeDstOrg->csp);
     RGYFrameInfo planeDst = *planeDstOrg;
     RGYFrameInfo planeSrc = *planeSrcOrg;
     const bool dstImage = planeDst.mem_type == RGY_MEM_TYPE_GPU_IMAGE || planeDst.mem_type == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
     const bool srcImage = planeSrc.mem_type == RGY_MEM_TYPE_GPU_IMAGE || planeSrc.mem_type == RGY_MEM_TYPE_GPU_IMAGE_NORMALIZED;
+    const bool packed = cspIsPacked(planeSrcOrg->csp) || cspIsPacked(planeDstOrg->csp);
+    if (packed) {
+        // packed⇔planarや異なるpacked形式の間は変換処理であり、コピーでは扱わない。
+        if (planeSrcOrg->csp != planeDstOrg->csp) {
+            CL_LOG(RGY_LOG_ERROR, _T("copy of packed format requires the same csp: %s -> %s.\n"),
+                RGY_CSP_NAMES[planeSrcOrg->csp], RGY_CSP_NAMES[planeDstOrg->csp]);
+            return RGY_ERR_UNSUPPORTED;
+        }
+        // kernel_copy_planeは1画素1成分が前提なので、packed形式のimageはOpenCLの転送APIで扱える経路に限る。
+        const bool imageToBuffer = (srcImage && planeDst.mem_type == RGY_MEM_TYPE_GPU) || (dstImage && planeSrc.mem_type == RGY_MEM_TYPE_GPU);
+        const bool imageField = (srcImage || dstImage) && (srcMode != RGYFrameCopyMode::FRAME || dstMode != RGYFrameCopyMode::FRAME);
+        if (imageToBuffer || imageField) {
+            CL_LOG(RGY_LOG_ERROR, _T("unsupported image copy of packed format: %s.\n"), RGY_CSP_NAMES[planeSrcOrg->csp]);
+            return RGY_ERR_UNSUPPORTED;
+        }
+    }
     //buffer側は「pitchを2倍・高さを半分」にすることで1行おきのアクセスを表現できる。imageにはpitchがないのでこの手は使えず、後述のlineStepでkernel側に伝える
     if (dstMode != RGYFrameCopyMode::FRAME) {
         planeDst.pitch[0] <<= 1;
@@ -3601,42 +3618,7 @@ std::unique_ptr<RGYCLFrame> RGYOpenCLContext::createFrameBuffer(const int width,
 
 std::unique_ptr<RGYCLFrame> RGYOpenCLContext::createFrameBuffer(const RGYFrameInfo& frame, cl_mem_flags flags) {
     cl_int err = CL_SUCCESS;
-    int pixsize = (RGY_CSP_BIT_DEPTH[frame.csp] + 7) / 8;
-    switch (frame.csp) {
-    case RGY_CSP_BGR24R:
-    case RGY_CSP_RGB24:
-    case RGY_CSP_BGR24:
-    case RGY_CSP_YC48:
-        pixsize *= 3;
-        break;
-    case RGY_CSP_BGR32R:
-    case RGY_CSP_RGB32:
-    case RGY_CSP_BGR32:
-    case RGY_CSP_ARGB32:
-    case RGY_CSP_ABGR32:
-    case RGY_CSP_RBGA32:
-        pixsize *= 4;
-        break;
-    case RGY_CSP_RBGA64:
-    case RGY_CSP_RGBA_FP16_P:
-        pixsize *= 8;
-        break;
-    case RGY_CSP_VUYA:
-    case RGY_CSP_VUYA_16:
-        pixsize *= 4;
-        break;
-    case RGY_CSP_YUY2:
-    case RGY_CSP_Y210:
-    case RGY_CSP_Y216:
-    case RGY_CSP_Y410:
-        pixsize *= 2;
-        break;
-    case RGY_CSP_Y416:
-        pixsize *= 4;
-        break;
-    default:
-        break;
-    }
+    const int pixsize = bytesPerPix(frame.csp);
 
     // convert系の関数でalignmentを前提としている箇所があるので、最低でも64にするようにする
     // またQSVEncのfixed-funcに渡すとき、256でないと異常が生じる場合がある
