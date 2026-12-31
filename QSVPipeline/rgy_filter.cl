@@ -461,7 +461,8 @@ __kernel void kernel_crop_nv12_yv12(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchU,
+    int dstPitchV,
 #if IMAGE_SRC
     __read_only image2d_t src,
 #else
@@ -487,15 +488,17 @@ __kernel void kernel_crop_nv12_yv12(
             const TypeOut4 pixDstV = (TypeOut4)(
                 BIT_DEPTH_CONV(pixSrcUV01.s1), BIT_DEPTH_CONV(pixSrcUV01.s3),
                 BIT_DEPTH_CONV(pixSrcUV23.s1), BIT_DEPTH_CONV(pixSrcUV23.s3));
-            vstore4(pixDstU, 0, ((__global TypeOut *)(dstU + uv_y * dstPitch)) + uv_x);
-            vstore4(pixDstV, 0, ((__global TypeOut *)(dstV + uv_y * dstPitch)) + uv_x);
+            vstore4(pixDstU, 0, ((__global TypeOut *)(dstU + uv_y * dstPitchU)) + uv_x);
+            vstore4(pixDstV, 0, ((__global TypeOut *)(dstV + uv_y * dstPitchV)) + uv_x);
         } else {
             for (int i = 0; i < 4 && uv_x + i < uvWidth; i++) {
                 TypeIn pixSrcU, pixSrcV;
                 LOAD_NV12_UV(src, pixSrcU, pixSrcV, uv_x + i, uv_y, cropX, cropY);
                 const TypeOut pixDstU = BIT_DEPTH_CONV(pixSrcU);
                 const TypeOut pixDstV = BIT_DEPTH_CONV(pixSrcV);
+                int dstPitch = dstPitchU;
                 STORE(dstU, uv_x + i, uv_y, pixDstU);
+                dstPitch = dstPitchV;
                 STORE(dstV, uv_x + i, uv_y, pixDstV);
             }
         }
@@ -508,7 +511,9 @@ __kernel void kernel_crop_nv12_yv12(
         LOAD_NV12_UV(src, pixSrcU, pixSrcV, uv_x, uv_y, cropX, cropY);
         TypeOut pixDstU = BIT_DEPTH_CONV(pixSrcU);
         TypeOut pixDstV = BIT_DEPTH_CONV(pixSrcV);
+        int dstPitch = dstPitchU;
         STORE(dstU, uv_x, uv_y, pixDstU);
+        dstPitch = dstPitchV;
         STORE(dstV, uv_x, uv_y, pixDstV);
     }
 #endif
@@ -552,7 +557,8 @@ __kernel void kernel_crop_nv12_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -589,15 +595,16 @@ __kernel void kernel_crop_nv12_yuv444(
         LOAD_NV12_UV(src, pixSrcU21, pixSrcV21,     loadx,                min(loady+1, cyMax), 0, 0);
         LOAD_NV12_UV(src, pixSrcU22, pixSrcV22, min(loadx+1, cxMax), min(loady+1, cyMax), 0, 0);
 
-        conv_c_yuv420_yuv444(dstU, dstPitch, dst_x, dst_y, pixSrcU01, pixSrcU02, pixSrcU11, pixSrcU12, pixSrcU21, pixSrcU22);
-        conv_c_yuv420_yuv444(dstV, dstPitch, dst_x, dst_y, pixSrcV01, pixSrcV02, pixSrcV11, pixSrcV12, pixSrcV21, pixSrcV22);
+        conv_c_yuv420_yuv444(dstU, dstPitchU, dst_x, dst_y, pixSrcU01, pixSrcU02, pixSrcU11, pixSrcU12, pixSrcU21, pixSrcU22);
+        conv_c_yuv420_yuv444(dstV, dstPitchV, dst_x, dst_y, pixSrcV01, pixSrcV02, pixSrcV11, pixSrcV12, pixSrcV21, pixSrcV22);
     }
 }
 
 __kernel void kernel_crop_nv12_yuv444_f32(
     __global uchar *dstU,
     __global uchar *dstV,
-    int dstPitch,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -632,8 +639,8 @@ __kernel void kernel_crop_nv12_yuv444_f32(
         const float u1 = mix(convert_float(u01), convert_float(u11), 0.25f);
         const float v0 = mix(convert_float(v00), convert_float(v10), 0.25f);
         const float v1 = mix(convert_float(v01), convert_float(v11), 0.25f);
-        *(__global float *)(&dstU[y * dstPitch + x * sizeof(float)]) = mix(u0, u1, 0.5f) / YUV_SAMPLE_MAX_IN;
-        *(__global float *)(&dstV[y * dstPitch + x * sizeof(float)]) = mix(v0, v1, 0.5f) / YUV_SAMPLE_MAX_IN;
+        *(__global float *)(&dstU[y * dstPitchU + x * sizeof(float)]) = mix(u0, u1, 0.5f) / YUV_SAMPLE_MAX_IN;
+        *(__global float *)(&dstV[y * dstPitchV + x * sizeof(float)]) = mix(v0, v1, 0.5f) / YUV_SAMPLE_MAX_IN;
     }
 }
 
@@ -653,7 +660,8 @@ __kernel void kernel_crop_c_yuv444_nv12(
     __global uchar *srcU,
     __global uchar *srcV,
 #endif
-    int srcPitch,
+    int srcPitchU,
+    int srcPitchV,
     int srcWidth,
     int srcHeight,
     int cropX,     // 輝度と同じcropを想定
@@ -667,8 +675,10 @@ __kernel void kernel_crop_c_yuv444_nv12(
         const int src_y = dst_y << 1;
         const int loadx = src_x + cropX;
         const int loady = src_y + cropY;
+        int srcPitch = srcPitchU;
         const TypeIn pixSrcU00 = LOAD(srcU, loadx+0, loady+0);
         const TypeIn pixSrcU10 = LOAD(srcU, loadx+0, loady+1);
+        srcPitch = srcPitchV;
         const TypeIn pixSrcV00 = LOAD(srcV, loadx+0, loady+0);
         const TypeIn pixSrcV10 = LOAD(srcV, loadx+0, loady+1);
         TypeOut pixDstU = BIT_DEPTH_CONV_AVG(pixSrcU00, pixSrcU10);
@@ -688,7 +698,8 @@ __kernel void kernel_crop_c_yuv444_f32_nv12(
     int dstHeight,
     __global uchar *srcU,
     __global uchar *srcV,
-    int srcPitch,
+    int srcPitchU,
+    int srcPitchV,
     int cropX,
     int cropY
 ) {
@@ -697,14 +708,14 @@ __kernel void kernel_crop_c_yuv444_f32_nv12(
     if (x < dstWidth && y < dstHeight) {
         const int sx = (x << 1) + cropX;
         const int sy = (y << 1) + cropY;
-        const float u00 = *(__global float *)(&srcU[(sy + 0) * srcPitch + (sx + 0) * sizeof(float)]);
-        const float u01 = *(__global float *)(&srcU[(sy + 0) * srcPitch + (sx + 1) * sizeof(float)]);
-        const float u10 = *(__global float *)(&srcU[(sy + 1) * srcPitch + (sx + 0) * sizeof(float)]);
-        const float u11 = *(__global float *)(&srcU[(sy + 1) * srcPitch + (sx + 1) * sizeof(float)]);
-        const float v00 = *(__global float *)(&srcV[(sy + 0) * srcPitch + (sx + 0) * sizeof(float)]);
-        const float v01 = *(__global float *)(&srcV[(sy + 0) * srcPitch + (sx + 1) * sizeof(float)]);
-        const float v10 = *(__global float *)(&srcV[(sy + 1) * srcPitch + (sx + 0) * sizeof(float)]);
-        const float v11 = *(__global float *)(&srcV[(sy + 1) * srcPitch + (sx + 1) * sizeof(float)]);
+        const float u00 = *(__global float *)(&srcU[(sy + 0) * srcPitchU + (sx + 0) * sizeof(float)]);
+        const float u01 = *(__global float *)(&srcU[(sy + 0) * srcPitchU + (sx + 1) * sizeof(float)]);
+        const float u10 = *(__global float *)(&srcU[(sy + 1) * srcPitchU + (sx + 0) * sizeof(float)]);
+        const float u11 = *(__global float *)(&srcU[(sy + 1) * srcPitchU + (sx + 1) * sizeof(float)]);
+        const float v00 = *(__global float *)(&srcV[(sy + 0) * srcPitchV + (sx + 0) * sizeof(float)]);
+        const float v01 = *(__global float *)(&srcV[(sy + 0) * srcPitchV + (sx + 1) * sizeof(float)]);
+        const float v10 = *(__global float *)(&srcV[(sy + 1) * srcPitchV + (sx + 0) * sizeof(float)]);
+        const float v11 = *(__global float *)(&srcV[(sy + 1) * srcPitchV + (sx + 1) * sizeof(float)]);
         STORE_NV12_UV(dst, x, y,
             encode_yuv_sample((u00 + u01 + u10 + u11) * 0.25f),
             encode_yuv_sample((v00 + v01 + v10 + v11) * 0.25f));
@@ -725,7 +736,8 @@ __kernel void kernel_crop_yv12_nv12(
     __global uchar *srcU,
     __global uchar *srcV,
 #endif
-    int srcPitch,
+    int srcPitchU,
+    int srcPitchV,
     int uvWidth,
     int uvHeight,
     int cropX,     // 輝度と同じcropを想定
@@ -737,10 +749,10 @@ __kernel void kernel_crop_yv12_nv12(
     const int uv_y = get_global_id(1);
     if (uv_y < uvHeight) {
         if (uv_x + 3 < uvWidth) {
-            const int srcRow = (uv_y + (cropY >> 1)) * srcPitch;
+            const int srcRow = uv_y + (cropY >> 1);
             const int srcX = uv_x + (cropX >> 1);
-            const TypeIn4 pixSrcU = vload4(0, ((const __global TypeIn *)(srcU + srcRow)) + srcX);
-            const TypeIn4 pixSrcV = vload4(0, ((const __global TypeIn *)(srcV + srcRow)) + srcX);
+            const TypeIn4 pixSrcU = vload4(0, ((const __global TypeIn *)(srcU + srcRow * srcPitchU)) + srcX);
+            const TypeIn4 pixSrcV = vload4(0, ((const __global TypeIn *)(srcV + srcRow * srcPitchV)) + srcX);
             const TypeOut4 pixDstUV01 = (TypeOut4)(
                 BIT_DEPTH_CONV(pixSrcU.s0), BIT_DEPTH_CONV(pixSrcV.s0),
                 BIT_DEPTH_CONV(pixSrcU.s1), BIT_DEPTH_CONV(pixSrcV.s1));
@@ -752,7 +764,9 @@ __kernel void kernel_crop_yv12_nv12(
             vstore4(pixDstUV23, 1, dstPtr);
         } else {
             for (int i = 0; i < 4 && uv_x + i < uvWidth; i++) {
+                int srcPitch = srcPitchU;
                 const TypeIn pixSrcU = LOAD(srcU, uv_x + i + (cropX >> 1), uv_y + (cropY >> 1));
+                srcPitch = srcPitchV;
                 const TypeIn pixSrcV = LOAD(srcV, uv_x + i + (cropX >> 1), uv_y + (cropY >> 1));
                 const TypeOut pixDstU = BIT_DEPTH_CONV(pixSrcU);
                 const TypeOut pixDstV = BIT_DEPTH_CONV(pixSrcV);
@@ -765,7 +779,9 @@ __kernel void kernel_crop_yv12_nv12(
     const int uv_y = get_global_id(1);
 
     if (uv_x < uvWidth && uv_y < uvHeight) {
+        int srcPitch = srcPitchU;
         const TypeIn pixSrcU = LOAD(srcU, uv_x + (cropX>>1), uv_y + (cropY>>1));
+        srcPitch = srcPitchV;
         const TypeIn pixSrcV = LOAD(srcV, uv_x + (cropX>>1), uv_y + (cropY>>1));
         const TypeOut pixDstU = BIT_DEPTH_CONV(pixSrcU);
         const TypeOut pixDstV = BIT_DEPTH_CONV(pixSrcV);
@@ -1232,7 +1248,9 @@ void crop_rgb_packed_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -1256,8 +1274,11 @@ void crop_rgb_packed_yuv444(
         const int loady = dst_y + cropY;
         const TypeIn4 pixSrcRGB = rgb_packed_to_rgb3(LOAD_AYUV(src, loadx, loady), rgb_order);
         float3 yuv = conv_rgb_yuv(make_float_rgb3_from_TypeIn4(pixSrcRGB), matrix);
+        int dstPitch = dstPitchY;
         STORE(dstY, dst_x, dst_y, scaleYFloatToPix(yuv.x));
+        dstPitch = dstPitchU;
         STORE(dstU, dst_x, dst_y, scaleUVFloatToPix(yuv.y));
+        dstPitch = dstPitchV;
         STORE(dstV, dst_x, dst_y, scaleUVFloatToPix(yuv.z));
     }
 }
@@ -1272,7 +1293,9 @@ __kernel void kernel_crop_rgb32_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -1287,7 +1310,7 @@ __kernel void kernel_crop_rgb32_yuv444(
     int cropY,
     int matrix
 ) {
-    crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitch, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RGB);
+    crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RGB);
 }
 
 __kernel void kernel_crop_bgr32_yuv444(
@@ -1300,7 +1323,9 @@ __kernel void kernel_crop_bgr32_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -1315,7 +1340,7 @@ __kernel void kernel_crop_bgr32_yuv444(
     int cropY,
     int matrix
 ) {
-    crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitch, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_BGR);
+    crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_BGR);
 }
 
 __kernel void kernel_crop_gbr32_yuv444(
@@ -1328,7 +1353,9 @@ __kernel void kernel_crop_gbr32_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -1343,7 +1370,7 @@ __kernel void kernel_crop_gbr32_yuv444(
     int cropY,
     int matrix
 ) {
-    crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitch, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_GBR);
+    crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_GBR);
 }
 
 __kernel void kernel_crop_rbg32_yuv444(
@@ -1356,7 +1383,9 @@ __kernel void kernel_crop_rbg32_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -1371,7 +1400,7 @@ __kernel void kernel_crop_rbg32_yuv444(
     int cropY,
     int matrix
 ) {
-    crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitch, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RBG);
+    crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RBG);
 }
 
 void crop_rgb_packed_yv12(
@@ -1737,7 +1766,9 @@ __kernel void kernel_crop_rgb_yv12(
     __global uchar *srcG,
     __global uchar *srcB,
 #endif
-    int srcPitch,
+    int srcPitchR,
+    int srcPitchG,
+    int srcPitchB,
     int srcWidth,
     int srcHeight,
     int cropX,
@@ -1753,14 +1784,17 @@ __kernel void kernel_crop_rgb_yv12(
     if (dstY_x+1 < dstWidth && dstY_y+1 < dstHeight) {
         const int loadx = dstY_x + cropX;
         const int loady = dstY_y + cropY;
+        int srcPitch = srcPitchR;
         const TypeIn pixSrcR00 = LOAD(srcR, loadx+0, loady+0);
         const TypeIn pixSrcR01 = LOAD(srcR, loadx+1, loady+0);
         const TypeIn pixSrcR10 = LOAD(srcR, loadx+0, loady+1);
         const TypeIn pixSrcR11 = LOAD(srcR, loadx+1, loady+1);
+        srcPitch = srcPitchG;
         const TypeIn pixSrcG00 = LOAD(srcG, loadx+0, loady+0);
         const TypeIn pixSrcG01 = LOAD(srcG, loadx+1, loady+0);
         const TypeIn pixSrcG10 = LOAD(srcG, loadx+0, loady+1);
         const TypeIn pixSrcG11 = LOAD(srcG, loadx+1, loady+1);
+        srcPitch = srcPitchB;
         const TypeIn pixSrcB00 = LOAD(srcB, loadx+0, loady+0);
         const TypeIn pixSrcB01 = LOAD(srcB, loadx+1, loady+0);
         const TypeIn pixSrcB10 = LOAD(srcB, loadx+0, loady+1);
@@ -1806,7 +1840,9 @@ __kernel void kernel_crop_rgb_nv12(
     __global uchar *srcG,
     __global uchar *srcB,
 #endif
-    int srcPitch,
+    int srcPitchR,
+    int srcPitchG,
+    int srcPitchB,
     int srcWidth,
     int srcHeight,
     int cropX,
@@ -1822,14 +1858,17 @@ __kernel void kernel_crop_rgb_nv12(
     if (dstY_x+1 < dstWidth && dstY_y+1 < dstHeight) {
         const int loadx = dstY_x + cropX;
         const int loady = dstY_y + cropY;
+        int srcPitch = srcPitchR;
         const TypeIn pixSrcR00 = LOAD(srcR, loadx+0, loady+0);
         const TypeIn pixSrcR01 = LOAD(srcR, loadx+1, loady+0);
         const TypeIn pixSrcR10 = LOAD(srcR, loadx+0, loady+1);
         const TypeIn pixSrcR11 = LOAD(srcR, loadx+1, loady+1);
+        srcPitch = srcPitchG;
         const TypeIn pixSrcG00 = LOAD(srcG, loadx+0, loady+0);
         const TypeIn pixSrcG01 = LOAD(srcG, loadx+1, loady+0);
         const TypeIn pixSrcG10 = LOAD(srcG, loadx+0, loady+1);
         const TypeIn pixSrcG11 = LOAD(srcG, loadx+1, loady+1);
+        srcPitch = srcPitchB;
         const TypeIn pixSrcB00 = LOAD(srcB, loadx+0, loady+0);
         const TypeIn pixSrcB01 = LOAD(srcB, loadx+1, loady+0);
         const TypeIn pixSrcB10 = LOAD(srcB, loadx+0, loady+1);
@@ -1864,7 +1903,9 @@ __kernel void kernel_crop_rgb_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -1876,7 +1917,9 @@ __kernel void kernel_crop_rgb_yuv444(
     __global uchar *srcG,
     __global uchar *srcB,
 #endif
-    int srcPitch,
+    int srcPitchR,
+    int srcPitchG,
+    int srcPitchB,
     int srcWidth,
     int srcHeight,
     int cropX,
@@ -1889,13 +1932,19 @@ __kernel void kernel_crop_rgb_yuv444(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchR;
         const TypeIn pixSrcR = LOAD(srcR, loadx, loady);
+        srcPitch = srcPitchG;
         const TypeIn pixSrcG = LOAD(srcG, loadx, loady);
+        srcPitch = srcPitchB;
         const TypeIn pixSrcB = LOAD(srcB, loadx, loady);
         const float3 rgb = make_float_rgb3(pixSrcR, pixSrcG, pixSrcB);
         const float3 yuv = conv_rgb_yuv(rgb, matrix);
+        int dstPitch = dstPitchY;
         STORE(dstY, dst_x, dst_y, scaleYFloatToPix(yuv.x));
+        dstPitch = dstPitchU;
         STORE(dstU, dst_x, dst_y, scaleUVFloatToPix(yuv.y));
+        dstPitch = dstPitchV;
         STORE(dstV, dst_x, dst_y, scaleUVFloatToPix(yuv.z));
     }
 }
@@ -1910,7 +1959,9 @@ __kernel void kernel_crop_yv12_rgb(
     __global uchar *dstG,
     __global uchar *dstB,
 #endif
-    int dstPitch,
+    int dstPitchR,
+    int dstPitchG,
+    int dstPitchB,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2001,16 +2052,19 @@ __kernel void kernel_crop_yv12_rgb(
         const float3 rgb21 = conv_yuv_rgb(yuv21, matrix);
         const float3 rgb22 = conv_yuv_rgb(yuv22, matrix);
 
+        int dstPitch = dstPitchR;
         STORE(dstR, dstY_x+0, dstY_y+0, scaleRGBFloatToPix(rgb11.x));
         STORE(dstR, dstY_x+1, dstY_y+0, scaleRGBFloatToPix(rgb12.x));
         STORE(dstR, dstY_x+0, dstY_y+1, scaleRGBFloatToPix(rgb21.x));
         STORE(dstR, dstY_x+1, dstY_y+1, scaleRGBFloatToPix(rgb22.x));
 
+        dstPitch = dstPitchG;
         STORE(dstG, dstY_x+0, dstY_y+0, scaleRGBFloatToPix(rgb11.y));
         STORE(dstG, dstY_x+1, dstY_y+0, scaleRGBFloatToPix(rgb12.y));
         STORE(dstG, dstY_x+0, dstY_y+1, scaleRGBFloatToPix(rgb21.y));
         STORE(dstG, dstY_x+1, dstY_y+1, scaleRGBFloatToPix(rgb22.y));
 
+        dstPitch = dstPitchB;
         STORE(dstB, dstY_x+0, dstY_y+0, scaleRGBFloatToPix(rgb11.z));
         STORE(dstB, dstY_x+1, dstY_y+0, scaleRGBFloatToPix(rgb12.z));
         STORE(dstB, dstY_x+0, dstY_y+1, scaleRGBFloatToPix(rgb21.z));
@@ -2028,7 +2082,9 @@ __kernel void kernel_crop_nv12_rgb(
     __global uchar *dstG,
     __global uchar *dstB,
 #endif
-    int dstPitch,
+    int dstPitchR,
+    int dstPitchG,
+    int dstPitchB,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2111,16 +2167,19 @@ __kernel void kernel_crop_nv12_rgb(
         const float3 rgb21 = conv_yuv_rgb(yuv21, matrix);
         const float3 rgb22 = conv_yuv_rgb(yuv22, matrix);
 
+        int dstPitch = dstPitchR;
         STORE(dstR, dstY_x+0, dstY_y+0, scaleRGBFloatToPix(rgb11.x));
         STORE(dstR, dstY_x+1, dstY_y+0, scaleRGBFloatToPix(rgb12.x));
         STORE(dstR, dstY_x+0, dstY_y+1, scaleRGBFloatToPix(rgb21.x));
         STORE(dstR, dstY_x+1, dstY_y+1, scaleRGBFloatToPix(rgb22.x));
 
+        dstPitch = dstPitchG;
         STORE(dstG, dstY_x+0, dstY_y+0, scaleRGBFloatToPix(rgb11.y));
         STORE(dstG, dstY_x+1, dstY_y+0, scaleRGBFloatToPix(rgb12.y));
         STORE(dstG, dstY_x+0, dstY_y+1, scaleRGBFloatToPix(rgb21.y));
         STORE(dstG, dstY_x+1, dstY_y+1, scaleRGBFloatToPix(rgb22.y));
 
+        dstPitch = dstPitchB;
         STORE(dstB, dstY_x+0, dstY_y+0, scaleRGBFloatToPix(rgb11.z));
         STORE(dstB, dstY_x+1, dstY_y+0, scaleRGBFloatToPix(rgb12.z));
         STORE(dstB, dstY_x+0, dstY_y+1, scaleRGBFloatToPix(rgb21.z));
@@ -2138,7 +2197,9 @@ __kernel void kernel_crop_yuv444_rgb(
     __global uchar *dstG,
     __global uchar *dstB,
 #endif
-    int dstPitch,
+    int dstPitchR,
+    int dstPitchG,
+    int dstPitchB,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2150,7 +2211,9 @@ __kernel void kernel_crop_yuv444_rgb(
     __global uchar *srcU,
     __global uchar *srcV,
 #endif
-    int srcPitch,
+    int srcPitchY,
+    int srcPitchU,
+    int srcPitchV,
     int srcWidth,
     int srcHeight,
     int cropX,
@@ -2163,13 +2226,19 @@ __kernel void kernel_crop_yuv444_rgb(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchY;
         const TypeIn pixSrcY = LOAD(srcY, loadx, loady);
+        srcPitch = srcPitchU;
         const TypeIn pixSrcU = LOAD(srcU, loadx, loady);
+        srcPitch = srcPitchV;
         const TypeIn pixSrcV = LOAD(srcV, loadx, loady);
         const float3 yuv = make_float_yuv3(pixSrcY, pixSrcU, pixSrcV);
         const float3 rgb = conv_yuv_rgb(yuv, matrix);
+        int dstPitch = dstPitchR;
         STORE(dstR, dst_x, dst_y, scaleRGBFloatToPix(rgb.x));
+        dstPitch = dstPitchG;
         STORE(dstG, dst_x, dst_y, scaleRGBFloatToPix(rgb.y));
+        dstPitch = dstPitchB;
         STORE(dstB, dst_x, dst_y, scaleRGBFloatToPix(rgb.z));
     }
 }
@@ -2184,7 +2253,9 @@ __kernel void kernel_crop_ayuv_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2208,8 +2279,11 @@ __kernel void kernel_crop_ayuv_yuv444(
         TypeOut pixY = (TypeOut)BIT_DEPTH_CONV(pix.z);
         TypeOut pixU = (TypeOut)BIT_DEPTH_CONV(pix.y);
         TypeOut pixV = (TypeOut)BIT_DEPTH_CONV(pix.x);
+        int dstPitch = dstPitchY;
         STORE(dstY, dst_x, dst_y, pixY);
+        dstPitch = dstPitchU;
         STORE(dstU, dst_x, dst_y, pixU);
+        dstPitch = dstPitchV;
         STORE(dstV, dst_x, dst_y, pixV);
     }
 }
@@ -2224,7 +2298,9 @@ __kernel void kernel_crop_y410_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
     __global uchar *src,
@@ -2245,8 +2321,11 @@ __kernel void kernel_crop_y410_yuv444(
         TypeOut pixY = (TypeOut)BIT_DEPTH_CONV((pix >> 10) & 1023u);
         TypeOut pixU = (TypeOut)BIT_DEPTH_CONV(pix & 1023u);
         TypeOut pixV = (TypeOut)BIT_DEPTH_CONV((pix >> 20) & 1023u);
+        int dstPitch = dstPitchY;
         STORE(dstY, dst_x, dst_y, pixY);
+        dstPitch = dstPitchU;
         STORE(dstU, dst_x, dst_y, pixU);
+        dstPitch = dstPitchV;
         STORE(dstV, dst_x, dst_y, pixV);
     }
 }
@@ -2261,7 +2340,9 @@ __kernel void kernel_crop_y416_yuv444(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
     __global uchar *src,
@@ -2282,8 +2363,11 @@ __kernel void kernel_crop_y416_yuv444(
         TypeOut pixY = (TypeOut)BIT_DEPTH_CONV(pix.y);
         TypeOut pixU = (TypeOut)BIT_DEPTH_CONV(pix.x);
         TypeOut pixV = (TypeOut)BIT_DEPTH_CONV(pix.z);
+        int dstPitch = dstPitchY;
         STORE(dstY, dst_x, dst_y, pixY);
+        dstPitch = dstPitchU;
         STORE(dstU, dst_x, dst_y, pixU);
+        dstPitch = dstPitchV;
         STORE(dstV, dst_x, dst_y, pixV);
     }
 }
@@ -2298,7 +2382,9 @@ __kernel void kernel_crop_rgb32_rgb(
     __global uchar *dstG,
     __global uchar *dstB,
 #endif
-    int dstPitch,
+    int dstPitchR,
+    int dstPitchG,
+    int dstPitchB,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2310,7 +2396,14 @@ __kernel void kernel_crop_rgb32_rgb(
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+#if IMAGE_DST
+    __write_only image2d_t dstA,
+#else
+    __global uchar *dstA,
+#endif
+    int dstPitchA,
+    int writeAlpha // 出力にアルファ面があるときは、packed形式の4バイト目を書き出す
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -2322,9 +2415,17 @@ __kernel void kernel_crop_rgb32_rgb(
         TypeOut pixR = (TypeOut)BIT_DEPTH_CONV(pix.x);
         TypeOut pixG = (TypeOut)BIT_DEPTH_CONV(pix.y);
         TypeOut pixB = (TypeOut)BIT_DEPTH_CONV(pix.z);
+        int dstPitch = dstPitchR;
         STORE(dstR, dst_x, dst_y, pixR);
+        dstPitch = dstPitchG;
         STORE(dstG, dst_x, dst_y, pixG);
+        dstPitch = dstPitchB;
         STORE(dstB, dst_x, dst_y, pixB);
+        if (writeAlpha) {
+            TypeOut pixA = (TypeOut)BIT_DEPTH_CONV(pix.w);
+            dstPitch = dstPitchA;
+            STORE(dstA, dst_x, dst_y, pixA);
+        }
     }
 }
 
@@ -2338,7 +2439,9 @@ __kernel void kernel_crop_bgr32_rgb(
     __global uchar *dstG,
     __global uchar *dstB,
 #endif
-    int dstPitch,
+    int dstPitchR,
+    int dstPitchG,
+    int dstPitchB,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2350,7 +2453,14 @@ __kernel void kernel_crop_bgr32_rgb(
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+#if IMAGE_DST
+    __write_only image2d_t dstA,
+#else
+    __global uchar *dstA,
+#endif
+    int dstPitchA,
+    int writeAlpha // 出力にアルファ面があるときは、packed形式の4バイト目を書き出す
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -2362,9 +2472,17 @@ __kernel void kernel_crop_bgr32_rgb(
         TypeOut pixR = (TypeOut)BIT_DEPTH_CONV(pix.x);
         TypeOut pixG = (TypeOut)BIT_DEPTH_CONV(pix.y);
         TypeOut pixB = (TypeOut)BIT_DEPTH_CONV(pix.z);
+        int dstPitch = dstPitchR;
         STORE(dstR, dst_x, dst_y, pixR);
+        dstPitch = dstPitchG;
         STORE(dstG, dst_x, dst_y, pixG);
+        dstPitch = dstPitchB;
         STORE(dstB, dst_x, dst_y, pixB);
+        if (writeAlpha) {
+            TypeOut pixA = (TypeOut)BIT_DEPTH_CONV(pix.w);
+            dstPitch = dstPitchA;
+            STORE(dstA, dst_x, dst_y, pixA);
+        }
     }
 }
 
@@ -2378,7 +2496,9 @@ __kernel void kernel_crop_gbr32_rgb(
     __global uchar *dstG,
     __global uchar *dstB,
 #endif
-    int dstPitch,
+    int dstPitchR,
+    int dstPitchG,
+    int dstPitchB,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2390,7 +2510,14 @@ __kernel void kernel_crop_gbr32_rgb(
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+#if IMAGE_DST
+    __write_only image2d_t dstA,
+#else
+    __global uchar *dstA,
+#endif
+    int dstPitchA,
+    int writeAlpha // 出力にアルファ面があるときは、packed形式の4バイト目を書き出す
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -2402,9 +2529,17 @@ __kernel void kernel_crop_gbr32_rgb(
         TypeOut pixR = (TypeOut)BIT_DEPTH_CONV(pix.x);
         TypeOut pixG = (TypeOut)BIT_DEPTH_CONV(pix.y);
         TypeOut pixB = (TypeOut)BIT_DEPTH_CONV(pix.z);
+        int dstPitch = dstPitchR;
         STORE(dstR, dst_x, dst_y, pixR);
+        dstPitch = dstPitchG;
         STORE(dstG, dst_x, dst_y, pixG);
+        dstPitch = dstPitchB;
         STORE(dstB, dst_x, dst_y, pixB);
+        if (writeAlpha) {
+            TypeOut pixA = (TypeOut)BIT_DEPTH_CONV(pix.w);
+            dstPitch = dstPitchA;
+            STORE(dstA, dst_x, dst_y, pixA);
+        }
     }
 }
 
@@ -2418,7 +2553,9 @@ __kernel void kernel_crop_rbg32_rgb(
     __global uchar *dstG,
     __global uchar *dstB,
 #endif
-    int dstPitch,
+    int dstPitchR,
+    int dstPitchG,
+    int dstPitchB,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2430,7 +2567,14 @@ __kernel void kernel_crop_rbg32_rgb(
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+#if IMAGE_DST
+    __write_only image2d_t dstA,
+#else
+    __global uchar *dstA,
+#endif
+    int dstPitchA,
+    int writeAlpha // 出力にアルファ面があるときは、packed形式の4バイト目を書き出す
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -2442,9 +2586,17 @@ __kernel void kernel_crop_rbg32_rgb(
         TypeOut pixR = (TypeOut)BIT_DEPTH_CONV(pix.x);
         TypeOut pixG = (TypeOut)BIT_DEPTH_CONV(pix.y);
         TypeOut pixB = (TypeOut)BIT_DEPTH_CONV(pix.z);
+        int dstPitch = dstPitchR;
         STORE(dstR, dst_x, dst_y, pixR);
+        dstPitch = dstPitchG;
         STORE(dstG, dst_x, dst_y, pixG);
+        dstPitch = dstPitchB;
         STORE(dstB, dst_x, dst_y, pixB);
+        if (writeAlpha) {
+            TypeOut pixA = (TypeOut)BIT_DEPTH_CONV(pix.w);
+            dstPitch = dstPitchA;
+            STORE(dstA, dst_x, dst_y, pixA);
+        }
     }
 }
 
@@ -2458,7 +2610,9 @@ __kernel void kernel_crop_ayuv_yv12(
     __global uchar *dstU,
     __global uchar *dstV,
 #endif
-    int dstPitch,
+    int dstPitchY,
+    int dstPitchU,
+    int dstPitchV,
     int dstWidth,
     int dstHeight,
 #if IMAGE_SRC
@@ -2492,11 +2646,14 @@ __kernel void kernel_crop_ayuv_yv12(
         TypeOut pixY11 = (TypeOut)BIT_DEPTH_CONV(pixSrc11.z);
         TypeOut pixU   = (TypeOut)BIT_DEPTH_CONV_AVG(pixSrc00.y, pixSrc10.y);
         TypeOut pixV   = (TypeOut)BIT_DEPTH_CONV_AVG(pixSrc00.x, pixSrc10.x);
+        int dstPitch = dstPitchY;
         STORE(dstY, dst_x_Y+0, dst_y_Y+0, pixY00);
         STORE(dstY, dst_x_Y+1, dst_y_Y+0, pixY01);
         STORE(dstY, dst_x_Y+0, dst_y_Y+1, pixY10);
         STORE(dstY, dst_x_Y+1, dst_y_Y+1, pixY11);
+        dstPitch = dstPitchU;
         STORE(dstU, dst_x_C,   dst_y_C,   pixU);
+        dstPitch = dstPitchV;
         STORE(dstV, dst_x_C,   dst_y_C,   pixV);
     }
 }
@@ -2519,7 +2676,9 @@ __kernel void kernel_crop_yuv444_ayuv(
     __global uchar *srcU,
     __global uchar *srcV,
 #endif
-    int srcPitch,
+    int srcPitchY,
+    int srcPitchU,
+    int srcPitchV,
     int srcWidth,
     int srcHeight,
     int cropX,
@@ -2531,8 +2690,11 @@ __kernel void kernel_crop_yuv444_ayuv(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchY;
         const int pixY = LOAD(srcY, loadx, loady);
+        srcPitch = srcPitchU;
         const int pixU = LOAD(srcU, loadx, loady);
+        srcPitch = srcPitchV;
         const int pixV = LOAD(srcV, loadx, loady);
         TypeOut4 pix;
         pix.w = 0;
@@ -2557,7 +2719,9 @@ __kernel void kernel_crop_yuv444_y410(
     __global uchar *srcU,
     __global uchar *srcV,
 #endif
-    int srcPitch,
+    int srcPitchY,
+    int srcPitchU,
+    int srcPitchV,
     int srcWidth,
     int srcHeight,
     int cropX,
@@ -2569,8 +2733,11 @@ __kernel void kernel_crop_yuv444_y410(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchY;
         const uint pixY = (uint)BIT_DEPTH_CONV(LOAD(srcY, loadx, loady));
+        srcPitch = srcPitchU;
         const uint pixU = (uint)BIT_DEPTH_CONV(LOAD(srcU, loadx, loady));
+        srcPitch = srcPitchV;
         const uint pixV = (uint)BIT_DEPTH_CONV(LOAD(srcV, loadx, loady));
         *(__global uint *)(&dst[dst_y * dstPitch + dst_x * sizeof(uint)]) = pixU | (pixY << 10) | (pixV << 20);
     }
@@ -2590,7 +2757,9 @@ __kernel void kernel_crop_yuv444_y416(
     __global uchar *srcU,
     __global uchar *srcV,
 #endif
-    int srcPitch,
+    int srcPitchY,
+    int srcPitchU,
+    int srcPitchV,
     int srcWidth,
     int srcHeight,
     int cropX,
@@ -2602,8 +2771,11 @@ __kernel void kernel_crop_yuv444_y416(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchY;
         const ushort pixY = (ushort)BIT_DEPTH_CONV(LOAD(srcY, loadx, loady));
+        srcPitch = srcPitchU;
         const ushort pixU = (ushort)BIT_DEPTH_CONV(LOAD(srcU, loadx, loady));
+        srcPitch = srcPitchV;
         const ushort pixV = (ushort)BIT_DEPTH_CONV(LOAD(srcV, loadx, loady));
         *(__global ushort4 *)(&dst[dst_y * dstPitch + dst_x * sizeof(ushort4)]) = (ushort4)(pixU, pixY, pixV, 0);
     }
@@ -2627,11 +2799,20 @@ __kernel void kernel_crop_rgb_rgb32(
     __global uchar *srcG,
     __global uchar *srcB,
 #endif
-    int srcPitch,
+    int srcPitchR,
+    int srcPitchG,
+    int srcPitchB,
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+#if IMAGE_SRC
+    __read_only image2d_t srcA,
+#else
+    __global uchar *srcA,
+#endif
+    int srcPitchA,
+    int hasAlpha // 入力にアルファ面があるときは、packed形式の4バイト目に書き出す
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -2639,14 +2820,22 @@ __kernel void kernel_crop_rgb_rgb32(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchR;
         const int pixR = LOAD(srcR, loadx, loady);
+        srcPitch = srcPitchG;
         const int pixG = LOAD(srcG, loadx, loady);
+        srcPitch = srcPitchB;
         const int pixB = LOAD(srcB, loadx, loady);
         TypeOut4 pixRGB;
         pixRGB.x = BIT_DEPTH_CONV(pixR);
         pixRGB.y = BIT_DEPTH_CONV(pixG);
         pixRGB.z = BIT_DEPTH_CONV(pixB);
         pixRGB.w = 0;
+        if (hasAlpha) {
+            srcPitch = srcPitchA;
+            const int pixA = LOAD(srcA, loadx, loady);
+            pixRGB.w = BIT_DEPTH_CONV(pixA);
+        }
         TypeOut4 pix = rgb3_to_rgb_packed(pixRGB, RGB_ORDER_RGB);
         STORE_AYUV(dst, dst_x, dst_y, pix);
     }
@@ -2670,11 +2859,20 @@ __kernel void kernel_crop_rgb_bgr32(
     __global uchar *srcG,
     __global uchar *srcB,
 #endif
-    int srcPitch,
+    int srcPitchR,
+    int srcPitchG,
+    int srcPitchB,
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+#if IMAGE_SRC
+    __read_only image2d_t srcA,
+#else
+    __global uchar *srcA,
+#endif
+    int srcPitchA,
+    int hasAlpha // 入力にアルファ面があるときは、packed形式の4バイト目に書き出す
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -2682,14 +2880,22 @@ __kernel void kernel_crop_rgb_bgr32(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchR;
         const int pixR = LOAD(srcR, loadx, loady);
+        srcPitch = srcPitchG;
         const int pixG = LOAD(srcG, loadx, loady);
+        srcPitch = srcPitchB;
         const int pixB = LOAD(srcB, loadx, loady);
         TypeOut4 pixRGB;
         pixRGB.x = BIT_DEPTH_CONV(pixR);
         pixRGB.y = BIT_DEPTH_CONV(pixG);
         pixRGB.z = BIT_DEPTH_CONV(pixB);
         pixRGB.w = 0;
+        if (hasAlpha) {
+            srcPitch = srcPitchA;
+            const int pixA = LOAD(srcA, loadx, loady);
+            pixRGB.w = BIT_DEPTH_CONV(pixA);
+        }
         TypeOut4 pix = rgb3_to_rgb_packed(pixRGB, RGB_ORDER_BGR);
         STORE_AYUV(dst, dst_x, dst_y, pix);
     }
@@ -2713,11 +2919,20 @@ __kernel void kernel_crop_rgb_gbr32(
     __global uchar *srcG,
     __global uchar *srcB,
 #endif
-    int srcPitch,
+    int srcPitchR,
+    int srcPitchG,
+    int srcPitchB,
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+#if IMAGE_SRC
+    __read_only image2d_t srcA,
+#else
+    __global uchar *srcA,
+#endif
+    int srcPitchA,
+    int hasAlpha // 入力にアルファ面があるときは、packed形式の4バイト目に書き出す
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -2725,14 +2940,22 @@ __kernel void kernel_crop_rgb_gbr32(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchR;
         const int pixR = LOAD(srcR, loadx, loady);
+        srcPitch = srcPitchG;
         const int pixG = LOAD(srcG, loadx, loady);
+        srcPitch = srcPitchB;
         const int pixB = LOAD(srcB, loadx, loady);
         TypeOut4 pixRGB;
         pixRGB.x = BIT_DEPTH_CONV(pixR);
         pixRGB.y = BIT_DEPTH_CONV(pixG);
         pixRGB.z = BIT_DEPTH_CONV(pixB);
         pixRGB.w = 0;
+        if (hasAlpha) {
+            srcPitch = srcPitchA;
+            const int pixA = LOAD(srcA, loadx, loady);
+            pixRGB.w = BIT_DEPTH_CONV(pixA);
+        }
         TypeOut4 pix = rgb3_to_rgb_packed(pixRGB, RGB_ORDER_GBR);
         STORE_AYUV(dst, dst_x, dst_y, pix);
     }
@@ -2756,11 +2979,20 @@ __kernel void kernel_crop_rgb_rbg32(
     __global uchar *srcG,
     __global uchar *srcB,
 #endif
-    int srcPitch,
+    int srcPitchR,
+    int srcPitchG,
+    int srcPitchB,
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+#if IMAGE_SRC
+    __read_only image2d_t srcA,
+#else
+    __global uchar *srcA,
+#endif
+    int srcPitchA,
+    int hasAlpha // 入力にアルファ面があるときは、packed形式の4バイト目に書き出す
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -2768,14 +3000,22 @@ __kernel void kernel_crop_rgb_rbg32(
     if (dst_x < dstWidth && dst_y < dstHeight) {
         const int loadx = dst_x + cropX;
         const int loady = dst_y + cropY;
+        int srcPitch = srcPitchR;
         const int pixR = LOAD(srcR, loadx, loady);
+        srcPitch = srcPitchG;
         const int pixG = LOAD(srcG, loadx, loady);
+        srcPitch = srcPitchB;
         const int pixB = LOAD(srcB, loadx, loady);
         TypeOut4 pixRGB;
         pixRGB.x = BIT_DEPTH_CONV(pixR);
         pixRGB.y = BIT_DEPTH_CONV(pixG);
         pixRGB.z = BIT_DEPTH_CONV(pixB);
         pixRGB.w = 0;
+        if (hasAlpha) {
+            srcPitch = srcPitchA;
+            const int pixA = LOAD(srcA, loadx, loady);
+            pixRGB.w = BIT_DEPTH_CONV(pixA);
+        }
         TypeOut4 pix = rgb3_to_rgb_packed(pixRGB, RGB_ORDER_RBG);
         STORE_AYUV(dst, dst_x, dst_y, pix);
     }

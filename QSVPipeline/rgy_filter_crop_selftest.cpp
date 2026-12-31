@@ -328,6 +328,7 @@ struct Options {
     sInputCrop crop = initCrop();
     tstring mem = _T("buffer");
     tstring interlace = _T("0");
+    bool unevenPitch = false; // GPU側の面ごとにpitchを変える
     RGY_SIMD simd = RGY_SIMD::SIMD_ALL;
     bool verbose = false;
 };
@@ -374,6 +375,9 @@ static bool parseOptions(const tstring& options, Options& prm) {
         } else if (key == _T("interlace")) {
             prm.interlace = value;
             valid = value == _T("0") || value == _T("1") || value == _T("all");
+        } else if (key == _T("pitch")) {
+            valid = value == _T("default") || value == _T("uneven");
+            prm.unevenPitch = value == _T("uneven");
         } else if (key == _T("simd")) {
             valid = value == _T("none");
             prm.simd = RGY_SIMD::NONE;
@@ -396,6 +400,21 @@ static bool sizeValid(const RGY_CSP csp, const Size& size) {
     const auto chroma = RGY_CSP_CHROMA_FORMAT[csp];
     if (chroma == RGY_CHROMAFMT_YUV420) return (size.width & 1) == 0 && (size.height & 1) == 0;
     if (chroma == RGY_CHROMAFMT_YUV422) return (size.width & 1) == 0;
+    return true;
+}
+
+// 面のpitchを取り違えるカーネルを検出するため、第2面以降のバッファをpitchの異なるものに作り直す。
+// 解放はRGYCLFrameのデストラクタが行う。
+static bool makePitchUneven(const RGYOpenCLContext& cl, RGYCLFrame& frame) {
+    for (int i = 1; i < RGY_CSP_PLANES[frame.frame.csp]; i++) {
+        const int pitch = frame.frame.pitch[i] + 256 * i;
+        cl_int err = CL_SUCCESS;
+        cl_mem mem = clCreateBuffer(cl.context(), CL_MEM_READ_WRITE, (size_t)pitch * getPlane(&frame.frame, (RGY_PLANE)i).height, nullptr, &err);
+        if (err != CL_SUCCESS) return false;
+        clReleaseMemObject((cl_mem)frame.frame.ptr[i]);
+        frame.frame.ptr[i] = (uint8_t *)mem;
+        frame.frame.pitch[i] = pitch;
+    }
     return true;
 }
 
@@ -507,6 +526,15 @@ private:
             input.info.pitch[0], getPlane(&input.info, RGY_PLANE_C).pitch[0],
             cpuOut.info.pitch[0], getPlane(&cpuOut.info, RGY_PLANE_C).pitch[0],
             c.size.height, outHeight, 0, 1, crop);
+        // パイプラインのRGYConvertCSP::runと同じ条件・面のオフセットでアルファを写す。
+        if (const auto alpha = get_copy_alpha_func(c.from, c.to); alpha) {
+            const int dstPlaneOffset = RGY_CSP_PLANES[c.from] - 1;
+            const int srcPlaneOffset = RGY_CSP_PLANES[c.to] - 1;
+            alpha(dst + dstPlaneOffset, (const void **)src + srcPlaneOffset, c.size.width,
+                input.info.pitch[0], getPlane(&input.info, RGY_PLANE_C).pitch[0],
+                cpuOut.info.pitch[0], getPlane(&cpuOut.info, RGY_PLANE_C).pitch[0],
+                c.size.height, outHeight, 0, 1, crop);
+        }
 
         auto dev = m_cl->createFrameBuffer(c.size.width, c.size.height, c.from, RGY_CSP_BIT_DEPTH[c.from]);
         auto dstCheck = m_cl->createFrameBuffer(outWidth, outHeight, c.to, RGY_CSP_BIT_DEPTH[c.to]);
@@ -526,6 +554,10 @@ private:
                 mes = _T(" createFrameBufferが出力の行幅を確保できない");
                 return Result::UNSUP_GPU;
             }
+        }
+        if (m_prm.unevenPitch && (!makePitchUneven(*m_cl, *dev) || !makePitchUneven(*m_cl, *dstCheck))) {
+            mes = _T(" GPUバッファの確保に失敗");
+            return Result::ERR;
         }
         dev->frame.picstruct = RGY_PICSTRUCT_FRAME;
         auto err = transferFrame(m_cl->queue(), dev->frame, input, true);
@@ -547,7 +579,8 @@ private:
             mes = strsprintf(_T(" init: %s"), get_err_mes(err));
             return errorResult(err, true);
         }
-        RGYFrameInfo *outputs[1] = { nullptr };
+        // pitchを変える場合は、フィルタ内部のバッファではなく作り直したバッファへ出力させる。
+        RGYFrameInfo *outputs[1] = { m_prm.unevenPitch ? &dstCheck->frame : nullptr };
         int outputNum = 0;
         err = filter.filter(&dev->frame, outputs, &outputNum, m_cl->queue());
         if (err != RGY_ERR_NONE) {
