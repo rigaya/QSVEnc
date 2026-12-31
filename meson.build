@@ -748,6 +748,7 @@ qsvpipeline_sources = files(
   'QSVPipeline/rgy_filter_colorspace.cpp',
   'QSVPipeline/rgy_filter_convolution3d.cpp',
   'QSVPipeline/rgy_filter_crop.cpp',
+  'QSVPipeline/rgy_filter_crop_selftest.cpp',
   'QSVPipeline/rgy_filter_curves.cpp',
   'QSVPipeline/rgy_filter_deband.cpp',
   'QSVPipeline/rgy_filter_decimate.cpp',
