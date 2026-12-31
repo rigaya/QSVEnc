@@ -405,10 +405,14 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
         };
         const bool vectorStore = !isImageMemory(planeDstC.mem_type)
             && !isImageMemory(planeSrcU.mem_type) && !isImageMemory(planeSrcV.mem_type);
-        RGYWorkSize global(vectorStore ? (planeSrcU.width + 3) / 4 : planeSrcU.width, planeSrcU.height);
+        // 起動範囲とカーネルの境界判定は出力側の色差サイズ(crop後)を使う。
+        // 入力側のサイズを渡すと、cropした分だけ出力の行幅と高さを超えて書き込む。
+        const int uvWidth = planeDstC.width >> 1;
+        const int uvHeight = planeDstC.height;
+        RGYWorkSize global(vectorStore ? (uvWidth + 3) / 4 : uvWidth, uvHeight);
         auto err = copyProgram->kernel("kernel_crop_yv12_nv12").config(queue, local, global, wait_events, event).launch(
             (cl_mem)planeDstC.ptr[0], planeDstC.pitch[0],
-            (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0], planeSrcU.pitch[0], planeSrcV.pitch[0], planeSrcU.width, planeSrcU.height,
+            (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0], planeSrcU.pitch[0], planeSrcV.pitch[0], uvWidth, uvHeight,
             pCropParam->crop.e.left, pCropParam->crop.e.up);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_nv12_yv12 (convertCspFromYV12(%s -> %s)): %s.\n"),
