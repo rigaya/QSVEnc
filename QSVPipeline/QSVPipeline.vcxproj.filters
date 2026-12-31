@@ -216,6 +216,9 @@
     <ClCompile Include="rgy_filter_crop_selftest.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
+    <ClCompile Include="rgy_filter_crop_selftest_common.cpp">
+      <Filter>ソース ファイル</Filter>
+    </ClCompile>
     <ClCompile Include="qsv_vpp_mfx.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
@@ -969,6 +972,9 @@
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
     <ClInclude Include="rgy_filter_crop_selftest.h">
+      <Filter>ヘッダー ファイル</Filter>
+    </ClInclude>
+    <ClInclude Include="rgy_filter_crop_selftest_common.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
     <ClInclude Include="rgy_dummy_load.h">
