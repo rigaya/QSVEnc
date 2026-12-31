@@ -84,7 +84,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromNV12(RGYFrameInfo *pOutputFrame, const R
             (cl_mem)planeSrcY.ptr[0], (cl_mem)planeSrcC.ptr[0],
             planeSrcY.pitch[0], planeSrcC.pitch[0], pInputFrame->width, pInputFrame->height, pCropParam->crop.e.left, pCropParam->crop.e.up,
             pCropParam->matrix, pCropParam->colorrange == RGY_COLORRANGE_FULL ? 1 : 0,
-            pCropParam->chroma420Interpolate ? 1 : 0);
+            pCropParam->chroma420Interpolate ? 1 : 0,
+            interlaced(*pInputFrame) ? 1 : 0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_nv12_rgb (convertCspFromNV12(RGB)(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -188,7 +189,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromNV12(RGYFrameInfo *pOutputFrame, const R
         auto err = copyProgram->kernel("kernel_crop_nv12_yuv444_f32").config(queue, local, global, wait_events, event).launch(
             (cl_mem)planeDstU.ptr[0], (cl_mem)planeDstV.ptr[0], planeDstU.pitch[0], planeDstV.pitch[0], planeDstU.width, planeDstU.height,
             (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], planeSrc.width >> 1, planeSrc.height,
-            pCropParam->crop.e.left, pCropParam->crop.e.up);
+            pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_nv12_yuv444_f32 (convertCspFromNV12(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -203,7 +205,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromNV12(RGYFrameInfo *pOutputFrame, const R
         auto err = copyProgram->kernel("kernel_crop_nv12_yuv444").config(queue, local, global, wait_events, event).launch(
             (cl_mem)planeDstU.ptr[0], (cl_mem)planeDstV.ptr[0], planeDstU.pitch[0], planeDstV.pitch[0], planeDstU.width, planeDstU.height,
             (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], planeSrc.width >> 1, planeSrc.height,
-            pCropParam->crop.e.left, pCropParam->crop.e.up);
+            pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromNV12(U)(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -253,7 +256,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
             (cl_mem)planeSrcY.ptr[0], (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0],
             planeSrcY.pitch[0], planeSrcU.pitch[0], planeSrcV.pitch[0], planeSrcY.width, planeSrcY.height, pCropParam->crop.e.left, pCropParam->crop.e.up,
             pCropParam->matrix, pCropParam->colorrange == RGY_COLORRANGE_FULL ? 1 : 0,
-            pCropParam->chroma420Interpolate ? 1 : 0);
+            pCropParam->chroma420Interpolate ? 1 : 0,
+            interlaced(*pInputFrame) ? 1 : 0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_yv12_rgb (convertCspFromYV12(RGB)(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -273,7 +277,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
             pOutputFrame->pitch[0], pOutputFrame->width, pOutputFrame->height,
             (cl_mem)planeSrcY.ptr[0], (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0],
             planeSrcY.pitch[0], planeSrcU.pitch[0], planeSrcV.pitch[0], pInputFrame->width, pInputFrame->height,
-            pCropParam->crop.e.left, pCropParam->crop.e.up);
+            pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromYV12(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -444,7 +449,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
             auto err = copyProgram->kernel("kernel_crop_c_yv12_yuv444_f32").config(queue, local, global, wait_events, event).launch(
                 (cl_mem)planeDst.ptr[0], planeDst.pitch[0], planeDst.width, planeDst.height,
                 (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], planeSrc.width, planeSrc.height,
-                pCropParam->crop.e.left, pCropParam->crop.e.up);
+                pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_c_yv12_yuv444_f32 (convertCspFromYV12(%s -> %s)): %s.\n"),
                     RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -459,7 +465,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYV12(RGYFrameInfo *pOutputFrame, const R
             RGYWorkSize global(planeSrc.width, planeSrc.height);
             auto err = copyProgram->kernel("kernel_crop_c_yv12_yuv444").config(queue, local, global, wait_events, event).launch(
                 (cl_mem)planeDst.ptr[0], planeDst.pitch[0], planeDst.width, planeDst.height,
-                (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], planeSrc.width, planeSrc.height, pCropParam->crop.e.left, pCropParam->crop.e.up);
+                (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], planeSrc.width, planeSrc.height, pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromYV12(U)(%s -> %s)): %s.\n"),
                     RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -654,11 +661,13 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYUV444(RGYFrameInfo *pOutputFrame, const
             ? copyProgram->kernel("kernel_crop_c_yuv444_f32_nv12").config(queue, local, global, wait_events, event).launch(
                 (cl_mem)planeDstC.ptr[0], planeDstC.pitch[0], planeDstC.width >> 1, planeDstC.height,
                 (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0], planeSrcU.pitch[0], planeSrcV.pitch[0],
-                pCropParam->crop.e.left, pCropParam->crop.e.up)
+                pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0)
             : copyProgram->kernel("kernel_crop_c_yuv444_nv12").config(queue, local, global, wait_events, event).launch(
                 (cl_mem)planeDstC.ptr[0], planeDstC.pitch[0], planeDstC.width >> 1, planeDstC.height,
                 (cl_mem)planeSrcU.ptr[0], (cl_mem)planeSrcV.ptr[0], planeSrcU.pitch[0], planeSrcV.pitch[0], planeSrcU.width, planeSrcU.height,
-                pCropParam->crop.e.left, pCropParam->crop.e.up);
+                pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_c_yuv444_nv12 (convertCspFromYUV444(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -677,11 +686,13 @@ RGY_ERR RGYFilterCspCrop::convertCspFromYUV444(RGYFrameInfo *pOutputFrame, const
             auto err = (pInputFrame->csp == RGY_CSP_YUV444_F32)
                 ? copyProgram->kernel("kernel_crop_c_yuv444_f32_yv12").config(queue, local, global, wait_events, event).launch(
                     (cl_mem)planeDst.ptr[0], planeDst.pitch[0], planeDst.width, planeDst.height,
-                    (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], pCropParam->crop.e.left, pCropParam->crop.e.up)
+                    (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0)
                 : copyProgram->kernel("kernel_crop_c_yuv444_yv12").config(queue, local, global, wait_events, event).launch(
                     (cl_mem)planeDst.ptr[0], planeDst.pitch[0], planeDst.width, planeDst.height,
                     (cl_mem)planeSrc.ptr[0], planeSrc.pitch[0], planeSrc.width, planeSrc.height,
-                    pCropParam->crop.e.left, pCropParam->crop.e.up);
+                    pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_copy_plane (convertCspFromYUV444(U)(%s -> %s)): %s.\n"),
                     RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -749,7 +760,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromAYUVPacked444(RGYFrameInfo *pOutputFrame
             (cl_mem)planeDstY.ptr[0], (cl_mem)planeDstU.ptr[0], (cl_mem)planeDstV.ptr[0],
             planeDstY.pitch[0], planeDstU.pitch[0], planeDstV.pitch[0], planeDstY.width, planeDstY.height,
             (cl_mem)pInputFrame->ptr[0], pInputFrame->pitch[0], pInputFrame->width, pInputFrame->height,
-            pCropParam->crop.e.left, pCropParam->crop.e.up);
+            pCropParam->crop.e.left, pCropParam->crop.e.up,
+            interlaced(*pInputFrame) ? 1 : 0);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_ayuv_yv12 (convertCspFromAYUVPacked444(%s -> %s)): %s.\n"),
                 RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));

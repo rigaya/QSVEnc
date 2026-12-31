@@ -250,6 +250,55 @@ void yuv420_yuv444_no_bitdepth_change(
     *pixDst22 = (v21 + v22 + 1) >> 1;
 }
 
+// インタレの420色差で、輝度行lumaY(入力フレーム上の行)に使う色差の2行と重み(8分のcurWeight)を求める。
+// 色差は同じフィールドの行(2行おき)だけから補間し、[cyMin, cyMax]の外になる場合は端の行を複製する。
+// cropの上端が4の倍数のとき、CPU側(convert_cspのインタレ版)と同じ結果になる。
+inline void chroma420_field_rows(int lumaY, int cyMin, int cyMax, int *cur, int *other, int *curWeight) {
+    int line = ((lumaY >> 2) << 1) + (lumaY & 1);
+    if (line < cyMin) line = min(line + 2, cyMax);
+    if (line > cyMax) line = max(line - 2, cyMin);
+    const int phase = lumaY & 3;
+    // 4行周期の前半は前の色差行、後半は次の色差行と混ぜる。
+    const int next = (phase < 2) ? line - 2 : line + 2;
+    *cur = line;
+    *other = (next < cyMin || next > cyMax) ? line : next;
+    *curWeight = (phase == 0 || phase == 3) ? 7 : 5;
+}
+
+// インタレの420→444を出力1行分(横2画素)行う。丸めと横の平均の順はプログレッシブと同じ。
+void conv_c_yuv420_yuv444_field_row(
+#if IMAGE_DST
+    __write_only image2d_t dst,
+#else
+    __global uchar *dst,
+#endif
+    const int dstPitch,
+    const int dst_x, const int dst_y,
+    int cur1, int cur2,
+    int other1, int other2,
+    int curWeight
+) {
+    const int v1 = conv_bit_depth(cur1 * curWeight + other1 * (8 - curWeight), in_bit_depth, out_bit_depth - out_shift, 3);
+    const int v2 = conv_bit_depth(cur2 * curWeight + other2 * (8 - curWeight), in_bit_depth, out_bit_depth - out_shift, 3);
+
+    STORE(dst, dst_x+0, dst_y, (TypeOut)(v1 << out_shift));
+    STORE(dst, dst_x+1, dst_y, (TypeOut)(((v1 + v2 + 1) >> 1) << out_shift));
+}
+
+// 入力ビット深度のままインタレの420→444を1行分行う版。
+void yuv420_yuv444_field_row_no_bitdepth_change(
+    int *pixDst1, int *pixDst2,
+    int cur1, int cur2,
+    int other1, int other2,
+    int curWeight
+) {
+    const int v1 = (cur1 * curWeight + other1 * (8 - curWeight) + 4) >> 3;
+    const int v2 = (cur2 * curWeight + other2 * (8 - curWeight) + 4) >> 3;
+
+    *pixDst1 = v1;
+    *pixDst2 = (v1 + v2 + 1) >> 1;
+}
+
 void conv_c_yuv420_yuv444(
 #if IMAGE_DST
     __write_only image2d_t dst,
@@ -570,7 +619,8 @@ __kernel void kernel_crop_nv12_yuv444(
     int srcWidth,
     int srcHeight,
     int cropX,     // 輝度と同じcropを想定
-    int cropY      // 輝度と同じcropを想定
+    int cropY,
+    int interlaced
 ) {
     const int src_x = get_global_id(0);
     const int src_y = get_global_id(1);
@@ -585,6 +635,21 @@ __kernel void kernel_crop_nv12_yuv444(
         const int cyMin = cropY >> 1;
         const int cxMax = min((cropX >> 1) + ((dstWidth  + 1) >> 1), srcWidth) - 1;
         const int cyMax = min((cropY >> 1) + ((dstHeight + 1) >> 1), srcHeight) - 1;
+        if (interlaced) {
+            const int x1 = min(loadx+1, cxMax);
+            for (int i = 0; i < 2 && dst_y + i < dstHeight; i++) {
+                int cur, other, curWeight;
+                chroma420_field_rows(cropY + dst_y + i, cyMin, cyMax, &cur, &other, &curWeight);
+                TypeIn curU1, curV1, curU2, curV2, otherU1, otherV1, otherU2, otherV2;
+                LOAD_NV12_UV(src, curU1,   curV1,   loadx, cur,   0, 0);
+                LOAD_NV12_UV(src, curU2,   curV2,   x1,    cur,   0, 0);
+                LOAD_NV12_UV(src, otherU1, otherV1, loadx, other, 0, 0);
+                LOAD_NV12_UV(src, otherU2, otherV2, x1,    other, 0, 0);
+                conv_c_yuv420_yuv444_field_row(dstU, dstPitchU, dst_x, dst_y + i, curU1, curU2, otherU1, otherU2, curWeight);
+                conv_c_yuv420_yuv444_field_row(dstV, dstPitchV, dst_x, dst_y + i, curV1, curV2, otherV1, otherV2, curWeight);
+            }
+            return;
+        }
         TypeIn pixSrcU01, pixSrcV01, pixSrcU02, pixSrcV02;
         TypeIn pixSrcU11, pixSrcV11, pixSrcU12, pixSrcV12;
         TypeIn pixSrcU21, pixSrcV21, pixSrcU22, pixSrcV22;
@@ -616,7 +681,8 @@ __kernel void kernel_crop_nv12_yuv444_f32(
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+    int interlaced
 ) {
     const int x = get_global_id(0);
     const int y = get_global_id(1);
@@ -626,22 +692,36 @@ __kernel void kernel_crop_nv12_yuv444_f32(
         const int lumaY = y + cropY;
         const int sx0 = min(lumaX >> 1, srcWidth - 1);
         const int sx1 = (lumaX & 1) ? min(sx0 + 1, min((cropX + dstWidth - 1) >> 1, srcWidth - 1)) : sx0;
-        const int sy0 = min(lumaY >> 1, srcHeight - 1);
-        const int sy1 = (lumaY & 1)
+        int sy0 = min(lumaY >> 1, srcHeight - 1);
+        int sy1 = (lumaY & 1)
             ? min(sy0 + 1, min((cropY + dstHeight - 1) >> 1, srcHeight - 1))
             : max(sy0 - 1, cropY >> 1);
+        float wy = 0.25f; // sy1の重み
+        if (interlaced) {
+            int curWeight;
+            chroma420_field_rows(lumaY, cropY >> 1, min((cropY + dstHeight - 1) >> 1, srcHeight - 1), &sy0, &sy1, &curWeight);
+            wy = (8 - curWeight) * 0.125f;
+        }
         TypeIn u00, v00, u01, v01, u10, v10, u11, v11;
         LOAD_NV12_UV(src, u00, v00, sx0, sy0, 0, 0);
         LOAD_NV12_UV(src, u01, v01, sx1, sy0, 0, 0);
         LOAD_NV12_UV(src, u10, v10, sx0, sy1, 0, 0);
         LOAD_NV12_UV(src, u11, v11, sx1, sy1, 0, 0);
-        const float u0 = mix(convert_float(u00), convert_float(u10), 0.25f);
-        const float u1 = mix(convert_float(u01), convert_float(u11), 0.25f);
-        const float v0 = mix(convert_float(v00), convert_float(v10), 0.25f);
-        const float v1 = mix(convert_float(v01), convert_float(v11), 0.25f);
+        const float u0 = mix(convert_float(u00), convert_float(u10), wy);
+        const float u1 = mix(convert_float(u01), convert_float(u11), wy);
+        const float v0 = mix(convert_float(v00), convert_float(v10), wy);
+        const float v1 = mix(convert_float(v01), convert_float(v11), wy);
         *(__global float *)(&dstU[y * dstPitchU + x * sizeof(float)]) = mix(u0, u1, 0.5f) / YUV_SAMPLE_MAX_IN;
         *(__global float *)(&dstV[y * dstPitchV + x * sizeof(float)]) = mix(v0, v1, 0.5f) / YUV_SAMPLE_MAX_IN;
     }
+}
+
+// インタレの444→420で、色差行cy(出力側)に使う輝度行の組を同じフィールドから選ぶ(cropの先頭を0とした行)。
+// 上フィールドは3:1、下フィールドは1:3で混ぜる。lumaHeightは出力の輝度の高さ。
+inline void chroma444_field_rows(int cy, int lumaHeight, int *first, int *second, int *firstWeight) {
+    *first = ((cy >> 1) << 2) + (cy & 1);
+    *second = (*first + 2 < lumaHeight) ? *first + 2 : *first;
+    *firstWeight = (cy & 1) ? 1 : 3;
 }
 
 __kernel void kernel_crop_c_yuv444_nv12(
@@ -665,7 +745,8 @@ __kernel void kernel_crop_c_yuv444_nv12(
     int srcWidth,
     int srcHeight,
     int cropX,     // 輝度と同じcropを想定
-    int cropY      // 輝度と同じcropを想定
+    int cropY,
+    int interlaced
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -676,6 +757,19 @@ __kernel void kernel_crop_c_yuv444_nv12(
         const int loadx = src_x + cropX;
         const int loady = src_y + cropY;
         int srcPitch = srcPitchU;
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(dst_y, dstHeight << 1, &first, &second, &weight);
+            const int pixU1 = LOAD(srcU, loadx, cropY + first);
+            const int pixU2 = LOAD(srcU, loadx, cropY + second);
+            srcPitch = srcPitchV;
+            const int pixV1 = LOAD(srcV, loadx, cropY + first);
+            const int pixV2 = LOAD(srcV, loadx, cropY + second);
+            const TypeOut fieldU = CONV_BIT_DEPTH_OUT(pixU1 * weight + pixU2 * (4 - weight), 2);
+            const TypeOut fieldV = CONV_BIT_DEPTH_OUT(pixV1 * weight + pixV2 * (4 - weight), 2);
+            STORE_NV12_UV(dst, dst_x, dst_y, fieldU, fieldV);
+            return;
+        }
         const TypeIn pixSrcU00 = LOAD(srcU, loadx+0, loady+0);
         const TypeIn pixSrcU10 = LOAD(srcU, loadx+0, loady+1);
         srcPitch = srcPitchV;
@@ -701,24 +795,34 @@ __kernel void kernel_crop_c_yuv444_f32_nv12(
     int srcPitchU,
     int srcPitchV,
     int cropX,
-    int cropY
+    int cropY,
+    int interlaced
 ) {
     const int x = get_global_id(0);
     const int y = get_global_id(1);
     if (x < dstWidth && y < dstHeight) {
         const int sx = (x << 1) + cropX;
-        const int sy = (y << 1) + cropY;
-        const float u00 = *(__global float *)(&srcU[(sy + 0) * srcPitchU + (sx + 0) * sizeof(float)]);
-        const float u01 = *(__global float *)(&srcU[(sy + 0) * srcPitchU + (sx + 1) * sizeof(float)]);
-        const float u10 = *(__global float *)(&srcU[(sy + 1) * srcPitchU + (sx + 0) * sizeof(float)]);
-        const float u11 = *(__global float *)(&srcU[(sy + 1) * srcPitchU + (sx + 1) * sizeof(float)]);
-        const float v00 = *(__global float *)(&srcV[(sy + 0) * srcPitchV + (sx + 0) * sizeof(float)]);
-        const float v01 = *(__global float *)(&srcV[(sy + 0) * srcPitchV + (sx + 1) * sizeof(float)]);
-        const float v10 = *(__global float *)(&srcV[(sy + 1) * srcPitchV + (sx + 0) * sizeof(float)]);
-        const float v11 = *(__global float *)(&srcV[(sy + 1) * srcPitchV + (sx + 1) * sizeof(float)]);
+        int sy = (y << 1) + cropY;
+        int sy1 = sy + 1;
+        float wy = 0.5f; // sy1の重み
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(y, dstHeight << 1, &first, &second, &weight);
+            sy = cropY + first;
+            sy1 = cropY + second;
+            wy = (4 - weight) * 0.25f;
+        }
+        const float u00 = *(__global float *)(&srcU[sy * srcPitchU + (sx + 0) * sizeof(float)]);
+        const float u01 = *(__global float *)(&srcU[sy * srcPitchU + (sx + 1) * sizeof(float)]);
+        const float u10 = *(__global float *)(&srcU[sy1 * srcPitchU + (sx + 0) * sizeof(float)]);
+        const float u11 = *(__global float *)(&srcU[sy1 * srcPitchU + (sx + 1) * sizeof(float)]);
+        const float v00 = *(__global float *)(&srcV[sy * srcPitchV + (sx + 0) * sizeof(float)]);
+        const float v01 = *(__global float *)(&srcV[sy * srcPitchV + (sx + 1) * sizeof(float)]);
+        const float v10 = *(__global float *)(&srcV[sy1 * srcPitchV + (sx + 0) * sizeof(float)]);
+        const float v11 = *(__global float *)(&srcV[sy1 * srcPitchV + (sx + 1) * sizeof(float)]);
         STORE_NV12_UV(dst, x, y,
-            encode_yuv_sample((u00 + u01 + u10 + u11) * 0.25f),
-            encode_yuv_sample((v00 + v01 + v10 + v11) * 0.25f));
+            encode_yuv_sample(mix((u00 + u01) * 0.5f, (u10 + u11) * 0.5f, wy)),
+            encode_yuv_sample(mix((v00 + v01) * 0.5f, (v10 + v11) * 0.5f, wy)));
     }
 }
 
@@ -880,7 +984,8 @@ __kernel void kernel_crop_c_yv12_yuv444(
     int srcWidth,
     int srcHeight,
     int cropX,     // 輝度と同じcropを想定
-    int cropY      // 輝度と同じcropを想定
+    int cropY,
+    int interlaced
 ) {
     const int src_x = get_global_id(0);
     const int src_y = get_global_id(1);
@@ -894,6 +999,19 @@ __kernel void kernel_crop_c_yv12_yuv444(
         const int cyMin = cropY >> 1;
         const int cxMax = min((cropX >> 1) + ((dstWidth  + 1) >> 1), srcWidth) - 1;
         const int cyMax = min((cropY >> 1) + ((dstHeight + 1) >> 1), srcHeight) - 1;
+        if (interlaced) {
+            const int x1 = min(loadx+1, cxMax);
+            for (int i = 0; i < 2 && dst_y + i < dstHeight; i++) {
+                int cur, other, curWeight;
+                chroma420_field_rows(cropY + dst_y + i, cyMin, cyMax, &cur, &other, &curWeight);
+                const int cur1 = LOAD(src, loadx, cur);
+                const int cur2 = LOAD(src, x1, cur);
+                const int other1 = LOAD(src, loadx, other);
+                const int other2 = LOAD(src, x1, other);
+                conv_c_yuv420_yuv444_field_row(dst, dstPitch, dst_x, dst_y + i, cur1, cur2, other1, other2, curWeight);
+            }
+            return;
+        }
         const int pixSrc01 = LOAD(src,     loadx,                max(loady-1, cyMin)          );
         const int pixSrc02 = LOAD(src, min(loadx+1, cxMax), max(loady-1, cyMin)          );
         const int pixSrc11 = LOAD(src,     loadx,                    loady                );
@@ -919,7 +1037,8 @@ __kernel void kernel_crop_c_yv12_yuv444_f32(
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+    int interlaced
 ) {
     const int x = get_global_id(0);
     const int y = get_global_id(1);
@@ -929,12 +1048,18 @@ __kernel void kernel_crop_c_yv12_yuv444_f32(
         const int lumaY = y + cropY;
         const int sx0 = min(lumaX >> 1, srcWidth - 1);
         const int sx1 = (lumaX & 1) ? min(sx0 + 1, min((cropX + dstWidth - 1) >> 1, srcWidth - 1)) : sx0;
-        const int sy0 = min(lumaY >> 1, srcHeight - 1);
-        const int sy1 = (lumaY & 1)
+        int sy0 = min(lumaY >> 1, srcHeight - 1);
+        int sy1 = (lumaY & 1)
             ? min(sy0 + 1, min((cropY + dstHeight - 1) >> 1, srcHeight - 1))
             : max(sy0 - 1, cropY >> 1);
-        const float v0 = mix(convert_float(LOAD(src, sx0, sy0)), convert_float(LOAD(src, sx0, sy1)), 0.25f);
-        const float v1 = mix(convert_float(LOAD(src, sx1, sy0)), convert_float(LOAD(src, sx1, sy1)), 0.25f);
+        float wy = 0.25f; // sy1の重み
+        if (interlaced) {
+            int curWeight;
+            chroma420_field_rows(lumaY, cropY >> 1, min((cropY + dstHeight - 1) >> 1, srcHeight - 1), &sy0, &sy1, &curWeight);
+            wy = (8 - curWeight) * 0.125f;
+        }
+        const float v0 = mix(convert_float(LOAD(src, sx0, sy0)), convert_float(LOAD(src, sx0, sy1)), wy);
+        const float v1 = mix(convert_float(LOAD(src, sx1, sy0)), convert_float(LOAD(src, sx1, sy1)), wy);
         *(__global float *)(&dst[y * dstPitch + x * sizeof(float)]) = mix(v0, v1, 0.5f) / YUV_SAMPLE_MAX_IN;
     }
 }
@@ -957,7 +1082,8 @@ __kernel void kernel_crop_c_yuv444_yv12(
     int srcWidth,
     int srcHeight,
     int cropX,     // 輝度と同じcropを想定
-    int cropY      // 輝度と同じcropを想定
+    int cropY,
+    int interlaced
 ) {
     const int dst_x = get_global_id(0);
     const int dst_y = get_global_id(1);
@@ -967,6 +1093,15 @@ __kernel void kernel_crop_c_yuv444_yv12(
         const int src_y = dst_y << 1;
         const int loadx = src_x + cropX;
         const int loady = src_y + cropY;
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(dst_y, dstHeight << 1, &first, &second, &weight);
+            const int pix1 = LOAD(src, loadx, cropY + first);
+            const int pix2 = LOAD(src, loadx, cropY + second);
+            const TypeOut fieldPix = CONV_BIT_DEPTH_OUT(pix1 * weight + pix2 * (4 - weight), 2);
+            STORE(dst, dst_x, dst_y, fieldPix);
+            return;
+        }
         const int pixSrc00 = LOAD(src, loadx+0, loady+0);
         const int pixSrc10 = LOAD(src, loadx+0, loady+1);
         const TypeOut pixDst = BIT_DEPTH_CONV_AVG(pixSrc00, pixSrc10);
@@ -986,18 +1121,28 @@ __kernel void kernel_crop_c_yuv444_f32_yv12(
     __global uchar *src,
     int srcPitch,
     int cropX,
-    int cropY
+    int cropY,
+    int interlaced
 ) {
     const int x = get_global_id(0);
     const int y = get_global_id(1);
     if (x < dstWidth && y < dstHeight) {
         const int sx = (x << 1) + cropX;
-        const int sy = (y << 1) + cropY;
-        const float v00 = *(__global float *)(&src[(sy + 0) * srcPitch + (sx + 0) * sizeof(float)]);
-        const float v01 = *(__global float *)(&src[(sy + 0) * srcPitch + (sx + 1) * sizeof(float)]);
-        const float v10 = *(__global float *)(&src[(sy + 1) * srcPitch + (sx + 0) * sizeof(float)]);
-        const float v11 = *(__global float *)(&src[(sy + 1) * srcPitch + (sx + 1) * sizeof(float)]);
-        STORE(dst, x, y, encode_yuv_sample((v00 + v01 + v10 + v11) * 0.25f));
+        int sy = (y << 1) + cropY;
+        int sy1 = sy + 1;
+        float wy = 0.5f; // sy1の重み
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(y, dstHeight << 1, &first, &second, &weight);
+            sy = cropY + first;
+            sy1 = cropY + second;
+            wy = (4 - weight) * 0.25f;
+        }
+        const float v00 = *(__global float *)(&src[sy * srcPitch + (sx + 0) * sizeof(float)]);
+        const float v01 = *(__global float *)(&src[sy * srcPitch + (sx + 1) * sizeof(float)]);
+        const float v10 = *(__global float *)(&src[sy1 * srcPitch + (sx + 0) * sizeof(float)]);
+        const float v11 = *(__global float *)(&src[sy1 * srcPitch + (sx + 1) * sizeof(float)]);
+        STORE(dst, x, y, encode_yuv_sample(mix((v00 + v01) * 0.5f, (v10 + v11) * 0.5f, wy)));
     }
 }
 
@@ -1982,7 +2127,8 @@ __kernel void kernel_crop_yv12_rgb(
     int cropY,
     int matrix,
     int fullRange,
-    int chroma420Interpolate
+    int chroma420Interpolate,
+    int interlaced
 ) {
     const int dstC_x = get_global_id(0);
     const int dstC_y = get_global_id(1);
@@ -2040,6 +2186,37 @@ __kernel void kernel_crop_yv12_rgb(
             pixTmpV12 = pixSrcV11;
             pixTmpV21 = pixTmpV11;
             pixTmpV22 = pixTmpV11;
+        }
+
+        if (interlaced) {
+            const int x1 = min(loadx+1, srcWidthUV-1);
+            for (int i = 0; i < 2; i++) {
+                int cur, other, curWeight;
+                chroma420_field_rows(cropY + dstY_y + i, 0, srcHeightUV-1, &cur, &other, &curWeight);
+                if (!chroma420Interpolate) curWeight = 8;
+                TypeIn curU1, curV1, curU2, curV2, otherU1, otherV1, otherU2, otherV2;
+                int srcPitch = srcPitchU;
+                curU1 = LOAD(srcU, loadx, cur);
+                curU2 = LOAD(srcU, x1, cur);
+                otherU1 = LOAD(srcU, loadx, other);
+                otherU2 = LOAD(srcU, x1, other);
+                srcPitch = srcPitchV;
+                curV1 = LOAD(srcV, loadx, cur);
+                curV2 = LOAD(srcV, x1, cur);
+                otherV1 = LOAD(srcV, loadx, other);
+                otherV2 = LOAD(srcV, x1, other);
+                int *pixU1 = (i == 0) ? &pixTmpU11 : &pixTmpU21;
+                int *pixU2 = (i == 0) ? &pixTmpU12 : &pixTmpU22;
+                int *pixV1 = (i == 0) ? &pixTmpV11 : &pixTmpV21;
+                int *pixV2 = (i == 0) ? &pixTmpV12 : &pixTmpV22;
+                yuv420_yuv444_field_row_no_bitdepth_change(pixU1, pixU2, curU1, curU2, otherU1, otherU2, curWeight);
+                yuv420_yuv444_field_row_no_bitdepth_change(pixV1, pixV2, curV1, curV2, otherV1, otherV2, curWeight);
+                // 補間しない場合は横も左の色差をそのまま使う。
+                if (!chroma420Interpolate) {
+                    *pixU2 = *pixU1;
+                    *pixV2 = *pixV1;
+                }
+            }
         }
 
         const float3 yuv11 = make_float_yuv3_range(pixSrcY11, pixTmpU11, pixTmpV11, fullRange);
@@ -2102,7 +2279,8 @@ __kernel void kernel_crop_nv12_rgb(
     int cropY,
     int matrix,
     int fullRange,
-    int chroma420Interpolate
+    int chroma420Interpolate,
+    int interlaced
 ) {
     const int dstC_x = get_global_id(0);
     const int dstC_y = get_global_id(1);
@@ -2155,6 +2333,31 @@ __kernel void kernel_crop_nv12_rgb(
             pixTmpV12 = pixSrcV11;
             pixTmpV21 = pixTmpV11;
             pixTmpV22 = pixTmpV11;
+        }
+
+        if (interlaced) {
+            const int x1 = min(loadx+1, srcWidthUV-1);
+            for (int i = 0; i < 2; i++) {
+                int cur, other, curWeight;
+                chroma420_field_rows(cropY + dstY_y + i, 0, srcHeightUV-1, &cur, &other, &curWeight);
+                if (!chroma420Interpolate) curWeight = 8;
+                TypeIn curU1, curV1, curU2, curV2, otherU1, otherV1, otherU2, otherV2;
+                LOAD_NV12_UV(srcC, curU1,   curV1,   loadx, cur,   0, 0);
+                LOAD_NV12_UV(srcC, curU2,   curV2,   x1,    cur,   0, 0);
+                LOAD_NV12_UV(srcC, otherU1, otherV1, loadx, other, 0, 0);
+                LOAD_NV12_UV(srcC, otherU2, otherV2, x1,    other, 0, 0);
+                int *pixU1 = (i == 0) ? &pixTmpU11 : &pixTmpU21;
+                int *pixU2 = (i == 0) ? &pixTmpU12 : &pixTmpU22;
+                int *pixV1 = (i == 0) ? &pixTmpV11 : &pixTmpV21;
+                int *pixV2 = (i == 0) ? &pixTmpV12 : &pixTmpV22;
+                yuv420_yuv444_field_row_no_bitdepth_change(pixU1, pixU2, curU1, curU2, otherU1, otherU2, curWeight);
+                yuv420_yuv444_field_row_no_bitdepth_change(pixV1, pixV2, curV1, curV2, otherV1, otherV2, curWeight);
+                // 補間しない場合は横も左の色差をそのまま使う。
+                if (!chroma420Interpolate) {
+                    *pixU2 = *pixU1;
+                    *pixV2 = *pixV1;
+                }
+            }
         }
 
         const float3 yuv11 = make_float_yuv3_range(pixSrcY11, pixTmpU11, pixTmpV11, fullRange);
@@ -2624,7 +2827,8 @@ __kernel void kernel_crop_ayuv_yv12(
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+    int interlaced
 ) {
     const int dst_x_C = get_global_id(0);
     const int dst_y_C = get_global_id(1);
@@ -2646,6 +2850,14 @@ __kernel void kernel_crop_ayuv_yv12(
         TypeOut pixY11 = (TypeOut)BIT_DEPTH_CONV(pixSrc11.z);
         TypeOut pixU   = (TypeOut)BIT_DEPTH_CONV_AVG(pixSrc00.y, pixSrc10.y);
         TypeOut pixV   = (TypeOut)BIT_DEPTH_CONV_AVG(pixSrc00.x, pixSrc10.x);
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(dst_y_C, dstHeight, &first, &second, &weight);
+            const TypeIn4 pix1 = LOAD_AYUV(src, loadx, cropY + first);
+            const TypeIn4 pix2 = LOAD_AYUV(src, loadx, cropY + second);
+            pixU = (TypeOut)CONV_BIT_DEPTH_OUT(pix1.y * weight + pix2.y * (4 - weight), 2);
+            pixV = (TypeOut)CONV_BIT_DEPTH_OUT(pix1.x * weight + pix2.x * (4 - weight), 2);
+        }
         int dstPitch = dstPitchY;
         STORE(dstY, dst_x_Y+0, dst_y_Y+0, pixY00);
         STORE(dstY, dst_x_Y+1, dst_y_Y+0, pixY01);
@@ -3045,7 +3257,8 @@ __kernel void kernel_crop_yv12_ayuv(
     int srcWidth,
     int srcHeight,
     int cropX,
-    int cropY
+    int cropY,
+    int interlaced
 ) {
     const int src_C_x = get_global_id(0);
     const int src_C_y = get_global_id(1);
@@ -3084,6 +3297,36 @@ __kernel void kernel_crop_yv12_ayuv(
         
         int pixDstV11, pixDstV12, pixDstV21, pixDstV22;
         conv_c_yuv420_yuv444_internal(&pixDstV11, &pixDstV12, &pixDstV21, &pixDstV22, pixSrcV01, pixSrcV02, pixSrcV11, pixSrcV12, pixSrcV21, pixSrcV22);
+        
+        if (interlaced) {
+            const int x1 = min(load_C_x+1, cxMax);
+            for (int i = 0; i < 2 && dst_y + i < dstHeight; i++) {
+                int cur, other, curWeight;
+                chroma420_field_rows(cropY + dst_y + i, cyMin, cyMax, &cur, &other, &curWeight);
+                srcPitch = srcPitchU;
+                const int curU1 = LOAD(srcU, load_C_x, cur);
+                const int curU2 = LOAD(srcU, x1, cur);
+                const int otherU1 = LOAD(srcU, load_C_x, other);
+                const int otherU2 = LOAD(srcU, x1, other);
+                srcPitch = srcPitchV;
+                const int curV1 = LOAD(srcV, load_C_x, cur);
+                const int curV2 = LOAD(srcV, x1, cur);
+                const int otherV1 = LOAD(srcV, load_C_x, other);
+                const int otherV2 = LOAD(srcV, x1, other);
+                int *pixU1 = (i == 0) ? &pixDstU11 : &pixDstU21;
+                int *pixU2 = (i == 0) ? &pixDstU12 : &pixDstU22;
+                int *pixV1 = (i == 0) ? &pixDstV11 : &pixDstV21;
+                int *pixV2 = (i == 0) ? &pixDstV12 : &pixDstV22;
+                const int u1 = conv_bit_depth(curU1 * curWeight + otherU1 * (8 - curWeight), in_bit_depth, out_bit_depth - out_shift, 3);
+                const int u2 = conv_bit_depth(curU2 * curWeight + otherU2 * (8 - curWeight), in_bit_depth, out_bit_depth - out_shift, 3);
+                const int v1 = conv_bit_depth(curV1 * curWeight + otherV1 * (8 - curWeight), in_bit_depth, out_bit_depth - out_shift, 3);
+                const int v2 = conv_bit_depth(curV2 * curWeight + otherV2 * (8 - curWeight), in_bit_depth, out_bit_depth - out_shift, 3);
+                *pixU1 = u1 << out_shift;
+                *pixU2 = ((u1 + u2 + 1) >> 1) << out_shift;
+                *pixV1 = v1 << out_shift;
+                *pixV2 = ((v1 + v2 + 1) >> 1) << out_shift;
+            }
+        }
         
         const int load_Y_x = load_C_x << 1;
         const int load_Y_y = load_C_y << 1;

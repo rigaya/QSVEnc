@@ -925,16 +925,35 @@ struct Pass {
     std::vector<Shape> shapes;
 };
 
-static std::vector<Shape> fullShapes(const int interlace) {
-    auto sizes = allSizes();
-    auto crops = allCrops();
-    if (interlace) {
-        sizes.insert(sizes.end(), interlaceSizes().begin(), interlaceSizes().end());
-        crops.insert(crops.end(), interlaceCrops().begin(), interlaceCrops().end());
-    }
+static std::vector<Shape> crossShapes(const std::vector<Size>& sizes, const std::vector<sInputCrop>& crops) {
     std::vector<Shape> shapes;
     for (const auto& size : sizes) {
         for (const auto& crop : crops) shapes.push_back({ size, crop });
+    }
+    return shapes;
+}
+
+// level=fullの条件。progressiveのbufferは解像度とcropの全組み合わせを回す。
+// インタレとimageは全組み合わせだと30分近くかかるので、小さい解像度と代表的なcropに絞る(full全体で5分程度)。
+static std::vector<Shape> fullShapes(const int interlace, const MemMode mem) {
+    const bool image = mem != MemMode::BUF_BUF;
+    if (!interlace && !image) return crossShapes(allSizes(), allCrops());
+    const auto none = makeCrop(0, 0, 0, 0);
+    std::vector<Shape> shapes;
+    if (interlace && !image) {
+        auto crops = interlaceCrops();
+        crops.insert(crops.end(), { none, makeCrop(8, 4, 8, 4), makeCrop(232, 0, 232, 0), makeCrop(16, 0, 0, 0),
+            makeCrop(0, 0, 2, 0), makeCrop(1, 1, 1, 1) });
+        shapes = crossShapes({ { 130, 68 }, { 34, 20 }, { 18, 8 }, { 6, 4 } }, crops);
+        shapes.push_back({ { 1920, 1080 }, none });
+        shapes.push_back({ { 1920, 1080 }, makeCrop(232, 0, 232, 0) });
+    } else if (interlace) {
+        shapes = crossShapes({ { 130, 68 }, { 34, 20 } }, { none, makeCrop(2, 4, 2, 4), makeCrop(6, 4, 10, 0) });
+        shapes.push_back({ { 6, 4 }, none });
+    } else {
+        shapes = crossShapes({ { 130, 66 }, { 34, 18 }, { 6, 4 } },
+            { none, makeCrop(2, 2, 2, 2), makeCrop(6, 2, 10, 2), makeCrop(1, 1, 1, 1) });
+        shapes.push_back({ { 1920, 1080 }, none });
     }
     return shapes;
 }
@@ -1004,18 +1023,18 @@ static int run(const tstring& options) {
                     for (const auto& crop : crops) pass.shapes.push_back({ size, crop });
                 }
             } else {
-                pass.shapes = prm.full ? fullShapes(interlace) : defaultShapes(interlace, mem);
+                pass.shapes = prm.full ? fullShapes(interlace, mem) : defaultShapes(interlace, mem);
             }
             passes.push_back(std::move(pass));
         }
     }
-    std::vector<Shape> shapes4K; // 主要ペアのbufferだけで回す
+    std::vector<Shape> shapes4K; // 主要ペアのprogressiveのbufferだけで回す
     if (prm.full && prm.size.width == 0 && !prm.useCrop) {
         for (const auto& crop : { makeCrop(0, 0, 0, 0), makeCrop(2, 2, 2, 2), makeCrop(232, 0, 232, 0) }) {
             shapes4K.push_back({ { 3840, 2160 }, crop });
         }
         for (auto& pass : passes) {
-            if (pass.mem == MemMode::BUF_BUF) pass.shapes.insert(pass.shapes.end(), shapes4K.begin(), shapes4K.end());
+            if (pass.mem == MemMode::BUF_BUF && !pass.interlace) pass.shapes.insert(pass.shapes.end(), shapes4K.begin(), shapes4K.end());
         }
     }
 
