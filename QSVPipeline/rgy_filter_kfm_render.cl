@@ -796,3 +796,121 @@ __kernel void kernel_kfm_clean_super_cached(
     const int pitch = chroma ? (isV ? pitchV : pitchU) : pitchY;
     vstore2(v, x, dst + y * pitch);
 }
+
+#if bit_depth <= 8
+static inline uchar16 kfm_telecine_weave_u16_8bit(
+    const __global uchar *src0,
+    const int src0Pitch,
+    const __global uchar *src1,
+    const int src1Pitch,
+    const __global uchar *src2,
+    const int src2Pitch,
+    const int x16,
+    const int y,
+    const int srcYOffset,
+    const int fieldStart,
+    const int fieldCount,
+    const int parity) {
+    const int srcOutY = y + srcYOffset;
+    const int outField = ((srcOutY & 1) == (parity & 1)) ? 1 : 0;
+    const int fieldBase = fieldStart & ~1;
+    const int fieldEnd = fieldStart + fieldCount;
+    uchar16 sum = (uchar16)0;
+    int count = 0;
+    for (int field = fieldStart; field < fieldEnd; field++) {
+        if ((field & 1) != outField) {
+            continue;
+        }
+        const int frameOffset = (field - fieldBase) >> 1;
+        const int srcY = (field & 1) + ((srcOutY >> 1) << 1);
+        uchar16 v;
+        if (frameOffset == 0) {
+            v = as_uchar16(((const __global uint4 *)(src0 + srcY * src0Pitch))[x16]);
+        } else if (frameOffset == 1) {
+            v = as_uchar16(((const __global uint4 *)(src1 + srcY * src1Pitch))[x16]);
+        } else {
+            v = as_uchar16(((const __global uint4 *)(src2 + srcY * src2Pitch))[x16]);
+        }
+        sum = (count == 0) ? v : hadd(sum, v);
+        count++;
+    }
+    return sum;
+}
+
+static inline uchar4 kfm_binomial_u4_8bit(const uchar4 prev, const uchar4 cur, const uchar4 next) {
+    const ushort4 s = convert_ushort4(prev) + (ushort4)2u * convert_ushort4(cur) + convert_ushort4(next) + (ushort4)2u;
+    return convert_uchar4(s >> (ushort4)2u);
+}
+
+// 8bit YV12向け: telecine_weave(Y/U/V) + remove_combe_binomial(Y/U/V) の6起動を1起動へ完全融合する。
+// 中間deint24フレームの書出・読戻しを排除し、1スレッド16B(uint4)一括処理でU/Vも横並び配置する。
+__attribute__((reqd_work_group_size(32, 8, 1)))
+__kernel void kernel_kfm_telecine_weave_remove_combe_420(
+    __global uchar *dstY, __global uchar *dstU, __global uchar *dstV,
+    const int dstPitchY, const int dstPitchUV,
+    const __global uchar *combeY, const __global uchar *combeU, const __global uchar *combeV,
+    const int combePitchY, const int combePitchUV,
+    const __global uchar *src0Y, const __global uchar *src0U, const __global uchar *src0V,
+    const __global uchar *src1Y, const __global uchar *src1U, const __global uchar *src1V,
+    const __global uchar *src2Y, const __global uchar *src2U, const __global uchar *src2V,
+    const int srcPitchY, const int srcPitchUV,
+    const int widthY16,
+    const int heightY,
+    const int srcYOffsetY,
+    const int srcYOffsetUV,
+    const int threshY,
+    const int threshC,
+    const int fieldStart,
+    const int fieldCount,
+    const int parity) {
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    const int totalH = heightY + (heightY >> 1);
+    if (x >= widthY16 || y >= totalH) {
+        return;
+    }
+
+    const int chroma = (y >= heightY);
+    const int halfW16 = widthY16 >> 1;
+    const int isV = chroma && (x >= halfW16);
+    const int col16 = isV ? (x - halfW16) : x;
+    const int row = chroma ? (y - heightY) : y;
+
+    __global uchar *pDst = chroma ? (isV ? dstV : dstU) : dstY;
+    const __global uchar *pCombe = chroma ? (isV ? combeV : combeU) : combeY;
+    const __global uchar *pS0 = chroma ? (isV ? src0V : src0U) : src0Y;
+    const __global uchar *pS1 = chroma ? (isV ? src1V : src1U) : src1Y;
+    const __global uchar *pS2 = chroma ? (isV ? src2V : src2U) : src2Y;
+    const int dstPitch = chroma ? dstPitchUV : dstPitchY;
+    const int combePitch = chroma ? combePitchUV : combePitchY;
+    const int srcPitch = chroma ? srcPitchUV : srcPitchY;
+    const int srcYOffset = chroma ? srcYOffsetUV : srcYOffsetY;
+    const int thresh = chroma ? threshC : threshY;
+
+    // 16画素 = 4個の4画素ブロック。combe配列は横4画素ごとに2バイト間隔でスコアを格納している。
+    const int cy = row >> 2;
+    const int cBase = cy * combePitch + (col16 << 3);
+    const int sc0 = (int)pCombe[cBase + 0];
+    const int sc1 = (int)pCombe[cBase + 2];
+    const int sc2 = (int)pCombe[cBase + 4];
+    const int sc3 = (int)pCombe[cBase + 6];
+
+    uchar16 cur = kfm_telecine_weave_u16_8bit(
+        pS0, srcPitch, pS1, srcPitch, pS2, srcPitch,
+        col16, row, srcYOffset, fieldStart, fieldCount, parity);
+
+    if (sc0 >= thresh || sc1 >= thresh || sc2 >= thresh || sc3 >= thresh) {
+        const uchar16 prev = kfm_telecine_weave_u16_8bit(
+            pS0, srcPitch, pS1, srcPitch, pS2, srcPitch,
+            col16, row - 1, srcYOffset, fieldStart, fieldCount, parity);
+        const uchar16 next = kfm_telecine_weave_u16_8bit(
+            pS0, srcPitch, pS1, srcPitch, pS2, srcPitch,
+            col16, row + 1, srcYOffset, fieldStart, fieldCount, parity);
+        if (sc0 >= thresh) cur.s0123 = kfm_binomial_u4_8bit(prev.s0123, cur.s0123, next.s0123);
+        if (sc1 >= thresh) cur.s4567 = kfm_binomial_u4_8bit(prev.s4567, cur.s4567, next.s4567);
+        if (sc2 >= thresh) cur.s89ab = kfm_binomial_u4_8bit(prev.s89ab, cur.s89ab, next.s89ab);
+        if (sc3 >= thresh) cur.scdef = kfm_binomial_u4_8bit(prev.scdef, cur.scdef, next.scdef);
+    }
+    ((__global uint4 *)(pDst + row * dstPitch))[col16] = as_uint4(cur);
+}
+#endif

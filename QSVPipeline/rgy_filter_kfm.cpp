@@ -6999,6 +6999,151 @@ RGY_ERR RGYFilterKfm::renderTelecine24(RGYFrameInfo *pOutputFrame, int frame24In
     return RGY_ERR_NONE;
 }
 
+RGY_ERR RGYFilterKfm::renderTelecine24AndRemoveCombe(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pTelecineSuperFrame, int frame24Index, bool drain, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event, bool *usedFused) {
+    if (usedFused) {
+        *usedFused = false;
+    }
+    if (!pOutputFrame || !pTelecineSuperFrame || !m_analyzer || !m_programs[KFM_PROG_RENDER].get()) {
+        return RGY_ERR_INVALID_CALL;
+    }
+    if (stageDumpRequested(frame24Index)
+        || RGY_CSP_BIT_DEPTH[pOutputFrame->csp] > 8
+        || RGY_CSP_PLANES[pOutputFrame->csp] != 3) {
+        return RGY_ERR_NONE;
+    }
+    if (frame24Index < 0 || m_analyzerOutputResults.empty()
+        || (!drain && frame24Index / 4 >= (int)m_analyzerOutputResults.size())
+        || (drain && frame24Index / 4 > (int)m_analyzerOutputResults.size())) {
+        return RGY_ERR_MORE_DATA;
+    }
+    const auto& result = m_analyzerOutputResults[clamp(frame24Index / 4, 0, (int)m_analyzerOutputResults.size() - 1)];
+    RGYKFM::Frame24Info info;
+    try {
+        info = m_analyzer->patterns().getFrame24(result.pattern, frame24Index);
+    } catch (const std::exception& e) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to resolve KFM 24p frame %d: %s.\n"), frame24Index, char_to_tstring(e.what()).c_str());
+        return RGY_ERR_INVALID_CALL;
+    }
+    if (info.numFields <= 0 || info.numFields > 6) {
+        return RGY_ERR_NONE;
+    }
+    const int firstField = info.cycleIndex * 10 + info.fieldStartIndex;
+    const int fieldBase = firstField & ~1;
+    const int firstSource = kfmFloorDiv2(fieldBase);
+    const int lastField = firstField + info.numFields - 1;
+    const int lastSourceOffset = std::max(0, ((lastField & ~1) - fieldBase) >> 1);
+    const auto *paritySource = findSourceByIndex(firstSource);
+    if (!paritySource || !paritySource->frame || !paritySource->frame->frame.ptr[0]) {
+        return RGY_ERR_MORE_DATA;
+    }
+    std::array<const KfmCachedSource *, 3> src = {};
+    for (int i = 0; i < (int)src.size(); i++) {
+        const int sourceIndex = firstSource + std::min(i, lastSourceOffset);
+        src[i] = findSourceByIndex(sourceIndex);
+        if (!src[i] || !src[i]->paddedFrame || !src[i]->paddedFrame->frame.ptr[0]) {
+            return RGY_ERR_MORE_DATA;
+        }
+    }
+
+    const auto dstY = getPlane(pOutputFrame, RGY_PLANE_Y);
+    const auto dstU = getPlane(pOutputFrame, RGY_PLANE_U);
+    const auto dstV = getPlane(pOutputFrame, RGY_PLANE_V);
+    const auto cmbY = getPlane(pTelecineSuperFrame, RGY_PLANE_Y);
+    const auto cmbU = getPlane(pTelecineSuperFrame, RGY_PLANE_U);
+    const auto cmbV = getPlane(pTelecineSuperFrame, RGY_PLANE_V);
+    const auto s0Y = getPlane(&src[0]->paddedFrame->frame, RGY_PLANE_Y);
+    const auto s0U = getPlane(&src[0]->paddedFrame->frame, RGY_PLANE_U);
+    const auto s0V = getPlane(&src[0]->paddedFrame->frame, RGY_PLANE_V);
+    const auto s1Y = getPlane(&src[1]->paddedFrame->frame, RGY_PLANE_Y);
+    const auto s1U = getPlane(&src[1]->paddedFrame->frame, RGY_PLANE_U);
+    const auto s1V = getPlane(&src[1]->paddedFrame->frame, RGY_PLANE_V);
+    const auto s2Y = getPlane(&src[2]->paddedFrame->frame, RGY_PLANE_Y);
+    const auto s2U = getPlane(&src[2]->paddedFrame->frame, RGY_PLANE_U);
+    const auto s2V = getPlane(&src[2]->paddedFrame->frame, RGY_PLANE_V);
+    const int srcYOffsetY = (s0Y.height - dstY.height) >> 1;
+    const int srcYOffsetUV = (s0U.height - dstU.height) >> 1;
+    const bool canFuse = dstY.width == dstU.width * 2 && dstY.height == dstU.height * 2
+        && dstU.width == dstV.width && dstU.height == dstV.height
+        && dstU.width >= 16 && (dstU.width & 15) == 0
+        && dstU.pitch[0] == dstV.pitch[0]
+        && cmbU.pitch[0] == cmbV.pitch[0]
+        && s0Y.width == dstY.width && s1Y.width == dstY.width && s2Y.width == dstY.width
+        && s0U.width == dstU.width && s1U.width == dstU.width && s2U.width == dstU.width
+        && s0V.width == dstV.width && s1V.width == dstV.width && s2V.width == dstV.width
+        && s0Y.height == s1Y.height && s0Y.height == s2Y.height && s0Y.height == dstY.height + srcYOffsetY * 2 && srcYOffsetY >= 1
+        && s0U.height == s1U.height && s0U.height == s2U.height && s0U.height == dstU.height + srcYOffsetUV * 2 && srcYOffsetUV >= 1
+        && s0V.height == s1V.height && s0V.height == s2V.height && s0V.height == dstV.height + srcYOffsetUV * 2
+        && s0Y.pitch[0] == s1Y.pitch[0] && s0Y.pitch[0] == s2Y.pitch[0]
+        && s0U.pitch[0] == s1U.pitch[0] && s0U.pitch[0] == s2U.pitch[0]
+        && s0U.pitch[0] == s0V.pitch[0] && s1U.pitch[0] == s1V.pitch[0] && s2U.pitch[0] == s2V.pitch[0]
+        && ((dstY.pitch[0] | dstU.pitch[0] | s0Y.pitch[0] | s0U.pitch[0]) & 15) == 0;
+    if (!canFuse) {
+        return RGY_ERR_NONE;
+    }
+
+    std::vector<RGYOpenCLEvent> sourceWaitEvents = wait_events;
+    for (const auto *s : src) {
+        if (s->paddedEvent() != nullptr) {
+            sourceWaitEvents.push_back(s->paddedEvent);
+        }
+    }
+
+    const int widthY16 = dstY.width >> 4;
+    RGYWorkSize local(32, 8);
+    RGYWorkSize global(widthY16, dstY.height + dstU.height);
+    RGYOpenCLEvent fusedEvent;
+    auto err = m_programs[KFM_PROG_RENDER].get()->kernel("kernel_kfm_telecine_weave_remove_combe_420")
+        .config(queue, local, global, sourceWaitEvents, &fusedEvent).launch(
+            (cl_mem)dstY.ptr[0], (cl_mem)dstU.ptr[0], (cl_mem)dstV.ptr[0],
+            dstY.pitch[0], dstU.pitch[0],
+            (cl_mem)cmbY.ptr[0], (cl_mem)cmbU.ptr[0], (cl_mem)cmbV.ptr[0],
+            cmbY.pitch[0], cmbU.pitch[0],
+            (cl_mem)s0Y.ptr[0], (cl_mem)s0U.ptr[0], (cl_mem)s0V.ptr[0],
+            (cl_mem)s1Y.ptr[0], (cl_mem)s1U.ptr[0], (cl_mem)s1V.ptr[0],
+            (cl_mem)s2Y.ptr[0], (cl_mem)s2U.ptr[0], (cl_mem)s2V.ptr[0],
+            s0Y.pitch[0], s0U.pitch[0],
+            widthY16, dstY.height,
+            srcYOffsetY, srcYOffsetUV,
+            KFM_REMOVE_COMBE_THRESH_Y, KFM_REMOVE_COMBE_THRESH_C,
+            firstField, info.numFields, kfmFrameParity(&paritySource->frame->frame));
+    if (err != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_telecine_weave_remove_combe_420: %s.\n"), get_err_mes(err));
+        return err;
+    }
+    if (event && fusedEvent() != nullptr) {
+        *event = fusedEvent;
+    }
+    copyFramePropWithoutRes(pOutputFrame, &src[0]->frame->frame);
+    pOutputFrame->picstruct = RGY_PICSTRUCT_FRAME;
+    pOutputFrame->flags = RGY_FRAME_FLAG_NONE;
+    const auto sourceDuration = sourceFrameDuration(src[0]);
+    pOutputFrame->duration = std::max<int64_t>(1, (sourceDuration * 5 + 2) / 4);
+    if (m_nextTelecine24Frame == frame24Index) {
+        pOutputFrame->timestamp = m_nextTelecine24Pts;
+    }
+    KfmSwitchTiming timing;
+    timing.start60 = firstField;
+    timing.start120 = firstField * 2;
+    timing.sourceIndex = src[0]->sourceIndex;
+    timing.frame24Index = frame24Index;
+    timing.baseType = KFM_FRAME_24;
+    timing.sourceStart = firstSource;
+    timing.numSourceFrames = 3;
+    const int totalFields = m_cachedSourceFrames * 2;
+    const int availableFields = (totalFields > firstField) ? std::min(info.numFields, totalFields - firstField) : info.numFields;
+    timing.duration60 = std::max(1, availableFields);
+    timing.duration120 = timing.duration60 * 2;
+    timing.isFrame24 = true;
+    timing.isFrame60 = false;
+    attachSwitchFrameData(pOutputFrame, timing, &result);
+    writeFrameInfoDump("deint24", pOutputFrame, &result);
+    writeFrameInfoDump("remove-combe", pOutputFrame);
+    if (usedFused) {
+        *usedFused = true;
+    }
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR RGYFilterKfm::renderDoubleWeaveFrame(RGYFrameInfo *pOutputFrame, int firstField, int fieldCount, bool drain, RGYOpenCLQueue &queue, const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     if (!pOutputFrame || !m_programs[KFM_PROG_RENDER].get() || firstField < 0 || fieldCount <= 0 || fieldCount > 6) {
         return RGY_ERR_INVALID_CALL;
@@ -9111,30 +9256,25 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                     }
                     return RGY_ERR_NONE;
                 };
-                const auto savedTelecine24Frame = m_nextTelecine24Frame;
-                const auto savedTelecine24Pts = m_nextTelecine24Pts;
-                RGYOpenCLEvent deintEvent;
-                sts = renderTelecine24(deint24, outputTiming.frame24Index, drain, queue, wait_events, &deintEvent);
-                m_nextTelecine24Frame = savedTelecine24Frame;
-                m_nextTelecine24Pts = savedTelecine24Pts;
-                if (sts == RGY_ERR_MORE_DATA) {
-                    const auto cleanupSts = resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
-                    if (cleanupSts != RGY_ERR_NONE) { return cleanupSts; }
-                    m_vfrRunStats.moreData24RenderBreaks++;
-                    m_workBufferIndex = savedWorkBufferIndex;
-                    m_telecineSuperBufferIndex = savedTelecineSuperBufferIndex;
-                    break;
-                }
-                if (sts != RGY_ERR_NONE) {
-                    resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
-                    return sts;
-                }
-
-                if (deintEvent() != nullptr) {
-                    removeWaitEvents.push_back(deintEvent);
-                }
-
                 if (auto debugOut = kfmDebugStageFrame(prm->kfm.debugStage, switchFlag, containsCombe, combeMask)) {
+                    const auto savedTelecine24Frame = m_nextTelecine24Frame;
+                    const auto savedTelecine24Pts = m_nextTelecine24Pts;
+                    RGYOpenCLEvent deintEvent;
+                    sts = renderTelecine24(deint24, outputTiming.frame24Index, drain, queue, wait_events, &deintEvent);
+                    m_nextTelecine24Frame = savedTelecine24Frame;
+                    m_nextTelecine24Pts = savedTelecine24Pts;
+                    if (sts == RGY_ERR_MORE_DATA) {
+                        const auto cleanupSts = resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                        if (cleanupSts != RGY_ERR_NONE) { return cleanupSts; }
+                        m_vfrRunStats.moreData24RenderBreaks++;
+                        m_workBufferIndex = savedWorkBufferIndex;
+                        m_telecineSuperBufferIndex = savedTelecineSuperBufferIndex;
+                        break;
+                    }
+                    if (sts != RGY_ERR_NONE) {
+                        resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                        return sts;
+                    }
                     copyFramePropWithoutRes(debugOut, deint24);
                     debugOut->picstruct = RGY_PICSTRUCT_FRAME;
                     debugOut->flags = RGY_FRAME_FLAG_NONE;
@@ -9148,10 +9288,51 @@ RGY_ERR RGYFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
                         m_kfmProfile.fullCombeMaskAvoided++;
                     }
                 } else {
-                    sts = removeCombe24(out, deint24, super24, outputTiming.frame24Index, queue, removeWaitEvents, &outputEvent);
+                    const auto savedTelecine24Frame = m_nextTelecine24Frame;
+                    const auto savedTelecine24Pts = m_nextTelecine24Pts;
+                    bool usedFused24 = false;
+                    std::vector<RGYOpenCLEvent> fusedWaitEvents = removeWaitEvents;
+                    fusedWaitEvents.insert(fusedWaitEvents.end(), wait_events.begin(), wait_events.end());
+                    sts = renderTelecine24AndRemoveCombe(out, super24, outputTiming.frame24Index, drain, queue, fusedWaitEvents, &outputEvent, &usedFused24);
+                    m_nextTelecine24Frame = savedTelecine24Frame;
+                    m_nextTelecine24Pts = savedTelecine24Pts;
+                    if (sts == RGY_ERR_MORE_DATA) {
+                        const auto cleanupSts = resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                        if (cleanupSts != RGY_ERR_NONE) { return cleanupSts; }
+                        m_vfrRunStats.moreData24RenderBreaks++;
+                        m_workBufferIndex = savedWorkBufferIndex;
+                        m_telecineSuperBufferIndex = savedTelecineSuperBufferIndex;
+                        break;
+                    }
                     if (sts != RGY_ERR_NONE) {
                         resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
                         return sts;
+                    }
+                    if (!usedFused24) {
+                        RGYOpenCLEvent deintEvent;
+                        sts = renderTelecine24(deint24, outputTiming.frame24Index, drain, queue, wait_events, &deintEvent);
+                        m_nextTelecine24Frame = savedTelecine24Frame;
+                        m_nextTelecine24Pts = savedTelecine24Pts;
+                        if (sts == RGY_ERR_MORE_DATA) {
+                            const auto cleanupSts = resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                            if (cleanupSts != RGY_ERR_NONE) { return cleanupSts; }
+                            m_vfrRunStats.moreData24RenderBreaks++;
+                            m_workBufferIndex = savedWorkBufferIndex;
+                            m_telecineSuperBufferIndex = savedTelecineSuperBufferIndex;
+                            break;
+                        }
+                        if (sts != RGY_ERR_NONE) {
+                            resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                            return sts;
+                        }
+                        if (deintEvent() != nullptr) {
+                            removeWaitEvents.push_back(deintEvent);
+                        }
+                        sts = removeCombe24(out, deint24, super24, outputTiming.frame24Index, queue, removeWaitEvents, &outputEvent);
+                        if (sts != RGY_ERR_NONE) {
+                            resolveContainsCombeCount(containsCombeReadback, nullptr, queue);
+                            return sts;
+                        }
                     }
                     // 判定readback待ち中にも、先行投入したcombe除去を確実に進める。
                     sts = queue.flush();
