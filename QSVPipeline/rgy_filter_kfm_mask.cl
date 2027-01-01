@@ -583,42 +583,90 @@ __kernel void kernel_kfm_switch_flag_from_super_min(
     const int cx1 = ix << 1;
     const int cy0 = (iy << 1) - 1;
     const int cy1 = iy << 1;
-    const int px0 = cx0;
-    const int px1 = min(cx1, combeWidth - 1);
-    const int px2 = min(cx1 + 1, combeWidth - 1);
-    const int py0 = cy0;
-    const int py1 = min(cy1, combeHeight - 1);
-    const int py2 = min(cy1 + 1, combeHeight - 1);
 
-    const int v00 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py0);
-    const int v10 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py0);
-    const int v20 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py0);
-    const int v01 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py1);
-    const int v11 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py1);
-    const int v21 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py1);
-    const int v02 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py2);
-    const int v12 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py2);
-    const int v22 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py2);
+    uint v00, v10, v20, v01, v11, v21, v02, v12, v22;
+    if (cx1 + 1 < combeWidth && cy1 + 1 < combeHeight && ((superYPitch & 3) == 0)) {
+        // 内部領域では4B整列のuintロード(ix-1, ix)で横3点(4*ix-2, 4*ix, 4*ix+2)を一括取得し、
+        // SWAR加算と乗算シフト((s*21846)>>16 == s/3, 0<=s<=765)で1B散在ロードと整数除算を排除する。
+        const int pitch4 = superYPitch >> 2;
+        const __global uint *pP0 = (const __global uint *)superPrevY + cy0 * pitch4 + ix;
+        const __global uint *pC0 = (const __global uint *)superY + cy0 * pitch4 + ix;
+        const __global uint *pN0 = (const __global uint *)superNextY + cy0 * pitch4 + ix;
+        {
+            const uint aP = pP0[-1], bP = pP0[0];
+            const uint aC = pC0[-1], bC = pC0[0];
+            const uint aN = pN0[-1], bN = pN0[0];
+            const uint s0 = ((aP >> 16) & 0xFFu) + ((aC >> 16) & 0xFFu) + ((aN >> 16) & 0xFFu);
+            const uint s12 = (bP & 0x00FF00FFu) + (bC & 0x00FF00FFu) + (bN & 0x00FF00FFu);
+            v00 = (s0 * 21846u) >> 16;
+            v10 = ((s12 & 0xFFFFu) * 21846u) >> 16;
+            v20 = ((s12 >> 16) * 21846u) >> 16;
+        }
+        pP0 += pitch4; pC0 += pitch4; pN0 += pitch4;
+        {
+            const uint aP = pP0[-1], bP = pP0[0];
+            const uint aC = pC0[-1], bC = pC0[0];
+            const uint aN = pN0[-1], bN = pN0[0];
+            const uint s0 = ((aP >> 16) & 0xFFu) + ((aC >> 16) & 0xFFu) + ((aN >> 16) & 0xFFu);
+            const uint s12 = (bP & 0x00FF00FFu) + (bC & 0x00FF00FFu) + (bN & 0x00FF00FFu);
+            v01 = (s0 * 21846u) >> 16;
+            v11 = ((s12 & 0xFFFFu) * 21846u) >> 16;
+            v21 = ((s12 >> 16) * 21846u) >> 16;
+        }
+        pP0 += pitch4; pC0 += pitch4; pN0 += pitch4;
+        {
+            const uint aP = pP0[-1], bP = pP0[0];
+            const uint aC = pC0[-1], bC = pC0[0];
+            const uint aN = pN0[-1], bN = pN0[0];
+            const uint s0 = ((aP >> 16) & 0xFFu) + ((aC >> 16) & 0xFFu) + ((aN >> 16) & 0xFFu);
+            const uint s12 = (bP & 0x00FF00FFu) + (bC & 0x00FF00FFu) + (bN & 0x00FF00FFu);
+            v02 = (s0 * 21846u) >> 16;
+            v12 = ((s12 & 0xFFFFu) * 21846u) >> 16;
+            v22 = ((s12 >> 16) * 21846u) >> 16;
+        }
+        const uint t0 = max(v00, v01), t1 = max(v10, v11), t2 = max(v20, v21);
+        const uint b0 = max(v01, v02), b1 = max(v11, v12), b2 = max(v21, v22);
+        const uint m00 = max(t0, t1);
+        const uint m10 = max(t1, t2);
+        const uint m01 = max(b0, b1);
+        const uint m11 = max(b1, b2);
+        dstY[y * dstYPitch + x] = (uchar)((m00 + m10 + m01 + m11 + 2u) >> 2);
+    } else {
+        const int px0 = cx0;
+        const int px1 = min(cx1, combeWidth - 1);
+        const int px2 = min(cx1 + 1, combeWidth - 1);
+        const int py0 = cy0;
+        const int py1 = min(cy1, combeHeight - 1);
+        const int py2 = min(cy1 + 1, combeHeight - 1);
 
-    const int m00 = (cx0 < combeWidth && cy0 < combeHeight) ? max(max(v00, v10), max(v01, v11)) : 0;
-    const int m10 = (cx1 < combeWidth && cy0 < combeHeight) ? max(max(v10, v20), max(v11, v21)) : 0;
-    const int m01 = (cx0 < combeWidth && cy1 < combeHeight) ? max(max(v01, v11), max(v02, v12)) : 0;
-    const int m11 = (cx1 < combeWidth && cy1 < combeHeight) ? max(max(v11, v21), max(v12, v22)) : 0;
-    dstY[y * dstYPitch + x] = (uchar)((m00 + m10 + m01 + m11 + 2) >> 2);
+        const int iv00 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py0);
+        const int iv10 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py0);
+        const int iv20 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py0);
+        const int iv01 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py1);
+        const int iv11 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py1);
+        const int iv21 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py1);
+        const int iv02 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px0, py2);
+        const int iv12 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px1, py2);
+        const int iv22 = kfm_switch_combe_y_from_super(superPrevY, superY, superNextY, superYPitch, combeWidth, combeHeight, px2, py2);
 
-    int cmax = 0;
+        const int m00 = (cx0 < combeWidth && cy0 < combeHeight) ? max(max(iv00, iv10), max(iv01, iv11)) : 0;
+        const int m10 = (cx1 < combeWidth && cy0 < combeHeight) ? max(max(iv10, iv20), max(iv11, iv21)) : 0;
+        const int m01 = (cx0 < combeWidth && cy1 < combeHeight) ? max(max(iv01, iv11), max(iv02, iv12)) : 0;
+        const int m11 = (cx1 < combeWidth && cy1 < combeHeight) ? max(max(iv11, iv21), max(iv12, iv22)) : 0;
+        dstY[y * dstYPitch + x] = (uchar)((m00 + m10 + m01 + m11 + 2) >> 2);
+    }
+
+    uint cmax = 0u;
     if (hasUV && ix < combeCWidth && iy < combeCHeight) {
         const int ux = interleavedUV ? (ix << 2) : (ix << 1);
         const int vx = interleavedUV ? (ux + 1) : ux;
-        const int u = kfm_temporal_avg3(
-            (int)superPrevUV[iy * superUVPitch + ux],
-            (int)superUV[iy * superUVPitch + ux],
-            (int)superNextUV[iy * superUVPitch + ux]);
-        const int v = kfm_temporal_avg3(
-            (int)superPrevV[iy * superVPitch + vx],
-            (int)superV[iy * superVPitch + vx],
-            (int)superNextV[iy * superVPitch + vx]);
-        cmax = max(u, v);
+        const uint su = (uint)superPrevUV[iy * superUVPitch + ux]
+            + (uint)superUV[iy * superUVPitch + ux]
+            + (uint)superNextUV[iy * superUVPitch + ux];
+        const uint sv = (uint)superPrevV[iy * superVPitch + vx]
+            + (uint)superV[iy * superVPitch + vx]
+            + (uint)superNextV[iy * superVPitch + vx];
+        cmax = (max(su, sv) * 21846u) >> 16;
     }
     dstC[y * dstCPitch + x] = (uchar)cmax;
 }
