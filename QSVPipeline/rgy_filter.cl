@@ -1605,7 +1605,8 @@ void crop_rgb_packed_yv12(
         STORE(dstY, dstY_x+1, dstY_y+0, scaleYFloatToPix(yuv01.x));
         STORE(dstY, dstY_x+0, dstY_y+1, scaleYFloatToPix(yuv10.x));
         STORE(dstY, dstY_x+1, dstY_y+1, scaleYFloatToPix(yuv11.x));
-        float2 chroma = (yuv00.yz + yuv01.yz + yuv10.yz + yuv11.yz) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float2 chroma = (yuv00.yz + yuv10.yz) * 0.5f;
         if (interlaced) {
             int first, second, weight;
             chroma444_field_rows(dstC_y, dstHeight, &first, &second, &weight);
@@ -1793,7 +1794,8 @@ void crop_rgb_packed_nv12(
         STORE(dstY, dstY_x+1, dstY_y+0, scaleYFloatToPix(yuv01.x));
         STORE(dstY, dstY_x+0, dstY_y+1, scaleYFloatToPix(yuv10.x));
         STORE(dstY, dstY_x+1, dstY_y+1, scaleYFloatToPix(yuv11.x));
-        float2 chroma = (yuv00.yz + yuv01.yz + yuv10.yz + yuv11.yz) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float2 chroma = (yuv00.yz + yuv10.yz) * 0.5f;
         if (interlaced) {
             int first, second, weight;
             chroma444_field_rows(dstC_y, dstHeight, &first, &second, &weight);
@@ -1991,7 +1993,8 @@ __kernel void kernel_crop_rgb_yv12(
         STORE(dstY, dstY_x+1, dstY_y+0, scaleYFloatToPixRange(yuv01.x, fullRange));
         STORE(dstY, dstY_x+0, dstY_y+1, scaleYFloatToPixRange(yuv10.x, fullRange));
         STORE(dstY, dstY_x+1, dstY_y+1, scaleYFloatToPixRange(yuv11.x, fullRange));
-        float2 chroma = (yuv00.yz + yuv01.yz + yuv10.yz + yuv11.yz) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float2 chroma = (yuv00.yz + yuv10.yz) * 0.5f;
         if (interlaced) {
             int first, second, weight;
             chroma444_field_rows(dstC_y, dstHeight, &first, &second, &weight);
@@ -2083,7 +2086,8 @@ __kernel void kernel_crop_rgb_nv12(
         STORE(dstY, dstY_x+1, dstY_y+0, scaleYFloatToPixRange(yuv01.x, fullRange));
         STORE(dstY, dstY_x+0, dstY_y+1, scaleYFloatToPixRange(yuv10.x, fullRange));
         STORE(dstY, dstY_x+1, dstY_y+1, scaleYFloatToPixRange(yuv11.x, fullRange));
-        float2 chroma = (yuv00.yz + yuv01.yz + yuv10.yz + yuv11.yz) * 0.25f;
+        // 色差の位置はCPU版の444→420と同じ左の列とし、縦の2点を平均する。
+        float2 chroma = (yuv00.yz + yuv10.yz) * 0.5f;
         if (interlaced) {
             int first, second, weight;
             chroma444_field_rows(dstC_y, dstHeight, &first, &second, &weight);
