@@ -1337,17 +1337,20 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4(
         for (int row = 0; row < 4; row++) {
             const int y = yBase + row;
             const int localY = rowGroup * 4 + row;
-            const float4 curF = convert_float4(as_uchar4(*((__global const uint *)(cur + y * cur_pitch + x))));
-            float4 sharedR0 = (float4)0.0f;
+            const uint curU = *((__global const uint *)(cur + y * cur_pitch + x));
+            uint sharedR0U = 0u;
             if (anyRef0 && sameMV0) {
-                sharedR0 = convert_float4(degrain_load_u8x4_mirror(refBackward1, cur_pitch, width, height, x + sharedDx0, y + sharedDy0));
+                sharedR0U = as_uint(degrain_load_u8x4_mirror(refBackward1, cur_pitch, width, height, x + sharedDx0, y + sharedDy0));
             }
-            float4 sharedR1 = (float4)0.0f;
+            uint sharedR1U = 0u;
             if (anyRef1 && sameMV1) {
-                sharedR1 = convert_float4(degrain_load_u8x4_mirror(refForward1, cur_pitch, width, height, x + sharedDx1, y + sharedDy1));
+                sharedR1U = as_uint(degrain_load_u8x4_mirror(refForward1, cur_pitch, width, height, x + sharedDx1, y + sharedDy1));
             }
 
             if (sameMV0 && sameMV1) {
+                const float4 curF = convert_float4(as_uchar4(curU));
+                const float4 sharedR0 = convert_float4(as_uchar4(sharedR0U));
+                const float4 sharedR1 = convert_float4(as_uchar4(sharedR1U));
                 if (sameMix) {
                     // 4ブロックの混合重みが全一致なら4ブロックとも同じ整数値に丸められるため、
                     // オーバーラップ加重平均とweightSum除算を省略してもbit-exactになる。
@@ -1396,18 +1399,18 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4(
                 __attribute__((opencl_unroll_hint(1)))
 #endif
                 for (int bx = 0; bx < blockCountX; bx++) {
-                    float4 mixed = curF * lSrcW[rIdx][bx];
+                    float4 mixed = convert_float4(as_uchar4(curU)) * lSrcW[rIdx][bx];
                     const float rw0 = lRefW[rIdx][bx][0];
                     if (rw0 > 0.0f) {
-                        const float4 r0 = sameMV0 ? sharedR0
-                            : convert_float4(degrain_load_u8x4_mirror(refBackward1, cur_pitch, width, height, x + (int)lDx[rIdx][bx][0], y + (int)lDy[rIdx][bx][0]));
-                        mixed = fma(r0, (float4)rw0, mixed);
+                        const uchar4 r0U = sameMV0 ? as_uchar4(sharedR0U)
+                            : degrain_load_u8x4_mirror(refBackward1, cur_pitch, width, height, x + (int)lDx[rIdx][bx][0], y + (int)lDy[rIdx][bx][0]);
+                        mixed = fma(convert_float4(r0U), (float4)rw0, mixed);
                     }
                     const float rw1 = lRefW[rIdx][bx][1];
                     if (rw1 > 0.0f) {
-                        const float4 r1 = sameMV1 ? sharedR1
-                            : convert_float4(degrain_load_u8x4_mirror(refForward1, cur_pitch, width, height, x + (int)lDx[rIdx][bx][1], y + (int)lDy[rIdx][bx][1]));
-                        mixed = fma(r1, (float4)rw1, mixed);
+                        const uchar4 r1U = sameMV1 ? as_uchar4(sharedR1U)
+                            : degrain_load_u8x4_mirror(refForward1, cur_pitch, width, height, x + (int)lDx[rIdx][bx][1], y + (int)lDy[rIdx][bx][1]);
+                        mixed = fma(convert_float4(r1U), (float4)rw1, mixed);
                     }
                     const int4 sampleI = clamp(convert_int4_rte(mixed), (int4)0, (int4)255);
                     const float4 w = ((bx == 0) ? wx0 : wxPrev) * wyVal;
@@ -1453,16 +1456,23 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4(
             const int usePrevBlockY = (primaryBlockY > 0 && primaryLocalY < 16);
             const float wxPrev = usePrevBlockX ? windowRamp[primaryLocalX] : 0.0f;
             const float wyPrev = usePrevBlockY ? windowRamp[16 + primaryLocalY] : 0.0f;
-            const float wxArr[2] = { 1.0f - wxPrev, wxPrev };
-            const float wyArr[2] = { 1.0f - wyPrev, wyPrev };
+            const float wx0S = 1.0f - wxPrev;
+            const float wy0S = 1.0f - wyPrev;
             const int blockCountX = usePrevBlockX ? 2 : 1;
             const int blockCountY = usePrevBlockY ? 2 : 1;
             float sampleSum = 0.0f;
             float weightSum = 0.0f;
+#if __OPENCL_C_VERSION__ >= 200
+            __attribute__((opencl_unroll_hint(1)))
+#endif
             for (int byIndex = 0; byIndex < blockCountY; byIndex++) {
                 const int localY = primaryLocalY + byIndex * 16;
                 const int blockY = primaryBlockY - byIndex;
                 const int blockRow = primaryBlock - byIndex * renderBlocksX;
+                const float wyS = (byIndex == 0) ? wy0S : wyPrev;
+#if __OPENCL_C_VERSION__ >= 200
+                __attribute__((opencl_unroll_hint(1)))
+#endif
                 for (int bxIndex = 0; bxIndex < blockCountX; bxIndex++) {
                     const int localX = primaryLocalX + bxIndex * 16;
                     const int blockX = primaryBlockX - bxIndex;
@@ -1488,7 +1498,7 @@ __kernel void kernel_degrain_degrain_overlap_plane_ramp_plan_u8x4(
                         mixedValue = fma((float)refForward1[ry * cur_pitch + rx], rw1, mixedValue);
                     }
                     const int sample = clamp(convert_int_rte(mixedValue), 0, 255);
-                    degrain_accumulate_weighted_sample_fp32(&sampleSum, &weightSum, sample, wxArr[bxIndex] * wyArr[byIndex]);
+                    degrain_accumulate_weighted_sample_fp32(&sampleSum, &weightSum, sample, ((bxIndex == 0) ? wx0S : wxPrev) * wyS);
                 }
             }
             const int result = degrain_finalize_weighted_sample_fp32(sampleSum, weightSum, fallback);

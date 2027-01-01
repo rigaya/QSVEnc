@@ -478,16 +478,26 @@ RGY_ERR RGYFilterDegrain::buildKernels(const std::shared_ptr<RGYFilterParamDegra
 
     const auto options = makeOptions(prm->degrain.pel, 1, 1);
     const bool tryShuffle = bitdepth <= 8 && prm->degrain.tr0 == 1 && prm->degrain.searchRefine >= 1 && prm->degrain.rep0 == 0;
-    m_degrain.set(m_cl->threadPool()->enqueue([cl = m_cl, log = m_pLog, options, tryShuffle]() {
+    const bool useCl20 = RGYOpenCLDevice(m_cl->queue().devid()).checkVersion(2, 0);
+    const std::string cl20Opt = useCl20 ? " -cl-std=CL2.0" : "";
+    m_degrain.set(m_cl->threadPool()->enqueue([cl = m_cl, log = m_pLog, options, cl20Opt, tryShuffle]() {
         if (tryShuffle) {
             // 横16スレッドを1群として隣接画素を渡す。実幅を確認できなければ明示ロードに戻す。
             RGYOpenCLDevice device(cl->queue().devid());
             if (device.checkExtension("cl_intel_subgroups") && device.checkExtension("cl_intel_required_subgroup_size")) {
-                auto program = buildDegrainCLProgram(cl, log, options + " -D DEGRAIN_TEMPORAL_SHUFFLE16=1");
+                auto program = buildDegrainCLProgram(cl, log, options + cl20Opt + " -D DEGRAIN_TEMPORAL_SHUFFLE16=1");
+                if (!program && !cl20Opt.empty()) {
+                    program = buildDegrainCLProgram(cl, log, options + " -D DEGRAIN_TEMPORAL_SHUFFLE16=1");
+                }
                 const RGYWorkSize local(16, 8);
                 if (program && program->kernel("kernel_degrain_temporal_smooth_luma_u4").config(cl->queue(), local, local).subGroupSize() == 16) {
                     return program;
                 }
+            }
+        }
+        if (!cl20Opt.empty()) {
+            if (auto program = buildDegrainCLProgram(cl, log, options + cl20Opt)) {
+                return program;
             }
         }
         return buildDegrainCLProgram(cl, log, options);
