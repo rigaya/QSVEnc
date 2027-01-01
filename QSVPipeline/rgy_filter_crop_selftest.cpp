@@ -51,12 +51,21 @@ static RGY_ERR transferFrame(RGYOpenCLQueue& queue, const RGYFrameInfo& dev, con
     const size_t origin[3] = { 0, 0, 0 };
     for (int i = 0; i < host.layout.planes; i++) {
         const size_t region[3] = { (size_t)host.layout.rowBytes[i], (size_t)host.layout.height[i], 1 };
-        const auto err = upload
-            ? clEnqueueWriteBufferRect(queue.get(), (cl_mem)dev.ptr[i], CL_TRUE, origin, origin, region,
-                dev.pitch[i], 0, host.info.pitch[i], 0, host.info.ptr[i], 0, nullptr, nullptr)
-            : clEnqueueReadBufferRect(queue.get(), (cl_mem)dev.ptr[i], CL_TRUE, origin, origin, region,
+        // 読み戻し先をGPUと同じpitchに揃えた場合は、行ごとの詰め直しを避ける。
+        cl_int err;
+        if (!upload && dev.pitch[i] == host.info.pitch[i]) {
+            err = clEnqueueReadBuffer(queue.get(), (cl_mem)dev.ptr[i], CL_FALSE, 0,
+                (size_t)dev.pitch[i] * host.layout.height[i], host.info.ptr[i], 0, nullptr, nullptr);
+        } else if (upload) {
+            err = clEnqueueWriteBufferRect(queue.get(), (cl_mem)dev.ptr[i], CL_FALSE, origin, origin, region,
                 dev.pitch[i], 0, host.info.pitch[i], 0, host.info.ptr[i], 0, nullptr, nullptr);
+        } else {
+            err = clEnqueueReadBufferRect(queue.get(), (cl_mem)dev.ptr[i], CL_FALSE, origin, origin, region,
+                dev.pitch[i], 0, host.info.pitch[i], 0, host.info.ptr[i], 0, nullptr, nullptr);
+        }
         if (err != CL_SUCCESS) {
+            // 先に投入した面がホスト領域を使い終わるまで待つ。
+            clFinish(queue.get());
             return err_cl_to_rgy(err);
         }
     }
@@ -77,7 +86,8 @@ static bool makeGuardedBuffer(const RGYOpenCLContext& cl, RGYOpenCLQueue& queue,
         frame.frame.pitch[i] = pitch;
         if (clEnqueueFillBuffer(queue.get(), mem, &GUARD_VALUE, 1, 0, size, 0, nullptr, nullptr) != CL_SUCCESS) return false;
     }
-    return clFinish(queue.get()) == CL_SUCCESS;
+    // 同じ順序保証付きキューに後続のフィルタと読み戻しを投入する。
+    return true;
 }
 
 // 有効な高さより後ろの番兵が残っているかを調べる。pitch内の余白はGPUが書いてよいので対象にしない。
@@ -136,8 +146,8 @@ static std::unique_ptr<RGYCLFrame> createImage(RGYOpenCLContext& cl, const RGYFr
 
 // bufferとimageの間のコピー。行幅はcopyFrameが扱う。
 static RGY_ERR copyDevFrame(RGYOpenCLContext& cl, RGYFrameInfo& dst, const RGYFrameInfo& src) {
-    const auto err = cl.copyFrame(&dst, &src);
-    return err != RGY_ERR_NONE ? err : err_cl_to_rgy(clFinish(cl.queue().get()));
+    // 後続の転送でまとめて完了を待つ。
+    return cl.copyFrame(&dst, &src);
 }
 
 class CropCspBackendCL : public CropCspBackend {
@@ -303,6 +313,10 @@ public:
         }
         m_output = outputs[0];
         return RGY_ERR_NONE;
+    }
+
+    virtual const int *downloadPitch() const override {
+        return m_dst->frame.pitch;
     }
 
     virtual RGY_ERR download(HostFrame& host) override {
