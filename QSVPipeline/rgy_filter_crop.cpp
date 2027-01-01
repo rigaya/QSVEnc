@@ -831,7 +831,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromRGB(RGYFrameInfo *pOutputFrame, const RG
                 planeDstY.width, planeDstY.height,
                 (cl_mem)pInputFrame->ptr[0], pInputFrame->pitch[0],
                 pInputFrame->width, pInputFrame->height,
-                pCropParam->crop.e.left, pCropParam->crop.e.up, pCropParam->matrix);
+                pCropParam->crop.e.left, pCropParam->crop.e.up, pCropParam->matrix,
+                interlaced(*pInputFrame) ? 1 : 0);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at %s (convertCspFromRGB(%s -> %s)): %s.\n"),
                     kernelName.c_str(), RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -848,7 +849,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromRGB(RGYFrameInfo *pOutputFrame, const RG
                 planeDstY.pitch[0], planeDstC.pitch[0], planeDstY.width, planeDstY.height,
                 (cl_mem)pInputFrame->ptr[0], pInputFrame->pitch[0],
                 pInputFrame->width, pInputFrame->height,
-                pCropParam->crop.e.left, pCropParam->crop.e.up, pCropParam->matrix);
+                pCropParam->crop.e.left, pCropParam->crop.e.up, pCropParam->matrix,
+                interlaced(*pInputFrame) ? 1 : 0);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at %s (convertCspFromRGB(%s -> %s)): %s.\n"),
                     kernelName.c_str(), RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -919,7 +921,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromRGB(RGYFrameInfo *pOutputFrame, const RG
                 (cl_mem)planeSrcR.ptr[0], (cl_mem)planeSrcG.ptr[0], (cl_mem)planeSrcB.ptr[0],
                 planeSrcR.pitch[0], planeSrcG.pitch[0], planeSrcB.pitch[0], planeSrcR.width, planeSrcR.height,
                 pCropParam->crop.e.left, pCropParam->crop.e.up, pCropParam->matrix,
-                pCropParam->colorrange == RGY_COLORRANGE_FULL ? 1 : 0);
+                pCropParam->colorrange == RGY_COLORRANGE_FULL ? 1 : 0,
+                interlaced(*pInputFrame) ? 1 : 0);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_rgb_yv12 (convertCspFromRGB(%s -> %s)): %s.\n"),
                     RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));
@@ -939,7 +942,8 @@ RGY_ERR RGYFilterCspCrop::convertCspFromRGB(RGYFrameInfo *pOutputFrame, const RG
                 (cl_mem)planeSrcR.ptr[0], (cl_mem)planeSrcG.ptr[0], (cl_mem)planeSrcB.ptr[0],
                 planeSrcR.pitch[0], planeSrcG.pitch[0], planeSrcB.pitch[0], planeSrcR.width, planeSrcR.height,
                 pCropParam->crop.e.left, pCropParam->crop.e.up, pCropParam->matrix,
-                pCropParam->colorrange == RGY_COLORRANGE_FULL ? 1 : 0);
+                pCropParam->colorrange == RGY_COLORRANGE_FULL ? 1 : 0,
+                interlaced(*pInputFrame) ? 1 : 0);
             if (err != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_crop_rgb_nv12 (convertCspFromRGB(%s -> %s)): %s.\n"),
                     RGY_CSP_NAMES[pInputFrame->csp], RGY_CSP_NAMES[pOutputFrame->csp], get_err_mes(err));

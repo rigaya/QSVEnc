@@ -1548,6 +1548,11 @@ __kernel void kernel_crop_rbg32_yuv444(
     crop_rgb_packed_yuv444(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RBG);
 }
 
+// インタレのRGB→420で、色差行(cy)の色差を同じフィールドの2行(左の列)から作る。重みは444→420と同じ。
+inline float2 mix_field_chroma(const float3 firstYuv, const float3 secondYuv, const int firstWeight) {
+    return (firstYuv.yz * (float)firstWeight + secondYuv.yz * (float)(4 - firstWeight)) * 0.25f;
+}
+
 void crop_rgb_packed_yv12(
 #if IMAGE_DST
     __write_only image2d_t dstY,
@@ -1574,7 +1579,8 @@ void crop_rgb_packed_yv12(
     int cropX,
     int cropY,
     int matrix,
-    int rgb_order
+    int rgb_order,
+    int interlaced
 ) {
     const int dstC_x = get_global_id(0);
     const int dstC_y = get_global_id(1);
@@ -1597,8 +1603,16 @@ void crop_rgb_packed_yv12(
         STORE(dstY, dstY_x+1, dstY_y+0, scaleYFloatToPix(yuv01.x));
         STORE(dstY, dstY_x+0, dstY_y+1, scaleYFloatToPix(yuv10.x));
         STORE(dstY, dstY_x+1, dstY_y+1, scaleYFloatToPix(yuv11.x));
-        const TypeOut pixU = scaleUVFloatToPix((yuv00.y + yuv01.y + yuv10.y + yuv11.y) * 0.25f);
-        const TypeOut pixV = scaleUVFloatToPix((yuv00.z + yuv01.z + yuv10.z + yuv11.z) * 0.25f);
+        float2 chroma = (yuv00.yz + yuv01.yz + yuv10.yz + yuv11.yz) * 0.25f;
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(dstC_y, dstHeight, &first, &second, &weight);
+            const float3 yuvFirst  = conv_rgb_yuv(make_float_rgb3_from_TypeIn4(rgb_packed_to_rgb3(LOAD_AYUV(src, loadx, cropY + first),  rgb_order)), matrix);
+            const float3 yuvSecond = conv_rgb_yuv(make_float_rgb3_from_TypeIn4(rgb_packed_to_rgb3(LOAD_AYUV(src, loadx, cropY + second), rgb_order)), matrix);
+            chroma = mix_field_chroma(yuvFirst, yuvSecond, weight);
+        }
+        const TypeOut pixU = scaleUVFloatToPix(chroma.x);
+        const TypeOut pixV = scaleUVFloatToPix(chroma.y);
         dstPitch = dstPitchU;
         STORE(dstU, dstC_x, dstC_y, pixU);
         dstPitch = dstPitchV;
@@ -1631,9 +1645,10 @@ __kernel void kernel_crop_rgb32_yv12(
     int srcHeight,
     int cropX,
     int cropY,
-    int matrix
+    int matrix,
+    int interlaced
 ) {
-    crop_rgb_packed_yv12(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RGB);
+    crop_rgb_packed_yv12(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RGB, interlaced);
 }
 
 __kernel void kernel_crop_bgr32_yv12(
@@ -1661,9 +1676,10 @@ __kernel void kernel_crop_bgr32_yv12(
     int srcHeight,
     int cropX,
     int cropY,
-    int matrix
+    int matrix,
+    int interlaced
 ) {
-    crop_rgb_packed_yv12(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_BGR);
+    crop_rgb_packed_yv12(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_BGR, interlaced);
 }
 
 __kernel void kernel_crop_gbr32_yv12(
@@ -1691,9 +1707,10 @@ __kernel void kernel_crop_gbr32_yv12(
     int srcHeight,
     int cropX,
     int cropY,
-    int matrix
+    int matrix,
+    int interlaced
 ) {
-    crop_rgb_packed_yv12(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_GBR);
+    crop_rgb_packed_yv12(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_GBR, interlaced);
 }
 
 __kernel void kernel_crop_rbg32_yv12(
@@ -1721,9 +1738,10 @@ __kernel void kernel_crop_rbg32_yv12(
     int srcHeight,
     int cropX,
     int cropY,
-    int matrix
+    int matrix,
+    int interlaced
 ) {
-    crop_rgb_packed_yv12(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RBG);
+    crop_rgb_packed_yv12(dstY, dstU, dstV, dstPitchY, dstPitchU, dstPitchV, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RBG, interlaced);
 }
 
 void crop_rgb_packed_nv12(
@@ -1749,7 +1767,8 @@ void crop_rgb_packed_nv12(
     int cropX,
     int cropY,
     int matrix,
-    int rgb_order
+    int rgb_order,
+    int interlaced
 ) {
     const int dstC_x = get_global_id(0);
     const int dstC_y = get_global_id(1);
@@ -1772,14 +1791,22 @@ void crop_rgb_packed_nv12(
         STORE(dstY, dstY_x+1, dstY_y+0, scaleYFloatToPix(yuv01.x));
         STORE(dstY, dstY_x+0, dstY_y+1, scaleYFloatToPix(yuv10.x));
         STORE(dstY, dstY_x+1, dstY_y+1, scaleYFloatToPix(yuv11.x));
-        const TypeOut pixU = scaleUVFloatToPix((yuv00.y + yuv01.y + yuv10.y + yuv11.y) * 0.25f);
-        const TypeOut pixV = scaleUVFloatToPix((yuv00.z + yuv01.z + yuv10.z + yuv11.z) * 0.25f);
+        float2 chroma = (yuv00.yz + yuv01.yz + yuv10.yz + yuv11.yz) * 0.25f;
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(dstC_y, dstHeight, &first, &second, &weight);
+            const float3 yuvFirst  = conv_rgb_yuv(make_float_rgb3_from_TypeIn4(rgb_packed_to_rgb3(LOAD_AYUV(src, loadx, cropY + first),  rgb_order)), matrix);
+            const float3 yuvSecond = conv_rgb_yuv(make_float_rgb3_from_TypeIn4(rgb_packed_to_rgb3(LOAD_AYUV(src, loadx, cropY + second), rgb_order)), matrix);
+            chroma = mix_field_chroma(yuvFirst, yuvSecond, weight);
+        }
+        const TypeOut pixU = scaleUVFloatToPix(chroma.x);
+        const TypeOut pixV = scaleUVFloatToPix(chroma.y);
         dstPitch = dstPitchC;
         STORE_NV12_UV(dstC, dstC_x, dstC_y, pixU, pixV);
     }
 }
 
-void crop_rgb32_nv12(
+__kernel void kernel_crop_rgb32_nv12(
 #if IMAGE_DST
     __write_only image2d_t dstY,
     __write_only image2d_t dstC,
@@ -1801,12 +1828,13 @@ void crop_rgb32_nv12(
     int srcHeight,
     int cropX,
     int cropY,
-    int matrix
+    int matrix,
+    int interlaced
 ) {
-    crop_rgb_packed_nv12(dstY, dstC, dstPitchY, dstPitchC, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RGB);
+    crop_rgb_packed_nv12(dstY, dstC, dstPitchY, dstPitchC, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RGB, interlaced);
 }
 
-void crop_bgr32_nv12(
+__kernel void kernel_crop_bgr32_nv12(
 #if IMAGE_DST
     __write_only image2d_t dstY,
     __write_only image2d_t dstC,
@@ -1828,12 +1856,13 @@ void crop_bgr32_nv12(
     int srcHeight,
     int cropX,
     int cropY,
-    int matrix
+    int matrix,
+    int interlaced
 ) {
-    crop_rgb_packed_nv12(dstY, dstC, dstPitchY, dstPitchC, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_BGR);
+    crop_rgb_packed_nv12(dstY, dstC, dstPitchY, dstPitchC, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_BGR, interlaced);
 }
 
-void crop_gbr32_nv12(
+__kernel void kernel_crop_gbr32_nv12(
 #if IMAGE_DST
     __write_only image2d_t dstY,
     __write_only image2d_t dstC,
@@ -1855,12 +1884,13 @@ void crop_gbr32_nv12(
     int srcHeight,
     int cropX,
     int cropY,
-    int matrix
+    int matrix,
+    int interlaced
 ) {
-    crop_rgb_packed_nv12(dstY, dstC, dstPitchY, dstPitchC, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_GBR);
+    crop_rgb_packed_nv12(dstY, dstC, dstPitchY, dstPitchC, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_GBR, interlaced);
 }
 
-void crop_rbg32_nv12(
+__kernel void kernel_crop_rbg32_nv12(
 #if IMAGE_DST
     __write_only image2d_t dstY,
     __write_only image2d_t dstC,
@@ -1882,9 +1912,10 @@ void crop_rbg32_nv12(
     int srcHeight,
     int cropX,
     int cropY,
-    int matrix
+    int matrix,
+    int interlaced
 ) {
-    crop_rgb_packed_nv12(dstY, dstC, dstPitchY, dstPitchC, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RBG);
+    crop_rgb_packed_nv12(dstY, dstC, dstPitchY, dstPitchC, dstWidth, dstHeight, src, srcPitch, srcWidth, srcHeight, cropX, cropY, matrix, RGB_ORDER_RBG, interlaced);
 }
 
 __kernel void kernel_crop_rgb_yv12(
@@ -1919,7 +1950,8 @@ __kernel void kernel_crop_rgb_yv12(
     int cropX,
     int cropY,
     int matrix,
-    int fullRange
+    int fullRange,
+    int interlaced
 ) {
     const int dstC_x = get_global_id(0);
     const int dstC_y = get_global_id(1);
@@ -1957,10 +1989,27 @@ __kernel void kernel_crop_rgb_yv12(
         STORE(dstY, dstY_x+1, dstY_y+0, scaleYFloatToPixRange(yuv01.x, fullRange));
         STORE(dstY, dstY_x+0, dstY_y+1, scaleYFloatToPixRange(yuv10.x, fullRange));
         STORE(dstY, dstY_x+1, dstY_y+1, scaleYFloatToPixRange(yuv11.x, fullRange));
+        float2 chroma = (yuv00.yz + yuv01.yz + yuv10.yz + yuv11.yz) * 0.25f;
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(dstC_y, dstHeight, &first, &second, &weight);
+            srcPitch = srcPitchR;
+            const TypeIn pixR1 = LOAD(srcR, loadx, cropY + first);
+            const TypeIn pixR2 = LOAD(srcR, loadx, cropY + second);
+            srcPitch = srcPitchG;
+            const TypeIn pixG1 = LOAD(srcG, loadx, cropY + first);
+            const TypeIn pixG2 = LOAD(srcG, loadx, cropY + second);
+            srcPitch = srcPitchB;
+            const TypeIn pixB1 = LOAD(srcB, loadx, cropY + first);
+            const TypeIn pixB2 = LOAD(srcB, loadx, cropY + second);
+            chroma = mix_field_chroma(
+                conv_rgb_yuv(make_float_rgb3(pixR1, pixG1, pixB1), matrix),
+                conv_rgb_yuv(make_float_rgb3(pixR2, pixG2, pixB2), matrix), weight);
+        }
         dstPitch = dstPitchU;
-        STORE(dstU, dstC_x, dstC_y, scaleUVFloatToPixRange((yuv00.y + yuv01.y + yuv10.y + yuv11.y) * 0.25f, fullRange));
+        STORE(dstU, dstC_x, dstC_y, scaleUVFloatToPixRange(chroma.x, fullRange));
         dstPitch = dstPitchV;
-        STORE(dstV, dstC_x, dstC_y, scaleUVFloatToPixRange((yuv00.z + yuv01.z + yuv10.z + yuv11.z) * 0.25f, fullRange));
+        STORE(dstV, dstC_x, dstC_y, scaleUVFloatToPixRange(chroma.y, fullRange));
     }
 }
 
@@ -1993,7 +2042,8 @@ __kernel void kernel_crop_rgb_nv12(
     int cropX,
     int cropY,
     int matrix,
-    int fullRange
+    int fullRange,
+    int interlaced
 ) {
     const int dstC_x = get_global_id(0);
     const int dstC_y = get_global_id(1);
@@ -2031,9 +2081,26 @@ __kernel void kernel_crop_rgb_nv12(
         STORE(dstY, dstY_x+1, dstY_y+0, scaleYFloatToPixRange(yuv01.x, fullRange));
         STORE(dstY, dstY_x+0, dstY_y+1, scaleYFloatToPixRange(yuv10.x, fullRange));
         STORE(dstY, dstY_x+1, dstY_y+1, scaleYFloatToPixRange(yuv11.x, fullRange));
+        float2 chroma = (yuv00.yz + yuv01.yz + yuv10.yz + yuv11.yz) * 0.25f;
+        if (interlaced) {
+            int first, second, weight;
+            chroma444_field_rows(dstC_y, dstHeight, &first, &second, &weight);
+            srcPitch = srcPitchR;
+            const TypeIn pixR1 = LOAD(srcR, loadx, cropY + first);
+            const TypeIn pixR2 = LOAD(srcR, loadx, cropY + second);
+            srcPitch = srcPitchG;
+            const TypeIn pixG1 = LOAD(srcG, loadx, cropY + first);
+            const TypeIn pixG2 = LOAD(srcG, loadx, cropY + second);
+            srcPitch = srcPitchB;
+            const TypeIn pixB1 = LOAD(srcB, loadx, cropY + first);
+            const TypeIn pixB2 = LOAD(srcB, loadx, cropY + second);
+            chroma = mix_field_chroma(
+                conv_rgb_yuv(make_float_rgb3(pixR1, pixG1, pixB1), matrix),
+                conv_rgb_yuv(make_float_rgb3(pixR2, pixG2, pixB2), matrix), weight);
+        }
         dstPitch = dstPitchC;
-        const TypeOut pixU = scaleUVFloatToPixRange((yuv00.y + yuv01.y + yuv10.y + yuv11.y) * 0.25f, fullRange);
-        const TypeOut pixV = scaleUVFloatToPixRange((yuv00.z + yuv01.z + yuv10.z + yuv11.z) * 0.25f, fullRange);
+        const TypeOut pixU = scaleUVFloatToPixRange(chroma.x, fullRange);
+        const TypeOut pixV = scaleUVFloatToPixRange(chroma.y, fullRange);
         STORE_NV12_UV(dstC, dstC_x, dstC_y, pixU, pixV);
     }
 }
@@ -2146,15 +2213,19 @@ __kernel void kernel_crop_yv12_rgb(
 
         const int srcWidthUV  = srcWidth  >> 1;
         const int srcHeightUV = srcHeight >> 1;
+        // 色差の参照範囲はcrop後の領域に限る(CPU側の420→444と同じ端の複製)。dstWidth/dstHeightは出力の輝度のサイズ。
+        const int cxMax = min((cropX >> 1) + (dstWidth  >> 1), srcWidthUV ) - 1;
+        const int cyMin = cropY >> 1;
+        const int cyMax = min((cropY >> 1) + (dstHeight >> 1), srcHeightUV) - 1;
         loadx = dstC_x + (cropX>>1);
         loady = dstC_y + (cropY>>1);
         srcPitch = srcPitchU;
-        const int pixSrcU01 = LOAD(srcU,     loadx,                  max(loady-1, 0)          );
-        const int pixSrcU02 = LOAD(srcU, min(loadx+1, srcWidthUV-1), max(loady-1, 0)          );
+        const int pixSrcU01 = LOAD(srcU,     loadx,                  max(loady-1, cyMin)          );
+        const int pixSrcU02 = LOAD(srcU, min(loadx+1, cxMax), max(loady-1, cyMin)          );
         const int pixSrcU11 = LOAD(srcU,     loadx,                      loady                );
-        const int pixSrcU12 = LOAD(srcU, min(loadx+1, srcWidthUV-1),     loady                );
-        const int pixSrcU21 = LOAD(srcU,     loadx,                  min(loady+1, srcHeightUV-1));
-        const int pixSrcU22 = LOAD(srcU, min(loadx+1, srcWidthUV-1), min(loady+1, srcHeightUV-1));
+        const int pixSrcU12 = LOAD(srcU, min(loadx+1, cxMax),     loady                );
+        const int pixSrcU21 = LOAD(srcU,     loadx,                  min(loady+1, cyMax));
+        const int pixSrcU22 = LOAD(srcU, min(loadx+1, cxMax), min(loady+1, cyMax));
 
         int pixTmpU11, pixTmpU12, pixTmpU21, pixTmpU22;
         if (chroma420Interpolate) {
@@ -2169,12 +2240,12 @@ __kernel void kernel_crop_yv12_rgb(
         }
 
         srcPitch = srcPitchV;
-        const int pixSrcV01 = LOAD(srcV,     loadx,                  max(loady-1, 0)          );
-        const int pixSrcV02 = LOAD(srcV, min(loadx+1, srcWidthUV-1), max(loady-1, 0)          );
+        const int pixSrcV01 = LOAD(srcV,     loadx,                  max(loady-1, cyMin)          );
+        const int pixSrcV02 = LOAD(srcV, min(loadx+1, cxMax), max(loady-1, cyMin)          );
         const int pixSrcV11 = LOAD(srcV,     loadx,                      loady                );
-        const int pixSrcV12 = LOAD(srcV, min(loadx+1, srcWidthUV-1),     loady                );
-        const int pixSrcV21 = LOAD(srcV,     loadx,                  min(loady+1, srcHeightUV-1));
-        const int pixSrcV22 = LOAD(srcV, min(loadx+1, srcWidthUV-1), min(loady+1, srcHeightUV-1));
+        const int pixSrcV12 = LOAD(srcV, min(loadx+1, cxMax),     loady                );
+        const int pixSrcV21 = LOAD(srcV,     loadx,                  min(loady+1, cyMax));
+        const int pixSrcV22 = LOAD(srcV, min(loadx+1, cxMax), min(loady+1, cyMax));
 
         int pixTmpV11, pixTmpV12, pixTmpV21, pixTmpV22;
         if (chroma420Interpolate) {
@@ -2189,10 +2260,10 @@ __kernel void kernel_crop_yv12_rgb(
         }
 
         if (interlaced) {
-            const int x1 = min(loadx+1, srcWidthUV-1);
+            const int x1 = min(loadx+1, cxMax);
             for (int i = 0; i < 2; i++) {
                 int cur, other, curWeight;
-                chroma420_field_rows(cropY + dstY_y + i, 0, srcHeightUV-1, &cur, &other, &curWeight);
+                chroma420_field_rows(cropY + dstY_y + i, cyMin, cyMax, &cur, &other, &curWeight);
                 if (!chroma420Interpolate) curWeight = 8;
                 TypeIn curU1, curV1, curU2, curV2, otherU1, otherV1, otherU2, otherV2;
                 int srcPitch = srcPitchU;
@@ -2298,18 +2369,22 @@ __kernel void kernel_crop_nv12_rgb(
 
         const int srcWidthUV  = srcWidth  >> 1;
         const int srcHeightUV = srcHeight >> 1;
+        // 色差の参照範囲はcrop後の領域に限る(CPU側の420→444と同じ端の複製)。dstWidth/dstHeightは出力の輝度のサイズ。
+        const int cxMax = min((cropX >> 1) + (dstWidth  >> 1), srcWidthUV ) - 1;
+        const int cyMin = cropY >> 1;
+        const int cyMax = min((cropY >> 1) + (dstHeight >> 1), srcHeightUV) - 1;
         loadx = dstC_x + (cropX>>1);
         loady = dstC_y + (cropY>>1);
 
         TypeIn pixSrcU01, pixSrcV01, pixSrcU02, pixSrcV02;
         TypeIn pixSrcU11, pixSrcV11, pixSrcU12, pixSrcV12;
         TypeIn pixSrcU21, pixSrcV21, pixSrcU22, pixSrcV22;
-        LOAD_NV12_UV(srcC, pixSrcU01, pixSrcV01,     loadx,                  max(loady-1, 0),             0, 0);
-        LOAD_NV12_UV(srcC, pixSrcU02, pixSrcV02, min(loadx+1, srcWidthUV-1), max(loady-1, 0),             0, 0);
+        LOAD_NV12_UV(srcC, pixSrcU01, pixSrcV01,     loadx,                  max(loady-1, cyMin),             0, 0);
+        LOAD_NV12_UV(srcC, pixSrcU02, pixSrcV02, min(loadx+1, cxMax), max(loady-1, cyMin),             0, 0);
         LOAD_NV12_UV(srcC, pixSrcU11, pixSrcV11,     loadx,                      loady,                   0, 0);
-        LOAD_NV12_UV(srcC, pixSrcU12, pixSrcV12, min(loadx+1, srcWidthUV-1),     loady,                   0, 0);
-        LOAD_NV12_UV(srcC, pixSrcU21, pixSrcV21,     loadx,                  min(loady+1, srcHeightUV-1), 0, 0);
-        LOAD_NV12_UV(srcC, pixSrcU22, pixSrcV22, min(loadx+1, srcWidthUV-1), min(loady+1, srcHeightUV-1), 0, 0);
+        LOAD_NV12_UV(srcC, pixSrcU12, pixSrcV12, min(loadx+1, cxMax),     loady,                   0, 0);
+        LOAD_NV12_UV(srcC, pixSrcU21, pixSrcV21,     loadx,                  min(loady+1, cyMax), 0, 0);
+        LOAD_NV12_UV(srcC, pixSrcU22, pixSrcV22, min(loadx+1, cxMax), min(loady+1, cyMax), 0, 0);
 
         int pixTmpU11, pixTmpU12, pixTmpU21, pixTmpU22;
         if (chroma420Interpolate) {
@@ -2336,10 +2411,10 @@ __kernel void kernel_crop_nv12_rgb(
         }
 
         if (interlaced) {
-            const int x1 = min(loadx+1, srcWidthUV-1);
+            const int x1 = min(loadx+1, cxMax);
             for (int i = 0; i < 2; i++) {
                 int cur, other, curWeight;
-                chroma420_field_rows(cropY + dstY_y + i, 0, srcHeightUV-1, &cur, &other, &curWeight);
+                chroma420_field_rows(cropY + dstY_y + i, cyMin, cyMax, &cur, &other, &curWeight);
                 if (!chroma420Interpolate) curWeight = 8;
                 TypeIn curU1, curV1, curU2, curV2, otherU1, otherV1, otherU2, otherV2;
                 LOAD_NV12_UV(srcC, curU1,   curV1,   loadx, cur,   0, 0);
