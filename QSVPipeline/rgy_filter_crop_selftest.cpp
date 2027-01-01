@@ -145,6 +145,13 @@ public:
     virtual const TCHAR *apiName() const override { return _T("OpenCL"); }
     virtual bool hasImage() const override { return true; }
     virtual bool imageSupported(const RGY_CSP csp) const override { return imageSupportedCL(csp); }
+    // full rangeを反映するのは、planar RGBと420の間のカーネルだけ(RGB32等のpackedはlimited固定)。
+    virtual bool fullRangeSupported(const RGY_CSP from, const RGY_CSP to) const override {
+        const auto fromChroma = RGY_CSP_CHROMA_FORMAT[from];
+        const auto toChroma = RGY_CSP_CHROMA_FORMAT[to];
+        return (fromChroma == RGY_CHROMAFMT_YUV420 && toChroma == RGY_CHROMAFMT_RGB)
+            || (fromChroma == RGY_CHROMAFMT_RGB && toChroma == RGY_CHROMAFMT_YUV420);
+    }
 
     // 各エンコーダの通常パイプラインのinteropなし経路と同じplatformを選んでcontextを作る。
     virtual bool init(const bool verbose) override {
@@ -240,7 +247,7 @@ public:
         return RGY_ERR_NONE;
     }
 
-    virtual RGY_ERR runFilter(const RGY_CSP csp, const sInputCrop& crop, const int interlace, const MemMode mem, FilterStage& stage, tstring& mes) override {
+    virtual RGY_ERR runFilter(const RGY_CSP csp, const sInputCrop& crop, const int interlace, const MemMode mem, const ColorSpec& color, FilterStage& stage, tstring& mes) override {
         stage = FilterStage::Other;
         if (imageInput(mem) && !m_devImg) {
             auto image = createImage(*m_cl, m_dev->frame);
@@ -270,6 +277,8 @@ public:
         param->frameOut.csp = csp;
         param->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[csp];
         param->crop = crop;
+        param->matrix = color.matrix;
+        param->colorrange = color.range;
         param->bOutOverwrite = false;
         stage = FilterStage::Init;
         auto err = m_filter->init(param, m_filterLog);
