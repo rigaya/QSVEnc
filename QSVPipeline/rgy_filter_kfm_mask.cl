@@ -624,8 +624,9 @@ __kernel void kernel_kfm_switch_flag_from_super_min(
 }
 
 // box3x3(pass1) + box3x3(pass2) + binary_extend_hv_min + contains_combe_count を1カーネルへ融合する。
-// 16x16 WGで出力10x10タイル(左/上halo 2, 右/下halo 3)を2KB SLM上で完結させ、
-// 4回のカーネル起動と中間バッファ往復・画素単位atomicを排除する。
+// 16x16 WGで出力10x10タイル(左/上halo 2, 右/下halo 3)を2KB SLM上で完結させる。
+// Yを下位16bit・Cを上位16bitへパックしたuintピンポンSLMにより、9点加算をSWAR並列化して
+// SLMロード・演算を半減し、ダブルbarrierと8段ツリーリダクションを廃止してbarrierを14回→4回へ削減する。
 __attribute__((reqd_work_group_size(16, 16, 1)))
 __kernel void kernel_kfm_switch_flag_box2_binary_extend_count_min(
     __global uchar *restrict dst,
@@ -640,8 +641,9 @@ __kernel void kernel_kfm_switch_flag_box2_binary_extend_count_min(
     const int innerHeight,
     const int thY,
     const int thC) {
-    __local uint tileY[16][16];
-    __local uint tileC[16][16];
+    __local uint tile0[16][16];
+    __local uint tile1[16][16];
+    __local uint wgSum;
 
     const int lx = (int)get_local_id(0);
     const int ly = (int)get_local_id(1);
@@ -650,54 +652,45 @@ __kernel void kernel_kfm_switch_flag_box2_binary_extend_count_min(
     const int inBounds = (gx >= 0 && gx < width && gy >= 0 && gy < height);
     const int inInner = (gx >= 4 && gy >= 2 && gx < innerWidth + 4 && gy < innerHeight + 2);
 
-    tileY[ly][lx] = inBounds ? (uint)srcY[gy * srcPitch + gx] : 0u;
-    tileC[ly][lx] = inBounds ? (uint)srcC[gy * srcPitch + gx] : 0u;
+    if (lx == 0 && ly == 0) {
+        wgSum = 0u;
+    }
+    tile0[ly][lx] = inBounds
+        ? ((uint)srcY[gy * srcPitch + gx] | ((uint)srcC[gy * srcPitch + gx] << 16))
+        : 0u;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // pass 1: box3x3 (半径1、有効範囲 [1..14]x[1..14])
-    uint b1Y = 0u;
-    uint b1C = 0u;
+    // pass 1: box3x3 (半径1、有効範囲 [1..14]x[1..14])。Y/C最大合計2295<65536のためSWAR桁上がりなし。
+    uint b1 = 0u;
     if (lx >= 1 && lx <= 14 && ly >= 1 && ly <= 14 && inInner) {
-        const uint sy =
-            tileY[ly - 1][lx - 1] + tileY[ly - 1][lx] + tileY[ly - 1][lx + 1] +
-            tileY[ly    ][lx - 1] + tileY[ly    ][lx] + tileY[ly    ][lx + 1] +
-            tileY[ly + 1][lx - 1] + tileY[ly + 1][lx] + tileY[ly + 1][lx + 1];
-        const uint sc =
-            tileC[ly - 1][lx - 1] + tileC[ly - 1][lx] + tileC[ly - 1][lx + 1] +
-            tileC[ly    ][lx - 1] + tileC[ly    ][lx] + tileC[ly    ][lx + 1] +
-            tileC[ly + 1][lx - 1] + tileC[ly + 1][lx] + tileC[ly + 1][lx + 1];
-        b1Y = min(sy >> 2, 255u);
-        b1C = min(sc >> 2, 255u);
+        const uint s =
+            tile0[ly - 1][lx - 1] + tile0[ly - 1][lx] + tile0[ly - 1][lx + 1] +
+            tile0[ly    ][lx - 1] + tile0[ly    ][lx] + tile0[ly    ][lx + 1] +
+            tile0[ly + 1][lx - 1] + tile0[ly + 1][lx] + tile0[ly + 1][lx + 1];
+        const uint b1Y = min((s & 0xFFFFu) >> 2, 255u);
+        const uint b1C = min((s >> 16) >> 2, 255u);
+        b1 = b1Y | (b1C << 16);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    tileY[ly][lx] = b1Y;
-    tileC[ly][lx] = b1C;
+    tile1[ly][lx] = b1;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // pass 2: box3x3 (半径1、有効範囲 [2..13]x[2..13])
-    uint b2Y = 0u;
-    uint b2C = 0u;
+    uint b2 = 0u;
     if (lx >= 2 && lx <= 13 && ly >= 2 && ly <= 13 && inInner) {
-        const uint sy =
-            tileY[ly - 1][lx - 1] + tileY[ly - 1][lx] + tileY[ly - 1][lx + 1] +
-            tileY[ly    ][lx - 1] + tileY[ly    ][lx] + tileY[ly    ][lx + 1] +
-            tileY[ly + 1][lx - 1] + tileY[ly + 1][lx] + tileY[ly + 1][lx + 1];
-        const uint sc =
-            tileC[ly - 1][lx - 1] + tileC[ly - 1][lx] + tileC[ly - 1][lx + 1] +
-            tileC[ly    ][lx - 1] + tileC[ly    ][lx] + tileC[ly    ][lx + 1] +
-            tileC[ly + 1][lx - 1] + tileC[ly + 1][lx] + tileC[ly + 1][lx + 1];
-        b2Y = min(sy >> 2, 255u);
-        b2C = min(sc >> 2, 255u);
+        const uint s =
+            tile1[ly - 1][lx - 1] + tile1[ly - 1][lx] + tile1[ly - 1][lx + 1] +
+            tile1[ly    ][lx - 1] + tile1[ly    ][lx] + tile1[ly    ][lx + 1] +
+            tile1[ly + 1][lx - 1] + tile1[ly + 1][lx] + tile1[ly + 1][lx + 1];
+        const uint b2Y = min((s & 0xFFFFu) >> 2, 255u);
+        const uint b2C = min((s >> 16) >> 2, 255u);
+        b2 = b2Y | (b2C << 16);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    tileY[ly][lx] = b2Y;
-    tileC[ly][lx] = b2C;
+    tile0[ly][lx] = b2;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // pass 3: binary_extend_hv_min + contains_combe_count (出力範囲 [2..11]x[2..11])
-    uint hit = 0u;
     if (lx >= 2 && lx <= 11 && ly >= 2 && ly <= 11 && inBounds) {
-        uint outVal = 0u;
+        uchar outVal = (uchar)0;
         if (inInner) {
             const int ix = gx - 4;
             const int iy = gy - 2;
@@ -705,34 +698,22 @@ __kernel void kernel_kfm_switch_flag_box2_binary_extend_count_min(
             const int dx1 = (ix > 0 && ix < innerWidth - 1) ? 1 : dx0;
             const int dy0 = (iy == 0 && innerHeight > 1) ? 1 : 0;
             const int dy1 = (iy > 0 && iy < innerHeight - 1) ? 1 : dy0;
-            const uint ymax = max(
-                max(tileY[ly + dy0][lx + dx0], tileY[ly + dy0][lx + dx1]),
-                max(tileY[ly + dy1][lx + dx0], tileY[ly + dy1][lx + dx1]));
-            const uint cmax = max(
-                max(tileC[ly + dy0][lx + dx0], tileC[ly + dy0][lx + dx1]),
-                max(tileC[ly + dy1][lx + dx0], tileC[ly + dy1][lx + dx1]));
-            outVal = ((int)ymax >= thY || (int)cmax >= thC) ? 128u : 0u;
+            const uint p00 = tile0[ly + dy0][lx + dx0];
+            const uint p01 = tile0[ly + dy0][lx + dx1];
+            const uint p10 = tile0[ly + dy1][lx + dx0];
+            const uint p11 = tile0[ly + dy1][lx + dx1];
+            const uint ymax = max(max(p00 & 0xFFFFu, p01 & 0xFFFFu), max(p10 & 0xFFFFu, p11 & 0xFFFFu));
+            const uint cmax = max(max(p00 >> 16, p01 >> 16), max(p10 >> 16, p11 >> 16));
+            outVal = ((int)ymax >= thY || (int)cmax >= thC) ? (uchar)128 : (uchar)0;
         }
-        dst[gy * dstPitch + gx] = (uchar)outVal;
-        if (gy >= 6 && gy < height - 6 && outVal >= 128u) {
-            hit = 1u;
+        dst[gy * dstPitch + gx] = outVal;
+        if (gy >= 6 && gy < height - 6 && outVal >= (uchar)128) {
+            atomic_inc(&wgSum);
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    // tileYを再利用してWG内ヒット数を集計し、ヒットがある場合のみatomic_addする。
-    const int lid = ly * 16 + lx;
-    __local uint *hitBuf = &tileY[0][0];
-    hitBuf[lid] = hit;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (lid < stride) {
-            hitBuf[lid] += hitBuf[lid + stride];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    if (lid == 0 && hitBuf[0] > 0u) {
-        atomic_add((volatile __global uint *)count, hitBuf[0]);
+    if (lx == 0 && ly == 0 && wgSum > 0u) {
+        atomic_add((volatile __global uint *)count, wgSum);
     }
 }
 
