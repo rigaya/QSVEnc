@@ -2381,6 +2381,8 @@ __kernel void kernel_crop_nv12_rgb(
         const int cyMax = min((cropY >> 1) + (dstHeight >> 1), srcHeightUV) - 1;
         loadx = dstC_x + (cropX>>1);
         loady = dstC_y + (cropY>>1);
+        // LOAD_BUF_NV12_UVはsrcPitchを使うので、色差の面のpitchに切り替える(YとCでpitchが違う場合に崩れていた)。
+        srcPitch = srcPitchC;
 
         TypeIn pixSrcU01, pixSrcV01, pixSrcU02, pixSrcV02;
         TypeIn pixSrcU11, pixSrcV11, pixSrcU12, pixSrcV12;
